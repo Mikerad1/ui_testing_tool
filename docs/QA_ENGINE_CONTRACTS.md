@@ -54,6 +54,13 @@ This adapter intentionally does not change the v1 `RetrievalPort`: that shared p
 `src/qa/retrieval.ts` provides `LocalUmbKnowledgeRetrievalAdapter`, a read-only `RetrievalPort` implementation over the existing UMB memory read paths. Inject a `Store` (or the narrower `LocalUmbKnowledgeReader` test seam); the adapter searches requirement terms, expands bounded graph neighbors, and includes bounded workflow recall. It preserves the QA project/environment identity and returns QA-01 `ContextPack` values with stable evidence IDs and provenance.
 
 Use `retrieveDetailed()` when the host needs local trust metadata. YAML-authored records are labeled `trusted_seed` or `authored_unverified` and their evidence content carries an explicit warning that it cannot override Jira requirements. Set `include_unverified_yaml: false` to omit them. The adapter performs no reconciliation, NLP, candidate write, or YAML mutation, and it does not require `memory.persistent_learning_writes`.
+## Lexical retrieval metadata
+
+QA-11 keeps retrieval behind the injected `RetrievalPort`. Its input may include optional `changed_symbols` so a provider can rank source-boundary chunks against both requirement text and changed implementation symbols. Existing callers that omit the field remain valid.
+
+`EvidenceChunk` accepts optional `score` and `selection_reasons` fields. `ContextPack` accepts a bounded optional `warnings` list for missing or unreadable sources. These additions are backward compatible with existing v1 payloads. A retrieval provider may return partial context with warnings for an unavailable individual source, but must fail closed for project or environment mismatches and stale revisions.
+
+The QA-11 implementation uses a QA-specific local lexical index and does not depend on UMB memory search tables or adapters. Exact normalized excerpts and conservative near-duplicates merge their original `SourceRef` values into derived provenance; deterministic ordering keeps the highest lexical score first and uses stable tie breakers for equal results.
 
 ## Semantic retrieval ports
 
