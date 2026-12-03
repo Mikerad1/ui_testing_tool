@@ -39,6 +39,14 @@ Response bounds are encoded in the schemas: summaries are at most 500 characters
 
 `QaEngineProviders` groups ports for Jira requirements, pull-request source references, retrieval, review decisions, generation, execution, and reporting. Implementations are supplied by the host; each operation returns `QaPortResult<T>` so provider failures use the bounded `QaFailure` codes rather than leaking provider exceptions or credentials into a wire response. Tests can implement each port as a local fake without network access.
 
+### QA-04 Jira REST adapter
+
+`src/qa/jira/rest.ts` implements the v1 `JiraPort` and also exposes adapter-local `getIssueResource` and `getCommentsResource` reads. `getRequirements` treats each explicitly supplied `requirement_id` as a Jira issue key; it performs one issue GET per key and does not search or follow parent/link references. Comments are fetched only by the separate bounded comment operation.
+
+The local issue resource preserves normalized ADF text plus link, mention, media, and card references; selected issue metadata; relation references; configured acceptance-criteria fields; and missing selected fields. `acceptance_criteria_field_ids` is an optional Jira provider configuration property, limited to 1–20 distinct `customfield_<number>` IDs. The adapter uses the configured token environment variable with `JIRA_EMAIL` for Basic authentication, refuses redirects, bounds response bytes and comment pagination, and reports sanitized typed failures.
+
+The shared v1 `JiraPort` still returns only `Requirement[]`; issue metadata and comment pages are not part of that port. They remain adapter-local until a future shared-contract version defines how the engine consumes them. The QA-04 implementation does not add MCP tools or change the QA-01 v1 schemas.
+
 ## QA-09 linked context adapter
 
 `src/qa/linked-context.ts` adds a plan-aware, read-only adapter for explicitly linked Jira issues and configured Confluence pages. A policy layer supplies one mandatory Jira issue, an allowlisted graph of optional links, approved Jira projects and Confluence spaces, allowed origins, immutable `SourceRef` metadata, trust classifications, and depth, item, and byte limits.

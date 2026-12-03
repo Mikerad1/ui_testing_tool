@@ -62,11 +62,24 @@ const sourceEndpoint = z.string().min(1).max(2048).url().refine(value => {
   return Boolean(url && url.protocol === 'https:');
 }, 'Source provider endpoints must use HTTPS without credentials, query, fragment, or unsafe paths');
 
-const providerConfig = z.object({
-  id: providerId,
-  endpoint: sourceEndpoint,
-  credential_env: envName.optional(),
-}).strict();
+const acceptanceCriteriaFieldIds = z.array(z.string().regex(/^customfield_[1-9][0-9]*$/))
+  .min(1)
+  .max(20)
+  .refine(fields => new Set(fields).size === fields.length, 'Acceptance-criteria field IDs must be unique');
+
+const providerConfig = z.discriminatedUnion('id', [
+  z.object({
+    id: z.literal('jira'),
+    endpoint: sourceEndpoint,
+    credential_env: envName.optional(),
+    acceptance_criteria_field_ids: acceptanceCriteriaFieldIds.optional(),
+  }).strict(),
+  z.object({
+    id: z.enum(['azure_devops', 'github']),
+    endpoint: sourceEndpoint,
+    credential_env: envName.optional(),
+  }).strict(),
+]);
 
 const repositoryProviderId = z.enum(['azure_devops', 'github']);
 const repositoryMapping = z.object({
