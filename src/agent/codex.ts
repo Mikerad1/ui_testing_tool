@@ -14,6 +14,11 @@ description: Use UMB to test a user-specified issue against observable UI behavi
 ---
 # UMB UI testing
 
+## Project selection
+
+- At the start of each new MCP session, call `project_list` when available. If multiple projects are listed and the user has not explicitly named one, show their names and IDs, ask which project to use, and wait for the answer before selecting or using project-scoped tools.
+- If the user explicitly names a listed project, select it; if only one project is listed, select it automatically. Call `project_select({ project_id })` before using project-scoped tools. If project selection tools are unavailable, use the configured single project without asking.
+
 ## Phase 2: acceptance criteria and traceability
 
 - Require an explicit \`issue_key\` for every task. Use only that exact key; never infer, search, list, discover, select another issue,
