@@ -45,6 +45,28 @@ Response bounds are encoded in the schemas: summaries are at most 500 characters
 
 Use `retrieveDetailed()` when the host needs local trust metadata. YAML-authored records are labeled `trusted_seed` or `authored_unverified` and their evidence content carries an explicit warning that it cannot override Jira requirements. Set `include_unverified_yaml: false` to omit them. The adapter performs no reconciliation, NLP, candidate write, or YAML mutation, and it does not require `memory.persistent_learning_writes`.
 
+## Semantic retrieval ports
+
+QA-12 adds optional `embedding` and `reranking` ports to `QaEngineProviders`. `EmbeddingPort` accepts a project/environment identity, a model revision, and a bounded batch of texts. `RerankingPort` accepts the same identity and revision plus a query and candidate records. Both return `QaPortResult<T>` and must preserve the supplied project/environment identity.
+
+`EvidenceChunk` has optional `mandatory` and `ranking_score` fields. `ContextPack.retrieval` is also optional, so existing QA v1 payloads remain valid. When present, retrieval metadata identifies the `lexical` or `semantic` strategy, the model revision used, and a bounded fallback reason. Semantic ranking may reorder evidence, but it must never remove a candidate marked mandatory.
+
+The semantic retrieval adapter first obtains the deterministic baseline through `RetrievalPort`. It then uses the injected reranker when available, or embeddings and cosine similarity otherwise. It returns the unchanged baseline with a recorded fallback reason when semantic processing is disabled, exceeds input limits, times out, returns malformed data, or reports a provider failure. Stable baseline rank and evidence ID tie-breaks keep results deterministic.
+
+## Configurable HTTP providers
+
+The HTTP factories in `src/qa/http-semantic-adapters.ts` accept an endpoint, an optional credential, an injected `fetch`, a timeout, and a response-size limit. Hosts should supply these values through dependency injection; this ticket does not add MCP exposure or wire semantic providers into the UMB runtime.
+
+Embedding endpoints receive a JSON body shaped like:
+
+```json
+{"project":{"project_id":"storefront","environment_id":"staging"},"model_revision":"bge-small:v1","texts":["first text","second text"]}
+```
+
+They return `{ "model_revision": "bge-small:v1", "vectors": [[0.1, 0.2], [0.3, 0.4]] }`. Reranking endpoints receive the same project and revision fields plus `query` and bounded `candidates`; each candidate includes `candidate_id`, `content`, `baseline_rank`, and optional `mandatory`. They return `{ "model_revision": "bge-reranker:v1", "scores": [{ "candidate_id": "evidence-1", "score": 0.9 }] }` with one score for every candidate.
+
+Endpoints must use HTTPS, or HTTP on a loopback host for a local model server. Credentials are sent only through an injected bearer token and are never stored in configuration files or error messages. Model weights are not bundled in this repository; operators are responsible for the hardware, runtime, and license terms of a local BGE-compatible service or remote model endpoint. Keep source-data consent and endpoint policy checks at the host configuration boundary.
+
 ## Fixtures and compatibility
 
 The named version 1 payload fixtures are in [`tests/fixtures/qa-contracts.ts`](../tests/fixtures/qa-contracts.ts). The contract test keeps the fixture registry aligned with every exported Zod wire schema and parses both its valid and invalid payload. The same fixture module includes partial approval, targeted revision, and a validated execution handoff. Add a new versioned fixture set if a future contract version needs an incompatible change; do not silently change v1 fields. Existing UMB workflows and MCP behavior are unchanged when QA is not used.
