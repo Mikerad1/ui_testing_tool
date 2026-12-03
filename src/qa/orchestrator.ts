@@ -1,0 +1,550 @@
+import { createHash } from 'node:crypto';
+import {
+  ContextPackSchema,
+  CoverageReportSchema,
+  DecisionSchema,
+  ExecutionHandoffManifestSchema,
+  QaFailureSchema,
+  QaRunRequestSchema,
+  QaRunResultSchema,
+  ScenarioSchema,
+  validateExecutionHandoff,
+  type ContextPack,
+  type CoverageReport,
+  type Decision,
+  type ExecutionHandoffManifest,
+  type ExecutionReference,
+  type QaFailure,
+  type QaProjectIdentity,
+  type QaRunRequest,
+  type QaRunResult,
+  type QaPortResult,
+  type Requirement,
+  type Scenario,
+  type SourceRef,
+  type RetrievalPort,
+} from './contracts/index.js';
+import {
+  QaPersistence,
+  type QaDecisionResult,
+  type QaRunSnapshot,
+  type QaStageResult,
+  type QaStageWrite,
+  type QaStartResult,
+  type QaTokenUsage,
+  type QaScenarioSetResult,
+} from './persistence.js';
+import { extractRequirements, type RequirementTextSource } from './requirements.js';
+
+export type QaOrchestrationStage = 'collection' | 'requirements' | 'context_pack' | 'generation' | 'validation';
+export type QaOrchestrationFailureCode =
+  | 'missing_source'
+  | 'no_merged_pull_request'
+  | 'conflicting_evidence'
+  | 'timeout'
+  | 'cancelled'
+  | 'retry_exhausted'
+  | 'interrupted_execution'
+  | 'provider_failure'
+  | 'invalid_output';
+
+export type QaOrchestrationFailure = {
+  code: QaOrchestrationFailureCode;
+  stage: QaOrchestrationStage;
+  message: string;
+  retryable: boolean;
+  provider?: string;
+  attempts?: number;
+};
+
+export class QaOrchestrationError extends Error {
+  constructor(readonly failure: QaOrchestrationFailure) {
+    super(failure.message);
+    this.name = 'QaOrchestrationError';
+  }
+}
+
+export type QaStageResponse<T> = { ok: true; value: T } | { ok: false; error: QaOrchestrationFailure };
+
+export interface TicketCollectionPort {
+  collect(input: {
+    project: QaProjectIdentity;
+    request: QaRunRequest;
+  }): Promise<QaStageResponse<{
+    requirement_sources: readonly RequirementTextSource[];
+    source_refs: readonly SourceRef[];
+    changed_symbols?: readonly string[];
+  }>>;
+}
+
+export interface GenerationCoordinatorPort {
+  generate(input: {
+    project: QaProjectIdentity;
+    request: QaRunRequest;
+    context: ContextPack;
+    prior_scenarios: readonly Scenario[];
+    feedback: Decision['feedback'];
+    idempotency_key: string;
+  }): Promise<QaStageResponse<{
+    scenario_set_revision: string;
+    scenarios: Scenario[];
+    coverage: CoverageReport;
+  }>>;
+}
+
+export interface QaScheduler {
+  enqueue(runId: string, task: () => Promise<void>): void;
+}
+
+export interface QaRunStore {
+  startRun(request: QaRunRequest): QaStartResult;
+  getRun(project: QaProjectIdentity, runId: string): QaRunSnapshot;
+  claimGeneration(project: QaProjectIdentity, runId: string, ownerId: string, leaseMs?: number): { claimed: boolean; owner_id: string; lease_expires_at: string };
+  renewGenerationLease(project: QaProjectIdentity, runId: string, ownerId: string, leaseMs?: number): string;
+  releaseGeneration(project: QaProjectIdentity, runId: string, ownerId: string): boolean;
+  updateProgress(project: QaProjectIdentity, runId: string, ownerId: string, progress: Record<string, unknown>): void;
+  requestCancel(project: QaProjectIdentity, runId: string): boolean;
+  cancelGeneration(project: QaProjectIdentity, runId: string, summary?: string, failure?: unknown): boolean;
+  finishGeneration(project: QaProjectIdentity, runId: string, ownerId: string, outcome: 'blocked' | 'cancelled', summary: string, failure?: unknown): void;
+  readStageResult(project: QaProjectIdentity, runId: string, stage: string): QaStageResult | null;
+  writeStageResult(input: QaStageWrite): QaStageResult;
+  saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult;
+  saveScenarioSet(input: {
+    project: QaProjectIdentity;
+    run_id: string;
+    owner_id: string;
+    scenario_set_revision: string;
+    scenarios: readonly Scenario[];
+    coverage: CoverageReport;
+    summary?: string;
+  }): QaScenarioSetResult;
+  recordDecision(project: QaProjectIdentity, runId: string, decision: Decision): QaDecisionResult;
+  getLatestDecision(project: QaProjectIdentity, runId: string): Decision | null;
+  listValidatedReferences(project: QaProjectIdentity, runId: string): ExecutionReference[];
+  recoverInterrupted(project: QaProjectIdentity): { generation_released: number; execution_interrupted: number };
+}
+
+/** Production adapter: the worker depends on this narrow seam, not on the database implementation. */
+export class QaPersistenceRunStore implements QaRunStore {
+  constructor(private readonly persistence: QaPersistence) {}
+
+  startRun(request: QaRunRequest): QaStartResult { return this.persistence.startRun(request); }
+  getRun(project: QaProjectIdentity, runId: string): QaRunSnapshot { return this.persistence.getRun(project, runId); }
+  claimGeneration(project: QaProjectIdentity, runId: string, ownerId: string, leaseMs?: number) { return this.persistence.claimGeneration(project, runId, ownerId, leaseMs); }
+  renewGenerationLease(project: QaProjectIdentity, runId: string, ownerId: string, leaseMs?: number): string { return this.persistence.renewGenerationLease(project, runId, ownerId, leaseMs); }
+  releaseGeneration(project: QaProjectIdentity, runId: string, ownerId: string): boolean { return this.persistence.releaseGeneration(project, runId, ownerId); }
+  updateProgress(project: QaProjectIdentity, runId: string, ownerId: string, progress: Record<string, unknown>): void { this.persistence.updateProgress(project, runId, ownerId, progress); }
+  requestCancel(project: QaProjectIdentity, runId: string): boolean { return this.persistence.requestCancel(project, runId); }
+  cancelGeneration(project: QaProjectIdentity, runId: string, summary?: string, failure?: unknown): boolean { return this.persistence.cancelGeneration(project, runId, summary, failure); }
+  finishGeneration(project: QaProjectIdentity, runId: string, ownerId: string, outcome: 'blocked' | 'cancelled', summary: string, failure?: unknown): void { this.persistence.finishGeneration(project, runId, ownerId, outcome, summary, failure); }
+  readStageResult(project: QaProjectIdentity, runId: string, stage: string): QaStageResult | null { return this.persistence.readStageResult(project, runId, stage); }
+  writeStageResult(input: QaStageWrite): QaStageResult { return this.persistence.writeStageResult(input); }
+  saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPack(project, runId, ownerId, pack, tokenUsage); }
+  saveScenarioSet(input: Parameters<QaRunStore['saveScenarioSet']>[0]): QaScenarioSetResult { return this.persistence.saveScenarioSet(input); }
+  recordDecision(project: QaProjectIdentity, runId: string, decision: Decision): QaDecisionResult { return this.persistence.recordDecision(project, runId, decision); }
+  getLatestDecision(project: QaProjectIdentity, runId: string): Decision | null { return this.persistence.getLatestDecision(project, runId); }
+  listValidatedReferences(project: QaProjectIdentity, runId: string): ExecutionReference[] { return this.persistence.listValidatedReferences(project, runId); }
+  recoverInterrupted(project: QaProjectIdentity) { return this.persistence.recoverInterrupted(project); }
+}
+
+export type QaReviewResult = {
+  created: boolean;
+  decision: Decision;
+  handoff?: ExecutionHandoffManifest;
+};
+
+export type QaOrchestratorOptions = {
+  store: QaRunStore;
+  collector: TicketCollectionPort;
+  retrieval: RetrievalPort;
+  generation: GenerationCoordinatorPort;
+  scheduler: QaScheduler;
+  clock?: () => Date;
+  sleep?: (milliseconds: number) => Promise<void>;
+  owner_id?: string;
+  max_attempts?: number;
+  total_deadline_ms?: number;
+  stage_timeout_ms?: Partial<Record<QaOrchestrationStage, number>>;
+};
+
+type StageValue<T> = { ok: true; value: T; reused: boolean } | { ok: false; error: QaOrchestrationFailure };
+
+const DEFAULT_TIMEOUTS: Record<QaOrchestrationStage, number> = {
+  collection: 60_000,
+  requirements: 10_000,
+  context_pack: 120_000,
+  generation: 180_000,
+  validation: 10_000,
+};
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value as Record<string, unknown>).sort()
+      .map(key => JSON.stringify(key) + ':' + canonicalJson((value as Record<string, unknown>)[key]))
+      .join(',') + '}';
+  }
+  const result = JSON.stringify(value);
+  if (result === undefined) throw new Error('QA orchestration input is not JSON serializable');
+  return result;
+}
+
+function hashStageInput(stage: QaOrchestrationStage, input: unknown): string {
+  const value = canonicalJson({ contract_version: 1, stage, input, dependencies: [] });
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function localFailure(stage: QaOrchestrationStage, code: QaOrchestrationFailureCode, message: string, retryable = false, provider?: string, attempts?: number): QaOrchestrationFailure {
+  return { code, stage, message: message.slice(0, 1000), retryable, ...(provider ? { provider } : {}), ...(attempts === undefined ? {} : { attempts }) };
+}
+
+function providerFailure(stage: QaOrchestrationStage, result: QaPortResult<unknown>): QaOrchestrationFailure {
+  if (result.ok) return localFailure(stage, 'provider_failure', 'Provider returned an invalid response.');
+  const error = result.error;
+  return localFailure(
+    stage,
+    error.code === 'cancelled' ? 'cancelled' : error.code === 'invalid_request' || error.code === 'invalid_scenario' ? 'invalid_output' : 'provider_failure',
+    error.message,
+    error.retryable,
+    error.provider,
+  );
+}
+
+function toQaFailure(input: unknown): QaFailure {
+  const existing = QaFailureSchema.safeParse(input);
+  if (existing.success) return existing.data;
+  const failure = input as Partial<QaOrchestrationFailure> | null;
+  const code = failure?.code === 'cancelled'
+    ? 'cancelled'
+    : failure?.code === 'invalid_output'
+      ? 'generation_failed'
+      : failure?.code === 'interrupted_execution'
+        ? 'execution_failed'
+        : 'generation_failed';
+  return QaFailureSchema.parse({
+    code,
+    message: typeof failure?.message === 'string' ? failure.message.slice(0, 1000) : 'QA orchestration failed.',
+    retryable: failure?.retryable === true,
+    ...(typeof failure?.provider === 'string' && ['jira', 'pull_request', 'retrieval', 'decision', 'generation', 'execution', 'reporting'].includes(failure.provider) ? { provider: failure.provider } : {}),
+  }) as QaFailure;
+}
+
+function exceptionFailure(stage: QaOrchestrationStage, error: unknown): QaOrchestrationFailure {
+  if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'cancelled') {
+    return localFailure(stage, 'cancelled', error instanceof Error ? error.message : 'QA run was cancelled.');
+  }
+  return localFailure(stage, 'provider_failure', error instanceof Error ? error.message : 'QA orchestration failed.');
+}
+
+export class QaOrchestrator {
+  readonly #store: QaRunStore;
+  readonly #collector: TicketCollectionPort;
+  readonly #retrieval: RetrievalPort;
+  readonly #generation: GenerationCoordinatorPort;
+  readonly #scheduler: QaScheduler;
+  readonly #clock: () => Date;
+  readonly #sleep: (milliseconds: number) => Promise<void>;
+  readonly #ownerId: string;
+  readonly #maxAttempts: number;
+  readonly #totalDeadlineMs: number;
+  readonly #stageTimeouts: Record<QaOrchestrationStage, number>;
+
+  constructor(options: QaOrchestratorOptions) {
+    this.#store = options.store;
+    this.#collector = options.collector;
+    this.#retrieval = options.retrieval;
+    this.#generation = options.generation;
+    this.#scheduler = options.scheduler;
+    this.#clock = options.clock ?? (() => new Date());
+    this.#sleep = options.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)));
+    this.#ownerId = options.owner_id ?? 'qa-orchestrator';
+    this.#maxAttempts = options.max_attempts ?? 3;
+    this.#totalDeadlineMs = options.total_deadline_ms ?? 15 * 60_000;
+    this.#stageTimeouts = { ...DEFAULT_TIMEOUTS, ...options.stage_timeout_ms };
+    if (!Number.isInteger(this.#maxAttempts) || this.#maxAttempts < 1 || this.#maxAttempts > 10) throw new Error('QA orchestration max_attempts must be between 1 and 10');
+    if (!Number.isInteger(this.#totalDeadlineMs) || this.#totalDeadlineMs < 1_000) throw new Error('QA orchestration total deadline is invalid');
+  }
+
+  start(requestInput: QaRunRequest): QaStartResult {
+    const request = QaRunRequestSchema.parse(requestInput) as QaRunRequest;
+    const result = this.#store.startRun(request);
+    if (result.created) this.#enqueue(request.project, result.run_id);
+    return result;
+  }
+
+  status(project: QaProjectIdentity, runId: string): QaRunSnapshot {
+    return this.#store.getRun(project, runId);
+  }
+
+  resume(project: QaProjectIdentity, runId: string): QaRunSnapshot {
+    this.#store.recoverInterrupted(project);
+    const snapshot = this.#store.getRun(project, runId);
+    if (snapshot.resumable) this.#enqueue(project, runId);
+    return snapshot;
+  }
+
+  cancel(project: QaProjectIdentity, runId: string, reason = 'QA run cancelled.'): QaRunSnapshot {
+    this.#store.requestCancel(project, runId);
+    this.#store.cancelGeneration(project, runId, reason, { code: 'cancelled', message: reason, retryable: false });
+    return this.#store.getRun(project, runId);
+  }
+
+  review(project: QaProjectIdentity, runId: string, decisionInput: Decision): QaReviewResult {
+    const decision = DecisionSchema.parse(decisionInput) as Decision;
+    const recorded = this.#store.recordDecision(project, runId, decision);
+    if (recorded.decision.decision === 'request_changes') {
+      const snapshot = this.#store.getRun(project, runId);
+      if (recorded.created || snapshot.resumable) this.#enqueue(project, runId);
+      return { created: recorded.created, decision: recorded.decision };
+    }
+    if (recorded.decision.decision === 'reject') return { created: recorded.created, decision: recorded.decision };
+    const snapshot = this.#store.getRun(project, runId);
+    const selected = new Map(snapshot.scenarios.map(scenario => [scenario.scenario_id, scenario]));
+    const selectedScenarioRevisions = recorded.decision.selected_scenario_ids.map(scenarioId => {
+      const scenario = selected.get(scenarioId);
+      if (!scenario) throw new Error(`Approved scenario ${scenarioId} is no longer present in the run`);
+      return { scenario_id: scenario.scenario_id, revision: scenario.revision, content_hash: scenario.content_hash };
+    });
+    const manifest = ExecutionHandoffManifestSchema.parse({
+      contract_version: 1,
+      run_id: runId,
+      project,
+      target: project,
+      idempotency_key: `qa-handoff:${runId}:${recorded.decision.decision_id}`,
+      scenario_set_revision: recorded.decision.scenario_set_revision,
+      selected_scenario_revisions: selectedScenarioRevisions,
+      decision: recorded.decision,
+      validated_references: this.#store.listValidatedReferences(project, runId),
+      created_at: recorded.decision.decided_at,
+    }) as ExecutionHandoffManifest;
+    return {
+      created: recorded.created,
+      decision: recorded.decision,
+      handoff: validateExecutionHandoff(manifest, {
+        project,
+        generation_run_id: runId,
+        scenario_set_revision: snapshot.scenario_set_revision ?? recorded.decision.scenario_set_revision,
+        scenarios: snapshot.scenarios,
+        known_references: this.#store.listValidatedReferences(project, runId),
+      }),
+    };
+  }
+
+  getDraftResult(project: QaProjectIdentity, runId: string): QaRunResult {
+    const snapshot = this.#store.getRun(project, runId);
+    const decision = this.#store.getLatestDecision(project, runId) ?? undefined;
+    return QaRunResultSchema.parse({
+      contract_version: 1,
+      run_id: snapshot.run_id,
+      project: snapshot.project,
+      idempotency_key: snapshot.request.idempotency_key,
+      created_at: snapshot.created_at,
+      updated_at: snapshot.updated_at,
+      lifecycle: snapshot.lifecycle,
+      summary: snapshot.summary,
+      scenarios: snapshot.scenarios,
+      coverage: snapshot.coverage ?? {
+        total_requirements: 0,
+        covered_requirement_ids: [],
+        uncovered_requirement_ids: [],
+        coverage_percent: 0,
+      },
+      ...(decision ? { decision } : {}),
+      ...(snapshot.failure ? { failure: toQaFailure(snapshot.failure) } : {}),
+    }) as QaRunResult;
+  }
+
+  #enqueue(project: QaProjectIdentity, runId: string): void {
+    this.#scheduler.enqueue(runId, async () => { await this.#runGeneration(project, runId); });
+  }
+
+  async #runGeneration(project: QaProjectIdentity, runId: string): Promise<void> {
+    let claim: { claimed: boolean; owner_id: string; lease_expires_at: string };
+    try {
+      claim = this.#store.claimGeneration(project, runId, this.#ownerId);
+    } catch {
+      return;
+    }
+    if (!claim.claimed) return;
+    const owner = claim.owner_id;
+    const deadline = this.#clock().getTime() + this.#totalDeadlineMs;
+    try {
+      const initial = this.#store.getRun(project, runId);
+      if (initial.cancel_requested || initial.lifecycle.status === 'cancelled') {
+        this.#store.cancelGeneration(project, runId);
+        return;
+      }
+      this.#progress(project, runId, owner, 'collection', 0, 5);
+      const collection = await this.#stage(project, runId, owner, deadline, 'collection', { request: initial.request }, async () => await this.#collector.collect({ project, request: initial.request }));
+      if (!collection.ok) return this.#finishFailure(project, runId, owner, collection.error);
+      if (collection.value.requirement_sources.length === 0) return this.#finishFailure(project, runId, owner, localFailure('collection', 'missing_source', 'No ticket requirement source was collected.'));
+      this.#progress(project, runId, owner, 'requirements', 1, 5);
+
+      const extraction = await this.#stage(project, runId, owner, deadline, 'requirements', { sources: collection.value.requirement_sources }, async () => ({ ok: true as const, value: extractRequirements({ sources: collection.value.requirement_sources }) }));
+      if (!extraction.ok) return this.#finishFailure(project, runId, owner, extraction.error);
+      if (extraction.value.conflicts.length > 0) return this.#finishFailure(project, runId, owner, localFailure('requirements', 'conflicting_evidence', 'Ticket requirement sources contain conflicting acceptance criteria.'));
+      if (extraction.value.requirements.length === 0) return this.#finishFailure(project, runId, owner, localFailure('requirements', 'missing_source', 'No actionable QA requirements were extracted from the ticket.'));
+      this.#progress(project, runId, owner, 'context_pack', 2, 5);
+
+      const retrievalInput = {
+        requirements: extraction.value.requirements,
+        source_refs: collection.value.source_refs,
+        ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}),
+      };
+      const context = await this.#stage(project, runId, owner, deadline, 'context_pack', retrievalInput, async () => {
+        const response = await this.#retrieval.retrieve({ project, requirements: extraction.value.requirements, source_refs: collection.value.source_refs, ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}) });
+        if (!response.ok) return { ok: false as const, error: providerFailure('context_pack', response) };
+        try {
+          return { ok: true as const, value: ContextPackSchema.parse(response.value) as ContextPack };
+        } catch {
+          return { ok: false as const, error: localFailure('context_pack', 'invalid_output', 'Retrieval returned an invalid context pack.') };
+        }
+      }, (value) => this.#store.saveContextPack(project, runId, owner, value));
+      if (!context.ok) return this.#finishFailure(project, runId, owner, context.error);
+      this.#progress(project, runId, owner, 'generation', 3, 5);
+
+      const current = this.#store.getRun(project, runId);
+      const priorDecision = this.#store.getLatestDecision(project, runId);
+      const generationInput = {
+        context: context.value,
+        prior_scenarios: current.scenarios,
+        feedback: priorDecision?.decision === 'request_changes' ? priorDecision.feedback : [],
+        idempotency_key: `qa-generation:${runId}:${priorDecision?.decision_id ?? 'initial'}`,
+      };
+      const generated = await this.#stage(project, runId, owner, deadline, 'generation', generationInput, async () => await this.#generation.generate({
+        project,
+        request: current.request,
+        context: context.value,
+        prior_scenarios: current.scenarios,
+        feedback: generationInput.feedback,
+        idempotency_key: generationInput.idempotency_key,
+      }));
+      if (!generated.ok) return this.#finishFailure(project, runId, owner, generated.error);
+      const checked = this.#validateGenerated(project, extraction.value.requirements, generated.value, current.scenario_set_revision);
+      if (!checked.ok) return this.#finishFailure(project, runId, owner, checked.error);
+      this.#progress(project, runId, owner, 'validation', 4, 5);
+
+      const validation = await this.#stage(project, runId, owner, deadline, 'validation', { generation: checked.value }, async () => ({ ok: true as const, value: checked.value }));
+      if (!validation.ok) return this.#finishFailure(project, runId, owner, validation.error);
+      this.#store.saveScenarioSet({
+        project,
+        run_id: runId,
+        owner_id: owner,
+        scenario_set_revision: validation.value.scenario_set_revision,
+        scenarios: validation.value.scenarios,
+        coverage: validation.value.coverage,
+        summary: 'QA scenarios are ready for review.',
+      });
+    } catch (error) {
+      const snapshot = this.#safeGetRun(project, runId);
+      if (snapshot?.lifecycle.status === 'cancelled' || snapshot?.cancel_requested) return;
+      this.#finishFailure(project, runId, owner, exceptionFailure('generation', error));
+    }
+  }
+
+  async #stage<T>(
+    project: QaProjectIdentity,
+    runId: string,
+    owner: string,
+    deadline: number,
+    stage: QaOrchestrationStage,
+    input: unknown,
+    action: () => Promise<QaStageResponse<T>>,
+    persist?: (value: T) => QaStageResult,
+  ): Promise<StageValue<T>> {
+    const write = persist ?? ((value: T) => this.#store.writeStageResult({
+      project,
+      run_id: runId,
+      owner_id: owner,
+      stage,
+      input,
+      payload: value,
+    }));
+    const cached = this.#store.readStageResult(project, runId, stage);
+    if (cached && cached.input_hash === hashStageInput(stage, input)) return { ok: true, value: cached.payload as T, reused: true };
+    const response = await this.#invoke(stage, action, deadline);
+    if (!response.ok) return response;
+    try {
+      const stored = write(response.value);
+      return { ok: true, value: stored.payload as T, reused: stored.reused };
+    } catch (error) {
+      return { ok: false, error: exceptionFailure(stage, error) };
+    }
+  }
+
+  async #invoke<T>(stage: QaOrchestrationStage, action: () => Promise<QaStageResponse<T>>, deadline: number): Promise<QaStageResponse<T>> {
+    let last: QaOrchestrationFailure | undefined;
+    for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
+      if (this.#clock().getTime() >= deadline) return { ok: false, error: localFailure(stage, 'timeout', `QA ${stage} stage exceeded the run deadline.`, false, undefined, attempt - 1) };
+      try {
+        const response = await this.#withTimeout(stage, action, deadline);
+        if (this.#clock().getTime() >= deadline) return { ok: false, error: localFailure(stage, 'timeout', `QA ${stage} stage exceeded the run deadline.`, false, undefined, attempt) };
+        if (response.ok) return response;
+        last = { ...response.error, attempts: attempt };
+        if (!response.error.retryable || attempt >= this.#maxAttempts) break;
+      } catch (error) {
+        last = exceptionFailure(stage, error);
+        if (attempt >= this.#maxAttempts) break;
+      }
+      await this.#sleep(Math.min(1_000 * (2 ** (attempt - 1)), 5_000));
+    }
+    const failure = last ?? localFailure(stage, 'retry_exhausted', 'QA stage exhausted its retry budget.');
+    if (failure.retryable && failure.code !== 'timeout') return { ok: false, error: localFailure(stage, 'retry_exhausted', failure.message, false, failure.provider, failure.attempts) };
+    return { ok: false, error: failure };
+  }
+
+  async #withTimeout<T>(stage: QaOrchestrationStage, action: () => Promise<QaStageResponse<T>>, deadline: number): Promise<QaStageResponse<T>> {
+    const remaining = deadline - this.#clock().getTime();
+    if (remaining <= 0) return { ok: false, error: localFailure(stage, 'timeout', `QA ${stage} stage exceeded the run deadline.`, false) };
+    const configuredTimeout = this.#stageTimeouts[stage];
+    if (!Number.isFinite(configuredTimeout) || configuredTimeout <= 0) return action();
+    const timeout = Math.min(configuredTimeout, remaining);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<QaStageResponse<T>>(resolve => {
+      timer = setTimeout(() => resolve({ ok: false, error: localFailure(stage, 'timeout', `QA ${stage} stage exceeded its deadline.`, true) }), timeout);
+    });
+    try {
+      return await Promise.race([action(), timeoutPromise]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  #validateGenerated(project: QaProjectIdentity, requirements: readonly Requirement[], value: { scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }, priorRevision?: string): QaStageResponse<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }> {
+    try {
+      if (typeof value.scenario_set_revision !== 'string' || value.scenario_set_revision.length === 0 || value.scenario_set_revision.length > 256) return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned an invalid scenario set revision.') };
+      if (priorRevision && value.scenario_set_revision === priorRevision) return { ok: false, error: localFailure('validation', 'invalid_output', 'Revision generation must publish a new scenario set revision.') };
+      const scenarios = value.scenarios.map(item => ScenarioSchema.parse(item) as Scenario);
+      const coverage = CoverageReportSchema.parse(value.coverage) as CoverageReport;
+      const requirementIds = new Set(requirements.map(item => item.requirement_id));
+      if (coverage.total_requirements !== requirements.length || new Set([...coverage.covered_requirement_ids, ...coverage.uncovered_requirement_ids]).size !== requirements.length || [...coverage.covered_requirement_ids, ...coverage.uncovered_requirement_ids].some(id => !requirementIds.has(id))) {
+        return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned coverage that does not account for the extracted requirements.') };
+      }
+      for (const scenario of scenarios) {
+        if (scenario.project.project_id !== project.project_id || scenario.project.environment_id !== project.environment_id || scenario.requirement_ids.some(id => !requirementIds.has(id))) {
+          return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned a scenario outside the run project or requirements.') };
+        }
+      }
+      return { ok: true, value: { scenario_set_revision: value.scenario_set_revision, scenarios, coverage } };
+    } catch {
+      return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned scenarios that do not match QA contract v1.') };
+    }
+  }
+
+  #progress(project: QaProjectIdentity, runId: string, owner: string, stage: QaOrchestrationStage, completed: number, total: number): void {
+    try { this.#store.updateProgress(project, runId, owner, { stage, completed, total, resumed: false }); } catch { /* cancellation or lease expiry is handled by the next durable write */ }
+  }
+
+  #finishFailure(project: QaProjectIdentity, runId: string, owner: string, failure: QaOrchestrationFailure): void {
+    const snapshot = this.#safeGetRun(project, runId);
+    if (!snapshot || snapshot.lifecycle.status === 'cancelled' || snapshot.cancel_requested || failure.code === 'cancelled') {
+      try { this.#store.cancelGeneration(project, runId, failure.message, failure); } catch { /* already terminal */ }
+      return;
+    }
+    try { this.#store.finishGeneration(project, runId, owner, 'blocked', failure.message, failure); } catch { /* lease loss is safe to retry through resume */ }
+  }
+
+  #safeGetRun(project: QaProjectIdentity, runId: string): QaRunSnapshot | undefined {
+    try { return this.#store.getRun(project, runId); } catch { return undefined; }
+  }
+}

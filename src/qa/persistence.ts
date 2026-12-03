@@ -46,6 +46,7 @@ export type QaRunSnapshot = {
   summary: string;
   progress: Record<string, unknown>;
   token_usage: QaTokenUsage;
+  failure?: unknown;
   cancel_requested: boolean;
   resumable: boolean;
   created_at: string;
@@ -337,6 +338,7 @@ export class QaPersistence {
     const request = QaRunRequestSchema.parse(parseJson(row.request_json, 'QA run request')) as QaRunRequest;
     const progress = parseJson<Record<string, unknown>>(row.progress_json, 'QA run progress');
     const tokenUsage = parseTokenUsage(parseJson(row.token_usage_json, 'QA token usage'));
+    const failure = row.failure_json === null ? undefined : parseJson(row.failure_json, 'QA run failure');
     return {
       run_id: row.run_id,
       project,
@@ -348,6 +350,7 @@ export class QaPersistence {
       summary: row.summary,
       progress,
       token_usage: tokenUsage,
+      ...(failure === undefined ? {} : { failure }),
       cancel_requested: row.cancel_requested === 1,
       resumable: (row.generation_status === 'generating' || row.generation_status === 'revising') && row.active_job_owner === null,
       created_at: row.created_at,
@@ -430,6 +433,44 @@ export class QaPersistence {
       const changed = this.#database.prepare(
         'UPDATE qa_runs SET cancel_requested=1,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND cancel_requested=0',
       ).run(now, project.project_id, project.environment_id, runId).changes;
+      return changed === 1;
+    }).immediate();
+  }
+
+  finishGeneration(projectInput: unknown, runId: string, ownerInput: string, outcome: 'blocked' | 'cancelled', summaryInput: string, failure?: unknown): void {
+    const project = this.#assertProject(projectInput);
+    const owner = stableOwner(ownerInput);
+    if (outcome !== 'blocked' && outcome !== 'cancelled') throw new QaPersistenceError('invalid_request', 'QA generation outcome is invalid');
+    const summary = ensureString(summaryInput, 'generation summary', 500);
+    const failureJson = failure === undefined ? null : boundedJson(failure, 20_000, 'QA generation failure');
+    const now = this.#nowIso();
+    this.#database.transaction(() => {
+      const row = this.#findRun(project, runId);
+      if (row.generation_status === outcome && row.execution_status === 'not_started') return;
+      if (row.execution_status !== 'not_started' || row.generation_status === 'awaiting_review' || row.generation_status === 'approved_for_execution' || TERMINAL_GENERATION.has(row.generation_status)) {
+        throw new QaPersistenceError('invalid_state', 'QA generation is not active for this worker');
+      }
+      if (row.active_job_owner !== owner) throw new QaPersistenceError('active_owner_conflict', 'QA generation is not owned by this worker');
+      this.#database.prepare(
+        'UPDATE qa_runs SET generation_status=?,summary=?,failure_json=?,cancel_requested=CASE WHEN ? THEN 1 ELSE cancel_requested END,active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=?',
+      ).run(outcome, summary, failureJson, outcome === 'cancelled' ? 1 : 0, now, now, project.project_id, project.environment_id, runId, owner);
+    }).immediate();
+  }
+
+  cancelGeneration(projectInput: unknown, runId: string, summaryInput = 'QA run cancelled.', failure?: unknown): boolean {
+    const project = this.#assertProject(projectInput);
+    const summary = ensureString(summaryInput, 'generation summary', 500);
+    const failureJson = failure === undefined ? null : boundedJson(failure, 20_000, 'QA generation failure');
+    const now = this.#nowIso();
+    return this.#database.transaction(() => {
+      const row = this.#findRun(project, runId);
+      if (row.generation_status === 'cancelled' && row.execution_status === 'not_started') return false;
+      if (row.execution_status !== 'not_started' || TERMINAL_GENERATION.has(row.generation_status)) {
+        throw new QaPersistenceError('invalid_state', 'QA run cannot be cancelled in its current state');
+      }
+      const changed = this.#database.prepare(
+        'UPDATE qa_runs SET generation_status=\'cancelled\',summary=?,failure_json=?,cancel_requested=1,approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND execution_status=\'not_started\'',
+      ).run(summary, failureJson, now, now, project.project_id, project.environment_id, runId).changes;
       return changed === 1;
     }).immediate();
   }
@@ -762,6 +803,15 @@ export class QaPersistence {
     }).immediate();
   }
 
+  getLatestDecision(projectInput: unknown, runId: string): Decision | null {
+    const project = this.#assertProject(projectInput);
+    this.#findRun(project, runId);
+    const row = this.#database.prepare(
+      'SELECT decision_json FROM qa_decisions WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY created_at DESC,decision_id DESC LIMIT 1',
+    ).get(project.project_id, project.environment_id, runId) as { decision_json: string } | undefined;
+    return row ? (DecisionSchema.parse(parseJson(row.decision_json, 'QA decision')) as Decision) : null;
+  }
+
   recordValidatedReference(projectInput: unknown, runId: string, referenceInput: unknown): ExecutionReference {
     const project = this.#assertProject(projectInput);
     let reference: ExecutionReference;
@@ -783,6 +833,15 @@ export class QaPersistence {
       ).run(project.project_id, project.environment_id, runId, reference.kind, reference.reference_id, reference.revision, json);
       return reference;
     }).immediate();
+  }
+
+  listValidatedReferences(projectInput: unknown, runId: string): ExecutionReference[] {
+    const project = this.#assertProject(projectInput);
+    this.#findRun(project, runId);
+    const rows = this.#database.prepare(
+      'SELECT reference_json FROM qa_validated_references WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY kind,reference_id,revision',
+    ).all(project.project_id, project.environment_id, runId) as Array<{ reference_json: string }>;
+    return rows.map(row => ExecutionReferenceSchema.parse(parseJson(row.reference_json, 'validated reference')) as ExecutionReference);
   }
 
   claimExecution(projectInput: unknown, runId: string, manifestInput: unknown, ownerInput: string): QaExecutionClaim {
