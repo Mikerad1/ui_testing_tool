@@ -26,7 +26,8 @@ assert.equal(memoryBackfillEnabled(), false, 'persistent proposals do not enable
 
 const temp = await mkdtemp(path.join(os.tmpdir(), 'umb-final-archive-smoke-'));
 const secretEnvName = 'UMB_C2_ARCHIVE_SECRET';
-const secret = `UMB_ARCHIVE_SECRET_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+// Keep this a lowercase alphabetic token so spaCy lemmatization preserves it literally.
+const secret = 'umbarchivesecret';
 const oldSecret = process.env[secretEnvName];
 process.env[secretEnvName] = secret;
 let store;
