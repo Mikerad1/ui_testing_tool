@@ -312,9 +312,10 @@ Keep credentials out of YAML, shell history, source control, and model-visible a
 - [UI Memory Browser product requirements](docs/UI_Memory_Browser_PRD.md)
 - [Enhancement requirements and implementation status](docs/ui_testing_tool_enhancement_prd.md)
 - [Jira UI testing implementation plan](docs/JIRA_UI_TESTING_IMPLEMENTATION_PLAN.md)
+- [QA Engine shared contracts (v1)](docs/QA_ENGINE_CONTRACTS.md) and [versioned fixtures](tests/fixtures/qa-contracts.ts)
 - [Release bundles and platform notes](#release-and-platform-notes)
 
-The operational reference documents implemented interfaces; the PRDs provide requirements and broader product context.
+The operational reference documents implemented interfaces; the PRDs provide requirements and broader product context. The QA Engine contracts define reusable schemas and provider ports only; they are not yet exposed through UMB MCP tools.
 
 ## Release and platform notes
 

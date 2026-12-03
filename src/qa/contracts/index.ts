@@ -1,0 +1,539 @@
+import { z } from 'zod';
+
+/** Version used by the public QA Engine payloads in this module. */
+export const QA_CONTRACT_VERSION = 1 as const;
+
+const stableIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+const revisionSchema = z.string().min(1).max(256);
+const idempotencyKeySchema = z.string().min(1).max(256);
+const boundedSummarySchema = z.string().max(500);
+const timestampSchema = z.string().datetime({ offset: true });
+
+export const QaProjectIdentitySchema = z.object({
+  project_id: stableIdSchema,
+  environment_id: stableIdSchema,
+}).strict();
+export type QaProjectIdentity = z.infer<typeof QaProjectIdentitySchema>;
+
+export const QaSourceTypeSchema = z.enum(['requirement', 'implementation', 'documentation', 'observed_evidence']);
+export type QaSourceType = z.infer<typeof QaSourceTypeSchema>;
+
+export const SourceRefSchema = z.object({
+  source_id: stableIdSchema,
+  source_type: QaSourceTypeSchema,
+  revision: revisionSchema,
+  locator: z.string().min(1).max(2048).optional(),
+}).strict();
+export type SourceRef = z.infer<typeof SourceRefSchema>;
+
+export const ConfidenceSchema = z.number().min(0).max(1);
+
+export const ProvenanceSchema = z.object({
+  method: z.enum(['direct_observation', 'provider_record', 'derived', 'human_authored']),
+  recorded_at: timestampSchema,
+  source_refs: z.array(SourceRefSchema).max(100),
+}).strict();
+export type QaProvenance = z.infer<typeof ProvenanceSchema>;
+
+export const EvidenceChunkSchema = z.object({
+  evidence_id: stableIdSchema,
+  source_ref: SourceRefSchema,
+  content: z.string().max(20_000),
+  confidence: ConfidenceSchema,
+  provenance: ProvenanceSchema,
+}).strict().superRefine((value, ctx) => {
+  if (value.source_ref.source_type !== 'observed_evidence') {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['source_ref', 'source_type'], message: 'Evidence chunks must cite observed_evidence sources' });
+  }
+});
+export type EvidenceChunk = z.infer<typeof EvidenceChunkSchema>;
+
+export const RequirementSchema = z.object({
+  requirement_id: stableIdSchema,
+  revision: revisionSchema,
+  title: z.string().min(1).max(300),
+  description: z.string().max(10_000),
+  acceptance_criteria: z.array(z.string().min(1).max(1000)).min(1).max(50),
+  source_refs: z.array(SourceRefSchema).min(1).max(50),
+}).strict();
+export type Requirement = z.infer<typeof RequirementSchema>;
+
+export const ContextPackSchema = z.object({
+  project: QaProjectIdentitySchema,
+  created_at: timestampSchema,
+  requirements: z.array(RequirementSchema).min(1).max(250),
+  evidence: z.array(EvidenceChunkSchema).max(500),
+  source_refs: z.array(SourceRefSchema).max(500),
+  confidence: ConfidenceSchema,
+  provenance: ProvenanceSchema,
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.requirements.map(item => item.requirement_id), ['requirements'], 'Requirement IDs must be unique', ctx);
+  addDuplicateIssues(value.evidence.map(item => item.evidence_id), ['evidence'], 'Evidence IDs must be unique', ctx);
+});
+export type ContextPack = z.infer<typeof ContextPackSchema>;
+
+export const QaScenarioRevisionSchema = z.object({
+  scenario_id: stableIdSchema,
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  content_hash: z.string().regex(/^[a-f0-9]{64}$/i),
+}).strict();
+export type QaScenarioRevision = z.infer<typeof QaScenarioRevisionSchema>;
+
+const ReviewFeedbackSchema = z.object({
+  scenario_id: stableIdSchema,
+  requirement_id: stableIdSchema.optional(),
+  comment: z.string().min(1).max(2000),
+}).strict();
+export type QaReviewFeedback = z.infer<typeof ReviewFeedbackSchema>;
+
+const HostAuthorizationSchema = z.object({
+  source: z.literal('authenticated_host'),
+  explicit_human_approval: z.literal(true),
+  authorization_id: stableIdSchema,
+  authorized_at: timestampSchema,
+}).strict();
+
+export const DecisionSchema = z.object({
+  decision_id: stableIdSchema,
+  project: QaProjectIdentitySchema,
+  generation_run_id: stableIdSchema,
+  scenario_set_revision: revisionSchema,
+  scenario_revisions: z.array(QaScenarioRevisionSchema).min(1).max(100),
+  selected_scenario_ids: z.array(stableIdSchema).min(1).max(100),
+  decision: z.enum(['approve_and_execute', 'request_changes', 'reject']),
+  feedback: z.array(ReviewFeedbackSchema).max(100),
+  rationale: z.string().max(5000),
+  confidence: ConfidenceSchema,
+  provenance: ProvenanceSchema,
+  idempotency_key: idempotencyKeySchema,
+  decided_at: timestampSchema,
+  host_authorization: HostAuthorizationSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  const revisionIds = new Set(value.scenario_revisions.map(item => item.scenario_id));
+  addDuplicateIssues(value.scenario_revisions.map(item => item.scenario_id), ['scenario_revisions'], 'Scenario revisions must be unique', ctx);
+  addDuplicateIssues(value.selected_scenario_ids, ['selected_scenario_ids'], 'Selected scenario IDs must be unique', ctx);
+  value.selected_scenario_ids.forEach((id, index) => {
+    if (!revisionIds.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['selected_scenario_ids', index], message: 'Selected scenario ID has no reviewed revision' });
+  });
+  value.feedback.forEach((item, index) => {
+    if (!revisionIds.has(item.scenario_id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['feedback', index, 'scenario_id'], message: 'Feedback must target a reviewed scenario' });
+  });
+  if (value.decision === 'approve_and_execute' && !value.host_authorization) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['host_authorization'], message: 'Approval requires an authenticated host authorization attestation' });
+  }
+  if (value.decision !== 'approve_and_execute' && value.host_authorization) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['host_authorization'], message: 'Host execution authorization is only valid for approve_and_execute' });
+  }
+  if (value.decision === 'request_changes' && value.feedback.length === 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['feedback'], message: 'Targeted revision requires feedback' });
+  }
+});
+export type Decision = z.infer<typeof DecisionSchema>;
+
+const ScenarioStepSchema = z.object({
+  step_id: stableIdSchema,
+  instruction: z.string().min(1).max(2000),
+  requirement_ids: z.array(stableIdSchema).max(50),
+}).strict();
+
+export const ScenarioSchema = z.object({
+  scenario_id: stableIdSchema,
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  content_hash: z.string().regex(/^[a-f0-9]{64}$/i),
+  project: QaProjectIdentitySchema,
+  title: z.string().min(1).max(300),
+  description: z.string().max(5000),
+  requirement_ids: z.array(stableIdSchema).min(1).max(100),
+  source_refs: z.array(SourceRefSchema).max(100),
+  steps: z.array(ScenarioStepSchema).min(1).max(100),
+  confidence: ConfidenceSchema,
+  provenance: ProvenanceSchema,
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
+  addDuplicateIssues(value.steps.map(step => step.step_id), ['steps'], 'Scenario step IDs must be unique', ctx);
+  const requirements = new Set(value.requirement_ids);
+  value.steps.forEach((step, stepIndex) => step.requirement_ids.forEach((id, idIndex) => {
+    if (!requirements.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['steps', stepIndex, 'requirement_ids', idIndex], message: 'Step references a requirement outside this scenario' });
+  }));
+});
+/** Scenario objects are revisioned snapshots; consumers must treat all nested data as immutable. */
+export type Scenario = DeepReadonly<z.infer<typeof ScenarioSchema>>;
+
+export const CoverageReportSchema = z.object({
+  total_requirements: z.number().int().min(0).max(250),
+  covered_requirement_ids: z.array(stableIdSchema).max(250),
+  uncovered_requirement_ids: z.array(stableIdSchema).max(250),
+  coverage_percent: z.number().min(0).max(100),
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.covered_requirement_ids, ['covered_requirement_ids'], 'Covered requirement IDs must be unique', ctx);
+  addDuplicateIssues(value.uncovered_requirement_ids, ['uncovered_requirement_ids'], 'Uncovered requirement IDs must be unique', ctx);
+  const covered = new Set(value.covered_requirement_ids);
+  value.uncovered_requirement_ids.forEach((id, index) => {
+    if (covered.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['uncovered_requirement_ids', index], message: 'Requirement cannot be both covered and uncovered' });
+  });
+  if (value.covered_requirement_ids.length + value.uncovered_requirement_ids.length !== value.total_requirements) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['total_requirements'], message: 'Coverage lists must account for every requirement' });
+  }
+  const expectedPercent = value.total_requirements === 0 ? 0 : Math.round(value.covered_requirement_ids.length * 10_000 / value.total_requirements) / 100;
+  if (value.coverage_percent !== expectedPercent) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['coverage_percent'], message: 'Coverage percent must match the covered requirement count' });
+  }
+});
+export type CoverageReport = z.infer<typeof CoverageReportSchema>;
+
+export const QaFailureSchema = z.object({
+  code: z.enum([
+    'invalid_request', 'not_found', 'conflict', 'stale_revision', 'invalid_scenario',
+    'environment_mismatch', 'invalid_reference', 'provider_unavailable', 'generation_failed',
+    'execution_failed', 'capacity_exceeded', 'cancelled', 'internal_error',
+  ]),
+  message: z.string().min(1).max(1000),
+  retryable: z.boolean(),
+  provider: z.enum(['jira', 'pull_request', 'retrieval', 'decision', 'generation', 'execution', 'reporting']).optional(),
+  retry_after_ms: z.number().int().min(0).max(300_000).optional(),
+}).strict();
+export type QaFailure = z.infer<typeof QaFailureSchema>;
+
+export const QaRunStatusSchema = z.enum([
+  'generating', 'awaiting_review', 'revising', 'rejected', 'approved_for_execution',
+  'executing', 'completed', 'partial', 'blocked', 'cancelled',
+]);
+export type QaRunStatus = z.infer<typeof QaRunStatusSchema>;
+
+export const QaGenerationStatusSchema = z.enum(['generating', 'awaiting_review', 'revising', 'rejected', 'approved_for_execution', 'blocked', 'cancelled']);
+export const QaExecutionStatusSchema = z.enum(['not_started', 'executing', 'completed', 'partial', 'blocked', 'cancelled']);
+
+export const QaRunLifecycleSchema = z.object({
+  status: QaRunStatusSchema,
+  generation_status: QaGenerationStatusSchema,
+  execution_status: QaExecutionStatusSchema,
+}).strict().superRefine((value, ctx) => {
+  const projectedStatus = value.execution_status === 'not_started' ? value.generation_status : value.execution_status;
+  if (value.status !== projectedStatus) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['status'], message: 'Overall status must project the active generation or execution status' });
+  }
+  if (value.execution_status !== 'not_started' && value.generation_status !== 'approved_for_execution') {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['execution_status'], message: 'Execution can begin only after generation is approved for execution' });
+  }
+});
+export type QaRunLifecycle = z.infer<typeof QaRunLifecycleSchema>;
+
+export const QaRunRequestSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  requirement_ids: z.array(stableIdSchema).min(1).max(250),
+  source_refs: z.array(SourceRefSchema).max(250),
+  requested_by: stableIdSchema,
+  requested_at: timestampSchema,
+  idempotency_key: idempotencyKeySchema,
+  limits: z.object({ max_scenarios: z.number().int().min(1).max(100), max_evidence_chunks: z.number().int().min(0).max(500) }).strict().optional(),
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
+});
+export type QaRunRequest = z.infer<typeof QaRunRequestSchema>;
+
+export const QaRunResultSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  run_id: stableIdSchema,
+  project: QaProjectIdentitySchema,
+  idempotency_key: idempotencyKeySchema,
+  created_at: timestampSchema,
+  updated_at: timestampSchema,
+  lifecycle: QaRunLifecycleSchema,
+  summary: boundedSummarySchema,
+  scenarios: z.array(ScenarioSchema).max(100),
+  coverage: CoverageReportSchema,
+  decision: DecisionSchema.optional(),
+  failure: QaFailureSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (Date.parse(value.updated_at) < Date.parse(value.created_at)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['updated_at'], message: 'Run update time cannot precede creation time' });
+  value.scenarios.forEach((scenario, index) => {
+    if (!sameProject(value.project, scenario.project)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenarios', index, 'project'], message: 'Scenario project and environment must match the run' });
+  });
+  if (value.decision && !sameProject(value.project, value.decision.project)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['decision', 'project'], message: 'Decision project and environment must match the run' });
+});
+export type QaRunResult = DeepReadonly<z.infer<typeof QaRunResultSchema>>;
+
+const ExecutionReferenceBaseSchema = z.object({
+  reference_id: stableIdSchema,
+  project: QaProjectIdentitySchema,
+  revision: revisionSchema,
+  validated_at: timestampSchema,
+  validated_by: stableIdSchema,
+}).strict();
+
+export const ExecutionReferenceSchema = z.discriminatedUnion('kind', [
+  ExecutionReferenceBaseSchema.extend({ kind: z.literal('run') }).strict(),
+  ExecutionReferenceBaseSchema.extend({ kind: z.literal('assertion') }).strict(),
+  ExecutionReferenceBaseSchema.extend({ kind: z.literal('evidence') }).strict(),
+]);
+export type ExecutionReference = z.infer<typeof ExecutionReferenceSchema>;
+
+export const ExecutionHandoffManifestSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  run_id: stableIdSchema,
+  project: QaProjectIdentitySchema,
+  target: QaProjectIdentitySchema,
+  idempotency_key: idempotencyKeySchema,
+  scenario_set_revision: revisionSchema,
+  selected_scenario_revisions: z.array(QaScenarioRevisionSchema).min(1).max(100),
+  decision: DecisionSchema,
+  validated_references: z.array(ExecutionReferenceSchema).max(100),
+  created_at: timestampSchema,
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.selected_scenario_revisions.map(item => item.scenario_id), ['selected_scenario_revisions'], 'Selected scenario revisions must be unique', ctx);
+  if (!sameProject(value.project, value.target)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['target'], message: 'Execution target must match the approved project and environment' });
+  if (!sameProject(value.project, value.decision.project)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['decision', 'project'], message: 'Decision project and environment must match the execution target' });
+  if (value.decision.decision !== 'approve_and_execute') ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['decision', 'decision'], message: 'Execution requires an approve_and_execute decision' });
+  if (value.decision.generation_run_id !== value.run_id) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['decision', 'generation_run_id'], message: 'Decision must reference this generated run' });
+  if (value.decision.scenario_set_revision !== value.scenario_set_revision) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['decision', 'scenario_set_revision'], message: 'Decision scenario set revision is stale' });
+  const selectedIds = value.selected_scenario_revisions.map(item => item.scenario_id);
+  const decisionIds = value.decision.selected_scenario_ids;
+  if (!sameStringSet(selectedIds, decisionIds)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['selected_scenario_revisions'], message: 'Execution scenarios must equal the approved selected scenario IDs' });
+  const manifestRevisions = new Map(value.selected_scenario_revisions.map(item => [item.scenario_id, `${item.revision}:${item.content_hash.toLowerCase()}`]));
+  for (const reviewed of value.decision.scenario_revisions) {
+    if (manifestRevisions.has(reviewed.scenario_id) && manifestRevisions.get(reviewed.scenario_id) !== `${reviewed.revision}:${reviewed.content_hash.toLowerCase()}`) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['selected_scenario_revisions'], message: 'Execution scenario revision differs from the approved revision' });
+    }
+  }
+  value.validated_references.forEach((reference, index) => {
+    if (!sameProject(value.project, reference.project)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['validated_references', index, 'project'], message: 'Reference project and environment must match the execution target' });
+  });
+});
+export type ExecutionHandoffManifest = DeepReadonly<z.infer<typeof ExecutionHandoffManifestSchema>>;
+
+export const McpStartRequestSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  request: QaRunRequestSchema,
+}).strict();
+export type McpStartRequest = z.infer<typeof McpStartRequestSchema>;
+
+export const McpStartResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  created: z.boolean(),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpStartResponse = z.infer<typeof McpStartResponseSchema>;
+
+const McpRunAddressSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+}).strict();
+export const McpStatusRequestSchema = McpRunAddressSchema.extend({ cursor: z.string().min(1).max(256).optional() }).strict();
+export type McpStatusRequest = z.infer<typeof McpStatusRequestSchema>;
+
+export const McpStatusResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  updated_at: timestampSchema,
+  summary: boundedSummarySchema,
+  next_cursor: z.string().min(1).max(256).optional(),
+}).strict();
+export type McpStatusResponse = z.infer<typeof McpStatusResponseSchema>;
+
+const ScenarioSummarySchema = z.object({
+  scenario_id: stableIdSchema,
+  revision: z.number().int().min(1),
+  title: z.string().min(1).max(300),
+  summary: z.string().max(300),
+  confidence: ConfidenceSchema,
+}).strict();
+export type QaScenarioSummary = z.infer<typeof ScenarioSummarySchema>;
+const CoverageSummarySchema = z.object({
+  total_requirements: z.number().int().min(0).max(250),
+  covered_count: z.number().int().min(0).max(250),
+  uncovered_count: z.number().int().min(0).max(250),
+  coverage_percent: z.number().min(0).max(100),
+}).strict().superRefine((value, ctx) => {
+  if (value.covered_count + value.uncovered_count !== value.total_requirements) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['total_requirements'], message: 'Coverage summary counts must account for every requirement' });
+  const expected = value.total_requirements === 0 ? 0 : Math.round(value.covered_count * 10_000 / value.total_requirements) / 100;
+  if (value.coverage_percent !== expected) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['coverage_percent'], message: 'Coverage percent must match the covered requirement count' });
+});
+export type QaCoverageSummary = z.infer<typeof CoverageSummarySchema>;
+
+export const McpResultRequestSchema = McpRunAddressSchema.extend({
+  cursor: z.string().min(1).max(256).optional(),
+  page_size: z.number().int().min(1).max(25).default(10),
+}).strict();
+export type McpResultRequest = z.infer<typeof McpResultRequestSchema>;
+
+export const McpResultResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  scenarios: z.array(ScenarioSummarySchema).max(25),
+  coverage: CoverageSummarySchema,
+  summary: boundedSummarySchema,
+  next_cursor: z.string().min(1).max(256).optional(),
+}).strict();
+export type McpResultResponse = z.infer<typeof McpResultResponseSchema>;
+
+export const McpCancelRequestSchema = McpRunAddressSchema.extend({
+  idempotency_key: idempotencyKeySchema,
+  reason: z.string().max(500).optional(),
+}).strict();
+export type McpCancelRequest = z.infer<typeof McpCancelRequestSchema>;
+
+export const McpCancelResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  accepted: z.boolean(),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpCancelResponse = z.infer<typeof McpCancelResponseSchema>;
+
+export type QaContractValidationCode = 'stale_revision' | 'invalid_scenario' | 'environment_mismatch' | 'invalid_reference' | 'run_mismatch';
+export class QaContractValidationError extends Error {
+  readonly code: QaContractValidationCode;
+  constructor(code: QaContractValidationCode, message: string) {
+    super(message);
+    this.name = 'QaContractValidationError';
+    this.code = code;
+  }
+}
+
+export type ReviewValidationContext = {
+  project: QaProjectIdentity;
+  generation_run_id: string;
+  scenario_set_revision: string;
+  scenarios: readonly Scenario[];
+};
+
+/** Validate a review against the current immutable scenario snapshot before accepting it. */
+export function validateReviewDecision(input: unknown, current: ReviewValidationContext): Decision {
+  const decision = DecisionSchema.parse(input);
+  assertSameEnvironment(decision.project, current.project);
+  if (decision.generation_run_id !== current.generation_run_id) throw new QaContractValidationError('run_mismatch', 'Review references a different generation run');
+  if (decision.scenario_set_revision !== current.scenario_set_revision) throw new QaContractValidationError('stale_revision', 'Review references a stale scenario set revision');
+  const currentScenarios = new Map(current.scenarios.map(scenario => [scenario.scenario_id, scenario]));
+  const reviewedScenarios = new Map(decision.scenario_revisions.map(scenario => [scenario.scenario_id, scenario]));
+  assertCurrentScenarioRevisions(reviewedScenarios, currentScenarios);
+  for (const scenarioId of decision.selected_scenario_ids) {
+    const actual = currentScenarios.get(scenarioId);
+    if (!actual) throw new QaContractValidationError('invalid_scenario', `Selected scenario ${scenarioId} does not exist in this run`);
+  }
+  for (const feedback of decision.feedback) {
+    if (!currentScenarios.has(feedback.scenario_id)) throw new QaContractValidationError('invalid_scenario', `Feedback targets unknown scenario ${feedback.scenario_id}`);
+  }
+  return decision;
+}
+
+export type ExecutionValidationContext = ReviewValidationContext & {
+  known_references: readonly ExecutionReference[];
+};
+
+/** Validate the approved handoff, current scenario revisions, target identity and existing references. */
+export function validateExecutionHandoff(input: unknown, current: ExecutionValidationContext): ExecutionHandoffManifest {
+  const manifest = ExecutionHandoffManifestSchema.parse(input);
+  assertSameEnvironment(manifest.project, current.project);
+  assertSameEnvironment(manifest.target, current.project);
+  if (manifest.run_id !== current.generation_run_id) throw new QaContractValidationError('run_mismatch', 'Execution handoff references a different generation run');
+  if (manifest.scenario_set_revision !== current.scenario_set_revision) throw new QaContractValidationError('stale_revision', 'Execution handoff references a stale scenario set revision');
+  const currentScenarios = new Map(current.scenarios.map(scenario => [scenario.scenario_id, scenario]));
+  const reviewedScenarios = new Map(manifest.decision.scenario_revisions.map(scenario => [scenario.scenario_id, scenario]));
+  assertCurrentScenarioRevisions(reviewedScenarios, currentScenarios);
+  const selectedIds = new Set(manifest.selected_scenario_revisions.map(item => item.scenario_id));
+  for (const selected of manifest.selected_scenario_revisions) {
+    const actual = currentScenarios.get(selected.scenario_id);
+    if (!actual) throw new QaContractValidationError('invalid_scenario', `Selected scenario ${selected.scenario_id} does not exist in this run`);
+    if (selected.revision !== actual.revision || selected.content_hash.toLowerCase() !== actual.content_hash.toLowerCase()) {
+      throw new QaContractValidationError('stale_revision', `Selected scenario ${selected.scenario_id} has changed since approval`);
+    }
+  }
+  for (const feedback of manifest.decision.feedback) {
+    if (!currentScenarios.has(feedback.scenario_id)) throw new QaContractValidationError('invalid_scenario', `Feedback targets unknown scenario ${feedback.scenario_id}`);
+  }
+  const knownReferences = new Set(current.known_references.map(referenceKey));
+  for (const reference of manifest.validated_references) {
+    assertSameEnvironment(reference.project, current.project);
+    if (!knownReferences.has(referenceKey(reference))) throw new QaContractValidationError('invalid_reference', `Reference ${reference.kind}:${reference.reference_id} was not validated for this project and environment`);
+  }
+  if (selectedIds.size !== manifest.decision.selected_scenario_ids.length) throw new QaContractValidationError('invalid_scenario', 'Approved scenario selection is inconsistent');
+  return manifest;
+}
+
+export type QaPortResult<T> = { ok: true; value: T } | { ok: false; error: QaFailure };
+export type QaExecutionSummary = { status: 'completed' | 'partial' | 'blocked' | 'cancelled'; summary: string; assertion_count: number; passed_assertion_count: number };
+
+/** Provider ports are injected by the host; this contract module contains no network adapters. */
+export interface JiraPort {
+  getRequirements(input: { project: QaProjectIdentity; requirement_ids: readonly string[] }): Promise<QaPortResult<Requirement[]>>;
+}
+export interface PullRequestPort {
+  getSourceRefs(input: { project: QaProjectIdentity; pull_request_id: string; revision?: string }): Promise<QaPortResult<SourceRef[]>>;
+}
+export interface RetrievalPort {
+  retrieve(input: { project: QaProjectIdentity; requirements: readonly Requirement[]; source_refs: readonly SourceRef[] }): Promise<QaPortResult<ContextPack>>;
+}
+export interface DecisionPort {
+  review(input: { project: QaProjectIdentity; generation_run_id: string; scenario_set_revision: string; scenarios: readonly Scenario[] }): Promise<QaPortResult<Decision>>;
+}
+export interface GenerationPort {
+  generate(input: { request: QaRunRequest; context: ContextPack }): Promise<QaPortResult<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }>>;
+}
+export interface ExecutionPort {
+  execute(input: ExecutionHandoffManifest): Promise<QaPortResult<QaExecutionSummary>>;
+  getStatus(input: { project: QaProjectIdentity; run_id: string }): Promise<QaPortResult<QaRunLifecycle>>;
+  cancel(input: { project: QaProjectIdentity; run_id: string; idempotency_key: string }): Promise<QaPortResult<QaRunLifecycle>>;
+}
+export interface ReportingPort {
+  report(input: { result: QaRunResult }): Promise<QaPortResult<null>>;
+}
+export type QaEngineProviders = {
+  jira: JiraPort;
+  pull_request: PullRequestPort;
+  retrieval: RetrievalPort;
+  decision: DecisionPort;
+  generation: GenerationPort;
+  execution: ExecutionPort;
+  reporting: ReportingPort;
+};
+
+function addDuplicateIssues(values: readonly string[], path: (string | number)[], message: string, ctx: z.RefinementCtx): void {
+  const seen = new Set<string>();
+  values.forEach((value, index) => {
+    if (seen.has(value)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...path, index], message });
+    seen.add(value);
+  });
+}
+
+function sameProject(left: QaProjectIdentity, right: QaProjectIdentity): boolean {
+  return left.project_id === right.project_id && left.environment_id === right.environment_id;
+}
+
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && new Set(left).size === left.length && left.every(value => right.includes(value));
+}
+
+function assertSameEnvironment(actual: QaProjectIdentity, expected: QaProjectIdentity): void {
+  if (actual.project_id !== expected.project_id || actual.environment_id !== expected.environment_id) {
+    throw new QaContractValidationError('environment_mismatch', 'Project and environment must match the active QA run');
+  }
+}
+
+function referenceKey(reference: ExecutionReference): string {
+  return `${reference.kind}\u0000${reference.reference_id}\u0000${reference.revision}\u0000${reference.project.project_id}\u0000${reference.project.environment_id}`;
+}
+
+function assertCurrentScenarioRevisions(reviewed: ReadonlyMap<string, QaScenarioRevision>, current: ReadonlyMap<string, Scenario>): void {
+  for (const [scenarioId, revision] of reviewed) {
+    const actual = current.get(scenarioId);
+    if (!actual) throw new QaContractValidationError('invalid_scenario', `Reviewed scenario ${scenarioId} does not exist in this run`);
+    if (revision.revision !== actual.revision || revision.content_hash.toLowerCase() !== actual.content_hash.toLowerCase()) {
+      throw new QaContractValidationError('stale_revision', `Scenario ${scenarioId} has changed since review`);
+    }
+  }
+  for (const scenarioId of current.keys()) {
+    if (!reviewed.has(scenarioId)) throw new QaContractValidationError('stale_revision', `Scenario ${scenarioId} was not present in the reviewed revision`);
+  }
+}
+
+type DeepReadonly<T> = T extends (...args: never[]) => unknown ? T : T extends readonly (infer U)[] ? readonly DeepReadonly<U>[] : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
