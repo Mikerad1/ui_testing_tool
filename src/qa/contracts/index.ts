@@ -28,6 +28,17 @@ export type SourceRef = z.infer<typeof SourceRefSchema>;
 
 export const ConfidenceSchema = z.number().min(0).max(1);
 
+export const QaRetrievalStrategySchema = z.enum(['lexical', 'semantic']);
+export type QaRetrievalStrategy = z.infer<typeof QaRetrievalStrategySchema>;
+
+export const QaRetrievalFallbackReasonSchema = z.enum([
+  'semantic_disabled', 'no_candidates', 'input_too_large',
+  'embedding_unavailable', 'embedding_timeout', 'embedding_invalid_response',
+  'reranker_unavailable', 'reranker_timeout', 'reranker_invalid_response',
+  'semantic_provider_error',
+]);
+export type QaRetrievalFallbackReason = z.infer<typeof QaRetrievalFallbackReasonSchema>;
+
 export const ProvenanceSchema = z.object({
   method: z.enum(['direct_observation', 'provider_record', 'derived', 'human_authored']),
   recorded_at: timestampSchema,
@@ -41,12 +52,73 @@ export const EvidenceChunkSchema = z.object({
   content: z.string().max(20_000),
   confidence: ConfidenceSchema,
   provenance: ProvenanceSchema,
+  mandatory: z.boolean().optional(),
+  ranking_score: z.number().finite().optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.source_ref.source_type !== 'observed_evidence') {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['source_ref', 'source_type'], message: 'Evidence chunks must cite observed_evidence sources' });
   }
 });
 export type EvidenceChunk = z.infer<typeof EvidenceChunkSchema>;
+
+export const QaSemanticCandidateSchema = z.object({
+  candidate_id: stableIdSchema,
+  content: z.string().max(20_000),
+  mandatory: z.boolean().optional(),
+  baseline_rank: z.number().int().min(0).max(500),
+}).strict();
+export type QaSemanticCandidate = z.infer<typeof QaSemanticCandidateSchema>;
+
+export const QaRetrievalMetadataSchema = z.object({
+  strategy: QaRetrievalStrategySchema,
+  model_revision: revisionSchema.optional(),
+  fallback_reason: QaRetrievalFallbackReasonSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.strategy === 'semantic' && !value.model_revision) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model_revision'], message: 'Semantic retrieval metadata requires a model revision' });
+  }
+  if (value.strategy === 'semantic' && value.fallback_reason) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['fallback_reason'], message: 'Semantic retrieval metadata cannot contain a fallback reason' });
+  }
+});
+export type QaRetrievalMetadata = z.infer<typeof QaRetrievalMetadataSchema>;
+
+export const EmbeddingRequestSchema = z.object({
+  project: QaProjectIdentitySchema,
+  model_revision: revisionSchema,
+  texts: z.array(z.string().max(20_000)).min(1).max(500),
+}).strict();
+export type EmbeddingRequest = z.infer<typeof EmbeddingRequestSchema>;
+
+export const EmbeddingResultSchema = z.object({
+  model_revision: revisionSchema,
+  vectors: z.array(z.array(z.number().finite()).min(1).max(4096)).min(1).max(500),
+}).strict().superRefine((value, ctx) => {
+  const dimension = value.vectors[0]?.length;
+  if (dimension === undefined) return;
+  value.vectors.forEach((vector, index) => {
+    if (vector.length !== dimension) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['vectors', index], message: 'Embedding vectors must have a stable dimension' });
+    }
+  });
+});
+export type EmbeddingResult = z.infer<typeof EmbeddingResultSchema>;
+
+export const RerankingRequestSchema = z.object({
+  project: QaProjectIdentitySchema,
+  model_revision: revisionSchema,
+  query: z.string().max(20_000),
+  candidates: z.array(QaSemanticCandidateSchema).min(1).max(500),
+}).strict();
+export type RerankingRequest = z.infer<typeof RerankingRequestSchema>;
+
+export const RerankingResultSchema = z.object({
+  model_revision: revisionSchema,
+  scores: z.array(z.object({ candidate_id: stableIdSchema, score: z.number().finite() }).strict()).min(1).max(500),
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.scores.map(item => item.candidate_id), ['scores'], 'Reranking candidate IDs must be unique', ctx);
+});
+export type RerankingResult = z.infer<typeof RerankingResultSchema>;
 
 export const RequirementSchema = z.object({
   requirement_id: stableIdSchema,
@@ -66,6 +138,7 @@ export const ContextPackSchema = z.object({
   source_refs: z.array(SourceRefSchema).max(500),
   confidence: ConfidenceSchema,
   provenance: ProvenanceSchema,
+  retrieval: QaRetrievalMetadataSchema.optional(),
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirements.map(item => item.requirement_id), ['requirements'], 'Requirement IDs must be unique', ctx);
   addDuplicateIssues(value.evidence.map(item => item.evidence_id), ['evidence'], 'Evidence IDs must be unique', ctx);
@@ -473,6 +546,12 @@ export interface PullRequestPort {
 export interface RetrievalPort {
   retrieve(input: { project: QaProjectIdentity; requirements: readonly Requirement[]; source_refs: readonly SourceRef[] }): Promise<QaPortResult<ContextPack>>;
 }
+export interface EmbeddingPort {
+  embed(input: EmbeddingRequest): Promise<QaPortResult<EmbeddingResult>>;
+}
+export interface RerankingPort {
+  rerank(input: RerankingRequest): Promise<QaPortResult<RerankingResult>>;
+}
 export interface DecisionPort {
   review(input: { project: QaProjectIdentity; generation_run_id: string; scenario_set_revision: string; scenarios: readonly Scenario[] }): Promise<QaPortResult<Decision>>;
 }
@@ -491,6 +570,8 @@ export type QaEngineProviders = {
   jira: JiraPort;
   pull_request: PullRequestPort;
   retrieval: RetrievalPort;
+  embedding?: EmbeddingPort;
+  reranking?: RerankingPort;
   decision: DecisionPort;
   generation: GenerationPort;
   execution: ExecutionPort;
