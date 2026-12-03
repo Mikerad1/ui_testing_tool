@@ -1,5 +1,5 @@
 import {BackfillRecordReadError,type Store} from './store.js';
-import {BackfillRejectedError, type LearningWriter} from './learning-writer.js';
+import {InputPreparationError, type LearningWriter} from './learning-writer.js';
 import type {BackfillInvocationSummary,BackfillSummary} from './backfill-types.js';
 
 export class MemoryBackfillError extends Error {
@@ -28,23 +28,23 @@ export async function backfillMemory(store:Store,writer:LearningWriter,options:{
       const hashes=[];
       for(const item of records){
         try{
-          const redactedHash=item.kind==='node'?await writer.previewBackfillNode(item.record):await writer.previewBackfillEdge(item.record);
-          hashes.push({entityKind:item.kind,entityId:item.record.id,redactedHash});
+          const contentHash=item.kind==='node'?await writer.previewBackfillNode(item.record):await writer.previewBackfillEdge(item.record);
+          hashes.push({entityKind:item.kind,entityId:item.record.id,contentHash});
           // The durable processed status is cleared by the hash update when the
-          // current redacted hash differs; unchanged counts are derived at exit.
+          // current content hash differs; unchanged counts are derived at exit.
         }catch(error){
           store.markMemoryBackfillPending(jobId,{entityKind:item.kind,entityId:item.record.id});
-          if(!(error instanceof BackfillRejectedError)){
+          if(!(error instanceof InputPreparationError)){
             // Persist completed previews from this page before deriving unchanged
             // from durable processed totals; the failed item remains pending.
-            store.setMemoryBackfillRedactedHashes(jobId,hashes);
+            store.setMemoryBackfillContentHashes(jobId,hashes);
             invocation.scanned++;invocation.failed++;
             store.interruptMemoryBackfill(jobId);
             throw new MemoryBackfillError(withUnchanged(store.memoryBackfillSummary(jobId,invocation),invocation),'item');
           }
         }
       }
-      store.setMemoryBackfillRedactedHashes(jobId,hashes);offset+=records.length;
+      store.setMemoryBackfillContentHashes(jobId,hashes);offset+=records.length;
     }
     let cursor:{entityKind:'node'|'edge';entityId:string}|undefined;
     for(;;){
@@ -58,7 +58,7 @@ export async function backfillMemory(store:Store,writer:LearningWriter,options:{
           const committed=item.kind==='node'?await writer.reprocessBackfillNode(jobId,item.record):await writer.reprocessBackfillEdge(jobId,item.record);
           if(committed)invocation.migrated++;else invocation.stale++;
         }catch(error){
-          if(error instanceof BackfillRejectedError){invocation.rejected++;continue;}
+          if(error instanceof InputPreparationError){invocation.rejected++;continue;}
           invocation.failed++;
           store.interruptMemoryBackfill(jobId);
           throw new MemoryBackfillError(withUnchanged(store.memoryBackfillSummary(jobId,invocation),invocation),'item');

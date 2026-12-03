@@ -20,7 +20,7 @@ test('MCP structured Jira table tool validates locally, defaults to dry-run, and
   await mkdir(managed, { recursive: true }); await writeFile(path.join(managed, 'evidence.png'), png); const secondPng = Buffer.from([137,80,78,71,13,10,26,10,4,5,6]); await writeFile(path.join(managed, 'second.png'), secondPng);
   const port = await freePort(), tokenName = 'UMB_MCP_JIRA_TEST_TOKEN', oldUmbToken = process.env[tokenName], oldEmail = process.env.JIRA_EMAIL, oldApiToken = process.env.JIRA_API_TOKEN;
   process.env[tokenName] = 'local-test-token'; process.env.JIRA_EMAIL = 'test@example.invalid'; process.env.JIRA_API_TOKEN = 'mock-token';
-  const config = { project: { id: 'jira-table-test', name: 'test', base_url: 'http://127.0.0.1:3000' }, server: { host: '127.0.0.1', port, auth: { mode: 'token', token_env: tokenName } }, artifacts: { directory: './artifacts', redact_sensitive: true, max_file_bytes: 1000 }, browser: { allowed_origins: [] }, memory: { database: './memory.sqlite' }, knowledge: { path: './knowledge' } } as unknown as Config;
+  const config = { project: { id: 'jira-table-test', name: 'test', base_url: 'http://127.0.0.1:3000' }, server: { host: '127.0.0.1', port, auth: { mode: 'token', token_env: tokenName } }, artifacts: { directory: './artifacts', max_file_bytes: 1000 }, browser: { allowed_origins: [] }, memory: { database: './memory.sqlite' }, knowledge: { path: './knowledge' } } as unknown as Config;
   const calls: string[] = []; let existingComments: Array<{ id: string; body: string }> = [];
   let existingAttachments: Array<{ id: string; filename: string; size: number }> = [];
   let attachmentPosts = 0, commentPosts = 0;

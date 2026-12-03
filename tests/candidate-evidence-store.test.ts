@@ -8,11 +8,11 @@ import {Store,type CandidateObservationInput} from '../src/memory/store.js';
 import {withNlpMetadata} from '../src/memory/learning-types.js';
 import {storeLearningCommit,type EvidenceReference} from '../src/memory/store-internal.js';
 
-const hash='a'.repeat(64),patterns='b'.repeat(64),redaction='c'.repeat(64);
+const hash='a'.repeat(64),patterns='b'.repeat(64);
 function observation(source_key:string,pipeline_fingerprint=hash):CandidateObservationInput{return{
   source_kind:'mcp_node',source_key,source_revision_hash:hash,pipeline_fingerprint,nlp_protocol_version:1,
   python_version:'3.12',spacy_version:'3.8',model_name:'test',model_version:'1',rules_version:'rules',patterns_schema_version:1,
-  patterns_digest:patterns,redaction_policy_fingerprint:redaction,extraction_ready:true,redacted_source_text:'redacted',
+  patterns_digest:patterns,extraction_ready:true,source_text:'raw',
   entities:[{id:'e1',text:'candidate'}],relations:[],links:[],status:'proposed',
 };}
 function commitNode(store:Store,source_key:string,refs:EvidenceReference[],pipeline=hash){
@@ -31,7 +31,7 @@ test('v16 scoped evidence associations validate, persist immutably, and span pip
     store=await Store.open(filename,'evidence-project','local');
     staging=await Store.open(filename,'evidence-project','staging');
     otherProject=await Store.open(filename,'other-project','local');
-     assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as {version:number}).version,17);
+     assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as {version:number}).version,18);
     const v13Triggers=store.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'memory_candidate_observations_%' ORDER BY name").all();
     assert.deepEqual(v13Triggers.map((row:any)=>row.name),['memory_candidate_observations_no_delete','memory_candidate_observations_no_update']);
     assert(v13Triggers.every((row:any)=>row.sql.includes('candidate observations are immutable')));
@@ -103,7 +103,7 @@ test('v16 scoped evidence associations validate, persist immutably, and span pip
     const legacy=observation('legacy-observation');
     const native=new Database(filename);try{
       const legacyId='f'.repeat(64),now=new Date().toISOString();
-      native.prepare(`INSERT INTO memory_candidate_observations(id,project_id,environment,source_kind,source_key,source_revision_hash,pipeline_fingerprint,nlp_protocol_version,python_version,spacy_version,model_name,model_version,rules_version,patterns_schema_version,patterns_digest,redaction_policy_fingerprint,extraction_ready,redacted_source_text,entities_json,relations_json,links_json,status,supersedes_observation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(legacyId,store.projectId,store.memoryEnvironment,legacy.source_kind,legacy.source_key,legacy.source_revision_hash,legacy.pipeline_fingerprint,legacy.nlp_protocol_version,legacy.python_version,legacy.spacy_version,legacy.model_name,legacy.model_version,legacy.rules_version,legacy.patterns_schema_version,legacy.patterns_digest,legacy.redaction_policy_fingerprint,1,legacy.redacted_source_text,JSON.stringify(legacy.entities),JSON.stringify(legacy.relations),JSON.stringify(legacy.links),'proposed',null,now,now);
+      native.prepare(`INSERT INTO memory_candidate_observations(id,project_id,environment,source_kind,source_key,source_revision_hash,pipeline_fingerprint,nlp_protocol_version,python_version,spacy_version,model_name,model_version,rules_version,patterns_schema_version,patterns_digest,extraction_ready,source_text,entities_json,relations_json,links_json,status,supersedes_observation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(legacyId,store.projectId,store.memoryEnvironment,legacy.source_kind,legacy.source_key,legacy.source_revision_hash,legacy.pipeline_fingerprint,legacy.nlp_protocol_version,legacy.python_version,legacy.spacy_version,legacy.model_name,legacy.model_version,legacy.rules_version,legacy.patterns_schema_version,legacy.patterns_digest,legacy.extraction_ready?1:0,legacy.source_text,JSON.stringify(legacy.entities),JSON.stringify(legacy.relations),JSON.stringify(legacy.links),'proposed',null,now,now);
     }finally{native.close();}
     assert.throws(()=>commitNode(store,'legacy-observation',[ref]),/Legacy candidate observations/);
 

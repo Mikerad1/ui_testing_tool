@@ -8,7 +8,6 @@ import { Store } from '../src/memory/store.js';
 import { storeLearningCommit } from '../src/memory/store-internal.js';
 import { withNlpMetadata } from '../src/memory/learning-types.js';
 import { LearningWriter } from '../src/memory/learning-writer.js';
-import { createMemoryRedactor } from '../src/memory/redactor.js';
 
 const sourceRoot = fileURLToPath(new URL('../src/', import.meta.url));
 
@@ -87,7 +86,7 @@ test('Store internal commits require branded NLP attributes before any reconcili
 test('analysis-only LearningWriter cannot invoke any persistent mutation with a real Store',async()=>{
   const directory=await mkdtemp(path.join(os.tmpdir(),'learning-analysis-only-')),store=new Store(path.join(directory,'memory.sqlite'),'analysis-only');
   try{
-    const writer=new LearningWriter(store,undefined,createMemoryRedactor({sensitive_paths:[],sensitive_values_env:[]},{}),false,true);
+    const writer=new LearningWriter(store,undefined,false,true);
     const tables=['nodes','edges','yaml_sources','memory_backfill_jobs','memory_backfill_items','memory_candidate_observations','memory_lifecycle_events'];
     const state=()=>Object.fromEntries(tables.map(table=>[table,store.db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()]));
     const before=state();
@@ -96,8 +95,8 @@ test('analysis-only LearningWriter cannot invoke any persistent mutation with a 
     await assert.rejects(()=>writer.verify('missing','run',{approved:true,source:'local_approver'}),/NLP/);
     await assert.rejects(()=>writer.supersede('old','new'),/NLP/);
     await assert.rejects(()=>writer.commitReconciliation({sources:[],entities:[],edges:[]} as any),/NLP/);
-    await assert.rejects(()=>writer.reprocessBackfillNode('job',{id:'node',type:'note',stable_key:'node',display_name:'Node',attributes:{},payloadHash:'a'.repeat(64),redactedHash:''}),/NLP/);
-    await assert.rejects(()=>writer.reprocessBackfillEdge('job',{id:'edge',from_id:'a',to_id:'b',relation:'MENTIONS',attributes:{},payloadHash:'a'.repeat(64),redactedHash:''}),/NLP/);
+    await assert.rejects(()=>writer.reprocessBackfillNode('job',{id:'node',type:'note',stable_key:'node',display_name:'Node',attributes:{},payloadHash:'a'.repeat(64),contentHash:''}),/NLP/);
+    await assert.rejects(()=>writer.reprocessBackfillEdge('job',{id:'edge',from_id:'a',to_id:'b',relation:'MENTIONS',attributes:{},payloadHash:'a'.repeat(64),contentHash:''}),/NLP/);
     assert.deepEqual(state(),before);
     await writer.close();
   }finally{store.close();await rm(directory,{recursive:true,force:true});}

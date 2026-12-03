@@ -1,5 +1,6 @@
 .slim/deepwork/
 node_modules/
+.env
 dist/
 .umb/
 *.umb-lock

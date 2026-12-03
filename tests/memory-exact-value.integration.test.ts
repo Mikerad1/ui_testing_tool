@@ -79,11 +79,13 @@ test('LearningWriter preserves byte-exact UI values through verification and exa
       assert.equal(result.data.length, 1, `exact search should resolve ${claim.paths.join(', ')}`);
       const {provenance,...exactRow}=result.data[0] as any;
       assert.equal(provenance.status,'provenance_only');
+      const claimNode=claim.type==='screen'?screen:claim.type==='test'?testRecord:validation;
       assert.deepEqual(exactRow, {
-         id: claim.type === 'screen' ? screen.id : claim.type === 'test' ? testRecord.id : validation.id,
+         id: claimNode.id,
         type: claim.type,
         stable_key: claim.key,
          display_name: claim.type === 'screen' ? 'Case-sensitive screen' : claim.type === 'test' ? 'Checkout UI test' : 'Order validation',
+        attributes: JSON.parse(claimNode.attributes_json),
         trust_basis: 'verified_fact',
         matched_paths: claim.paths,
       });

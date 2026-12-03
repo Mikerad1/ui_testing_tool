@@ -28,7 +28,7 @@ export type YamlRecordFingerprint = {
   document_id:string;
   source_path:string;
   raw_hash:string;
-  redacted_hash:string;
+  content_hash:string;
   preparation_key:string;
 };
 

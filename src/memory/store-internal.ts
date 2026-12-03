@@ -2,8 +2,8 @@ import type { CandidateObservationInput, Store } from './store.js';
 import type { YamlReconciliationPlan } from './learning-types.js';
 import type { GraphMutationFinalizer } from './graph-mutation.js';
 
-export type BackfillNodeWrite={jobId:string;id:string;payloadHash:string;redactedHash:string;type:string;stable_key:string;display_name:string;attributes:Record<string,unknown>;observation:CandidateObservationInput};
-export type BackfillEdgeWrite={jobId:string;id:string;payloadHash:string;redactedHash:string;from_id:string;to_id:string;relation:string;attributes:Record<string,unknown>;observation:CandidateObservationInput};
+export type BackfillNodeWrite={jobId:string;id:string;payloadHash:string;contentHash:string;type:string;stable_key:string;display_name:string;attributes:Record<string,unknown>;observation:CandidateObservationInput};
+export type BackfillEdgeWrite={jobId:string;id:string;payloadHash:string;contentHash:string;from_id:string;to_id:string;relation:string;attributes:Record<string,unknown>;observation:CandidateObservationInput};
 export type EvidenceReference={evidence_id:string;run_id:string;subject_node_id:string};
 
 export type ProposedNodeWrite = {

@@ -2,7 +2,6 @@ import { appendFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Store } from '../../src/memory/store.js';
 import { LearningWriter, type NlpProcessor } from '../../src/memory/learning-writer.js';
-import { createMemoryRedactor } from '../../src/memory/redactor.js';
 import { serve } from '../../src/mcp/server.js';
 import type { Config } from '../../src/config/config.js';
 import { withTestEvidence } from '../helpers/learning.js';
@@ -22,7 +21,7 @@ const nlp: NlpProcessor = {
   },
   async shutdown() { await appendFile(log, 'shutdown\n'); },
 };
-const writer = withTestEvidence(new LearningWriter(store, nlp, createMemoryRedactor({ sensitive_paths: [], sensitive_values_env: [] }, {})), store);
+const writer = withTestEvidence(new LearningWriter(store, nlp), store);
 const config = { project: { id: 'stdio-drain' }, memory: { persistent_learning_writes: true } } as Config;
 const stop = await serve(config, store, { revision: 0 } as any, { stdio: true, knowledgeRoot: root, learningWriter: writer });
 

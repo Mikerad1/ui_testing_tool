@@ -60,16 +60,14 @@ async function boundedText(response: Response): Promise<string> {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-function safeResponseError(status: number, body: string) {
-  // Do not surface server-provided text: Jira may echo account details or request data.
-  void body;
-  return `Jira returned HTTP ${status}.`;
+function responseError(status: number, body: string) {
+  return `Jira returned HTTP ${status}: ${body}`;
 }
 
 async function request(fetcher: FetchLike, url: string, init: RequestInit, kind: string): Promise<{ response: Response; text: string }> {
   let response: Response;
   try { response = await fetcher(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(15_000) }); }
-  catch { throw Error(`${kind} request failed before a response.`); }
+  catch (error) { throw Error(`${kind} request failed before a response: ${error instanceof Error ? error.message : String(error)}`); }
   if (response.status >= 300 && response.status < 400) throw Error('Jira redirect refused; credentials were not forwarded.');
   const text = await boundedText(response);
   return { response, text };
@@ -92,7 +90,7 @@ export async function publishJiraScreenshotComment(config: Config, root: string,
     return { row, column };
   });
   const artifacts = config.artifacts;
-  if (!artifacts || !artifacts.redact_sensitive) throw Error('Jira publishing requires artifacts.redact_sensitive: true.');
+  if (!artifacts) throw Error('Jira publishing requires artifact configuration.');
   const artifactRoot = await safePath(root, artifacts.directory, false);
   const managedRoot = await safePath(root, path.join(artifactRoot, '.umb-managed'), false);
   const canonicalManagedRoot = await realpath(managedRoot);
@@ -136,7 +134,7 @@ export async function publishJiraScreenshotComment(config: Config, root: string,
   while (expectedTotal === undefined || inspected < expectedTotal) {
     const pageUrl = `${commentsUrl}?startAt=${inspected}&maxResults=${commentPageSize}`;
     const page = await request(fetcher, pageUrl, { headers: { Authorization: auth, Accept: 'application/json' } }, 'Jira comment inspection');
-    if (!page.response.ok) throw Error(safeResponseError(page.response.status, page.text));
+    if (!page.response.ok) throw Error(responseError(page.response.status, page.text));
     let data: any; try { data = JSON.parse(page.text); } catch { throw Error('Jira returned an invalid comment page.'); }
     if (!Number.isSafeInteger(data?.startAt) || data.startAt !== inspected || !Number.isSafeInteger(data?.total) || data.total < 0 || !Array.isArray(data?.comments)) throw Error('Jira comment pagination metadata is incomplete; refusing to publish because marker absence cannot be established.');
     if (expectedTotal === undefined) {
@@ -149,7 +147,7 @@ export async function publishJiraScreenshotComment(config: Config, root: string,
     if (priorComment) {
       if (!options.structuredResult) return `Already published: matching comment exists on ${options.issueKey}; no write made.`;
       const priorIssue = await request(fetcher, `${issueUrl}?fields=attachment`, { headers: { Authorization: auth, Accept: 'application/json' } }, 'Jira attachment inspection');
-      if (!priorIssue.response.ok) throw Error(safeResponseError(priorIssue.response.status, priorIssue.text));
+      if (!priorIssue.response.ok) throw Error(responseError(priorIssue.response.status, priorIssue.text));
       let priorData: any; try { priorData = JSON.parse(priorIssue.text); } catch { throw Error('Jira returned an invalid issue response.'); }
       if (!Array.isArray(priorData?.fields?.attachment)) throw Error('Jira issue response did not include attachments.');
       const priorAttachments = images.map(image => {
@@ -164,7 +162,7 @@ export async function publishJiraScreenshotComment(config: Config, root: string,
     if (total === 0) break;
   }
   const get = await request(fetcher, `${issueUrl}?fields=attachment`, { headers: { Authorization: auth, Accept: 'application/json' } }, 'Jira attachment inspection');
-  if (!get.response.ok) throw Error(safeResponseError(get.response.status, get.text));
+  if (!get.response.ok) throw Error(responseError(get.response.status, get.text));
   let issue: any; try { issue = JSON.parse(get.text); } catch { throw Error('Jira returned an invalid issue response.'); }
   const attachments = issue?.fields?.attachment;
   if (!Array.isArray(attachments)) throw Error('Jira issue response did not include attachments.');
@@ -178,7 +176,7 @@ export async function publishJiraScreenshotComment(config: Config, root: string,
       let uploaded: { response: Response; text: string };
       try { uploaded = await request(fetcher, `${site}/rest/api/3/issue/${encodeURIComponent(options.issueKey)}/attachments`, { method: 'POST', headers: { Authorization: auth, 'X-Atlassian-Token': 'no-check', Accept: 'application/json' }, body: form }, 'Attachment upload'); }
       catch { throw Error(`Attachment upload outcome is ambiguous; do not retry blindly. Intended filename: ${image.filename}.`); }
-      if (!uploaded.response.ok) throw Error(`Attachment POST outcome may be partial/ambiguous; ${safeResponseError(uploaded.response.status, uploaded.text)} Filename: ${image.filename}. Do not retry blindly.`);
+      if (!uploaded.response.ok) throw Error(`Attachment POST outcome may be partial/ambiguous; ${responseError(uploaded.response.status, uploaded.text)} Filename: ${image.filename}. Do not retry blindly.`);
       let result: any; try { result = JSON.parse(uploaded.text); } catch { throw Error(`Attachment POST outcome is ambiguous; Jira response was invalid. Filename: ${image.filename}. Do not retry blindly.`); }
       attachment = Array.isArray(result) ? result.find((item: any) => item?.filename === image.filename) : undefined;
       if (!attachment?.id) throw Error(`Attachment POST outcome is ambiguous; no confirmed attachment id for ${image.filename}. Do not retry blindly.`);
@@ -190,7 +188,7 @@ export async function publishJiraScreenshotComment(config: Config, root: string,
   let posted: { response: Response; text: string };
   try { posted = await request(fetcher, `${site}/rest/api/2/issue/${encodeURIComponent(options.issueKey)}/comment`, { method: 'POST', headers: { Authorization: auth, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ body }) }, 'Comment creation'); }
   catch { throw Error(`Attachment ${attachment.id} (${filename}) is confirmed, but comment outcome is ambiguous; do not retry blindly. Wiki inline rendering remains experimental.`); }
-  if (!posted.response.ok) throw Error(`Attachment ${attachment.id} (${filename}) is confirmed, but comment POST may be partial/ambiguous: ${safeResponseError(posted.response.status, posted.text)} Do not retry blindly. Wiki inline rendering remains experimental.`);
+  if (!posted.response.ok) throw Error(`Attachment ${attachment.id} (${filename}) is confirmed, but comment POST may be partial/ambiguous: ${responseError(posted.response.status, posted.text)} Do not retry blindly. Wiki inline rendering remains experimental.`);
   if (options.structuredResult) {
     let comment: any; try { comment = JSON.parse(posted.text); } catch { throw Error(`Comment POST outcome is ambiguous; attachment ${attachment.id} (${filename}) is confirmed, but no comment id was returned. Do not retry blindly.`); }
     if (comment?.id == null) throw Error(`Comment POST outcome is ambiguous; attachment ${attachment.id} (${filename}) is confirmed, but no comment id was returned. Do not retry blindly.`);

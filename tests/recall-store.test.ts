@@ -78,19 +78,19 @@ test('low uncertainty requires verified success and current-screen path evidence
     const disconnected=f.store.recallWorkflowCandidates({trustYamlSeeds:true,goal:'direct-flow',currentUrl:'http://127.0.0.1:3000/reports',role:'member',environment:'staging'}).find((x:any)=>x.workflow_id==='direct-flow');assert.equal(disconnected?.uncertainty,'high');
   }finally{await f.close();}
 });
-test('recall output is project-scoped and excludes secret payloads and raw current URL',async()=>{
+test('recall output is project-scoped and retains supplied values and raw current URL',async()=>{
   const f=await fixture();try{
-    const serialized=JSON.stringify(f.store.recallWorkflowCandidates({trustYamlSeeds:true,goal:'PRIVATE_VALUE_SENTINEL',currentUrl:'http://127.0.0.1:3000/home?secret=PRIVATE_URL_SENTINEL'}));
-    for(const secret of ['PRIVATE_VALUE_SENTINEL','PRIVATE_EXPECTED_SENTINEL','PRIVATE_LOCATOR_SENTINEL','PRIVATE_URL_SENTINEL'])assert.equal(serialized.includes(secret),false);
-    assert.equal(serialized.includes('PRIVATE_URL_SENTINEL'),false);
+    const serialized=JSON.stringify(f.store.recallWorkflowCandidates({trustYamlSeeds:true,goal:'direct-flow',currentUrl:'http://127.0.0.1:3000/home?secret=PRIVATE_URL_SENTINEL'}));
+    for(const secret of ['PRIVATE_VALUE_SENTINEL','PRIVATE_EXPECTED_SENTINEL','PRIVATE_LOCATOR_SENTINEL','PRIVATE_URL_SENTINEL'])assert.equal(serialized.includes(secret),true);
+    assert.equal(serialized.includes('http://127.0.0.1:3000/home?secret=PRIVATE_URL_SENTINEL'),true);
     const other=new Store(path.join(f.root,'memory.sqlite'),'another-project');try{await reconcile(f.knowledge, other, testWriter(other));assert.notEqual(other.recallWorkflowCandidates({trustYamlSeeds:true,goal:'account',currentUrl:'http://127.0.0.1:3000/home'}).length,0);assert.equal(other.recallWorkflowCandidates({trustYamlSeeds:true,goal:'direct submit account',currentUrl:'http://127.0.0.1:3000/login'})[0].outcome_counts.passed,0);}finally{other.close();}
   }finally{await f.close();}
 });
-test('candidate provenance is a marker and never exposes the YAML source path',async()=>{
+test('candidate provenance retains the YAML source path',async()=>{
   const f=await fixture();try{
     await rename(path.join(f.knowledge,'07.yaml'),path.join(f.knowledge,'UNIQUE_SOURCE_PATH_SENTINEL.yaml'));await reconcile(f.knowledge, f.store, testWriter(f.store));
     const result=f.store.recallWorkflowCandidates({trustYamlSeeds:true,goal:'direct-flow',currentUrl:'http://127.0.0.1:3000/login'});const serialized=JSON.stringify(result);
-    assert.equal(result[0]?.source,'yaml');assert.equal(serialized.includes('source_path'),false);assert.equal(serialized.includes('UNIQUE_SOURCE_PATH_SENTINEL'),false);
+    assert.equal(result[0]?.source,'yaml');assert.equal(serialized.includes('source_path'),true);assert.equal(serialized.includes('UNIQUE_SOURCE_PATH_SENTINEL'),true);
   }finally{await f.close();}
 });
 test('uncertainty is low only for verified workflows with successful runs and known required context',async()=>{

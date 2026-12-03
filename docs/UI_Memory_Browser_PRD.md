@@ -1,3 +1,5 @@
+> **Current implementation note (December 2026):** Redaction and masking requirements in this historical plan were superseded. Current UMB processes, stores, and returns supplied content without content redaction or browser field/screenshot masking. The legacy config fields are no longer supported.
+
 # Product Requirements Document: UI Memory Browser (UMB)
 
 **Version:** 1.0  

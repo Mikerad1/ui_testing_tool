@@ -77,15 +77,15 @@ function buildRows(filename:string,project:string,environment:string,limit:numbe
         if(row.oversize)return undefined;
         try{
           const attributes=JSON.parse(row.attributes_json);
-          if(row.kind==='node')return{kind:'node',record:{id:row.id,type:row.type,stable_key:row.stable_key,display_name:row.display_name,attributes,payloadHash:hashBackfillNode({type:row.type,stable_key:row.stable_key,display_name:row.display_name,attributes}),redactedHash:''}} as Row;
-          return{kind:'edge',record:{id:row.id,from_id:row.from_node_id,to_id:row.to_node_id,relation:row.relation_type,attributes,payloadHash:hashBackfillEdge({from_id:row.from_node_id,to_id:row.to_node_id,relation:row.relation_type,attributes}),redactedHash:''}} as Row;
+          if(row.kind==='node')return{kind:'node',record:{id:row.id,type:row.type,stable_key:row.stable_key,display_name:row.display_name,attributes,payloadHash:hashBackfillNode({type:row.type,stable_key:row.stable_key,display_name:row.display_name,attributes}),contentHash:''}} as Row;
+          return{kind:'edge',record:{id:row.id,from_id:row.from_node_id,to_id:row.to_node_id,relation:row.relation_type,attributes,payloadHash:hashBackfillEdge({from_id:row.from_node_id,to_id:row.to_node_id,relation:row.relation_type,attributes}),contentHash:''}} as Row;
         }catch{return undefined;}
       }),truncated:hasMore||truncated};
     });
     return tx();
   }catch{throw fail();}finally{db?.close();}
 }
-async function currentState(filename:string,project:string,environment:string,item:Row,pipeline:string,redactedHash:string,mode:JournalMode):Promise<{payloadHash:string;unchanged:boolean}|undefined>{
+async function currentState(filename:string,project:string,environment:string,item:Row,pipeline:string,contentHash:string,mode:JournalMode):Promise<{payloadHash:string;unchanged:boolean}|undefined>{
   await assertSafeWalFiles(filename,mode);
   let db:Database.Database|undefined;
   try{
@@ -117,7 +117,7 @@ async function currentState(filename:string,project:string,environment:string,it
       const processed=Boolean(db!.prepare(`SELECT 1 FROM memory_backfill_items i JOIN memory_backfill_jobs j
         ON j.project_id=i.project_id AND j.environment=i.environment AND j.id=i.job_id
         WHERE i.project_id=? AND i.environment=? AND j.pipeline_fingerprint=? AND i.entity_kind=? AND i.entity_id=?
-          AND i.payload_hash=? AND i.redacted_hash=? AND i.status='processed' LIMIT 1`).get(project,environment,pipeline,item.kind,item.record.id,payloadHash,redactedHash));
+          AND i.payload_hash=? AND i.content_hash=? AND i.status='processed' LIMIT 1`).get(project,environment,pipeline,item.kind,item.record.id,payloadHash,contentHash));
       return{payloadHash,unchanged:processed};
     });
     return tx();

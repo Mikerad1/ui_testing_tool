@@ -15,9 +15,9 @@ export const SEARCH_NORMALIZER_VERSION=unicodeVersion();
 
 export function normalizeSearchText(value:string):string{return value.normalize('NFKC').toLowerCase();}
 function tokensOf(value:string):string[]{return normalizeSearchText(value).match(TOKEN_PATTERN)??[];}
-function isString(value:unknown):value is string{return typeof value==='string'&&value.length>0&&!value.includes('[REDACTED]');}
-function safeRoute(value:string):boolean{return value.startsWith('/')&&!value.startsWith('//')&&!/[?#]/.test(value)&&! /^[A-Za-z][A-Za-z\d+.-]*:/.test(value);}
-function safeUrl(value:string):boolean{if(/[?#]/.test(value))return false;try{const url=new URL(value);return(url.protocol==='http:'||url.protocol==='https:')&&!url.username&&!url.password&&!url.search&&!url.hash;}catch{return false;}}
+function isString(value:unknown):value is string{return typeof value==='string'&&value.length>0;}
+function safeRoute(value:string):boolean{return value.startsWith('/')&&!value.startsWith('//')&&! /^[A-Za-z][A-Za-z\d+.-]*:/.test(value);}
+function safeUrl(value:string):boolean{try{const url=new URL(value);return url.protocol==='http:'||url.protocol==='https:';}catch{return false;}}
 function safeUrlOrRoute(value:string):boolean{return safeUrl(value)||safeRoute(value);}
 function attrsOf(node:NodeRow):Record<string,any>{try{const value=JSON.parse(node.attributes_json);if(value&&typeof value==='object'&&!Array.isArray(value))return value;throw new Error('expected a JSON object');}catch(error){throw new Error(`Malformed attributes_json for memory node ${node.id}; cannot build trusted search index`,{cause:error});}}
 function live(node:NodeRow):boolean{return node.tombstone===0&&node.superseded_by===null&&!['stale','superseded'].includes(node.verification_status)&&node.conflict_status==='none';}
@@ -55,12 +55,11 @@ function currentActionOwner(db:Database.Database,node:NodeRow,view:0|1,attrs:Rec
    const {row,screen}=currentRows[0]!;
   const elements=attrsOf(screen).elements;if(!Array.isArray(elements))return false;
   const matching=elements.filter((element:any)=>element&&typeof element==='object'&&element.id===elementRef);
-  return matching.length===1&&matching[0].sensitive!==true;
+  return matching.length===1;
 }
 
 function collectValues(db:Database.Database,node:NodeRow,view:0|1):Value[]{
   const attrs=attrsOf(node),values:Value[]=[];
-  if(node.type==='ui_element'&&attrs.sensitive===true)return values;
   if(node.type==='action'&&!currentActionOwner(db,node,view,attrs))return values;
   add(values,'canonical_key','exact',node.canonical_key,3);add(values,'display_name','prose',node.display_name,4);add(values,'attributes.id','exact',attrs.id,3);
   switch(node.type){
@@ -72,13 +71,13 @@ function collectValues(db:Database.Database,node:NodeRow,view:0|1):Value[]{
       add(values,'attributes.route','exact',attrs.route,3,safeRoute);
       if(Array.isArray(attrs.elements)){
         const ids=attrs.elements.filter((element:any)=>element&&typeof element==='object'&&isString(element.id));
-        attrs.elements.forEach((element:any,i:number)=>{if(!element||typeof element!=='object'||element.sensitive===true||!isString(element.id)||ids.filter(candidate=>candidate.id===element.id).length!==1)return;
+        attrs.elements.forEach((element:any,i:number)=>{if(!element||typeof element!=='object'||!isString(element.id)||ids.filter(candidate=>candidate.id===element.id).length!==1)return;
           add(values,`attributes.elements[${i}].id`,'exact',element.id,3);add(values,`attributes.elements[${i}].description`,'prose',element.description,1);
           fields(values,`attributes.elements[${i}].locator`,element.locator,3);
           if(Array.isArray(element.fallback_locators))element.fallback_locators.forEach((loc:any,j:number)=>fields(values,`attributes.elements[${i}].fallback_locators[${j}]`,loc,3));
         });
       }
-      if(Array.isArray(attrs.actions))attrs.actions.forEach((action:any,i:number)=>{if(!action||typeof action!=='object'||!isString(action.element)||!Array.isArray(attrs.elements))return;const matches=attrs.elements.filter((element:any)=>element&&typeof element==='object'&&element.id===action.element);if(matches.length!==1||matches[0].sensitive===true)return;add(values,`attributes.actions[${i}].id`,'exact',action.id,3);add(values,`attributes.actions[${i}].element`,'exact',action.element,3);add(values,`attributes.actions[${i}].effect.navigates_to`,'exact',action.effect?.navigates_to,3);});break;
+      if(Array.isArray(attrs.actions))attrs.actions.forEach((action:any,i:number)=>{if(!action||typeof action!=='object'||!isString(action.element)||!Array.isArray(attrs.elements))return;const matches=attrs.elements.filter((element:any)=>element&&typeof element==='object'&&element.id===action.element);if(matches.length!==1)return;add(values,`attributes.actions[${i}].id`,'exact',action.id,3);add(values,`attributes.actions[${i}].element`,'exact',action.element,3);add(values,`attributes.actions[${i}].effect.navigates_to`,'exact',action.effect?.navigates_to,3);});break;
     case'ui_element':fields(values,'attributes.locator',attrs.locator,3);if(Array.isArray(attrs.fallback_locators))attrs.fallback_locators.forEach((loc:any,i:number)=>fields(values,`attributes.fallback_locators[${i}]`,loc,3));add(values,'attributes.description','prose',attrs.description,1);break;
     case'action':add(values,'attributes.element','exact',attrs.element,3);add(values,'attributes.effect.navigates_to','exact',attrs.effect?.navigates_to,3);break;
     case'workflow':

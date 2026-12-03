@@ -14,7 +14,7 @@ test('v14 rebuild streams and indexes every project/environment scope and rolls 
   try{
     first=new Store(filename,'index-project-a');second=new Store(filename,'index-project-b','staging');
     const firstId=first.applicationSubject()!.id,secondId=second.applicationSubject()!.id;first.close();first=undefined;second.close();second=undefined;
-      const legacy=new Database(filename);legacy.exec('DROP INDEX memory_audit_verify_subject_latest; DROP INDEX evidence_assertion_provenance_lookup; DROP INDEX memory_search_edges_from_bounded; DROP INDEX memory_search_edges_to_bounded; DROP TABLE memory_candidate_evidence_refs; DROP TABLE memory_lifecycle_events; DROP TABLE memory_search_tokens; DROP TABLE memory_search_values; DROP TABLE memory_search_df; DROP TABLE memory_search_state; DELETE FROM schema_migrations WHERE version IN (14,15,16,17)');legacy.close();
+      const legacy=new Database(filename);legacy.exec('DROP INDEX memory_audit_verify_subject_latest; DROP INDEX evidence_assertion_provenance_lookup; DROP INDEX memory_search_edges_from_bounded; DROP INDEX memory_search_edges_to_bounded; DROP TABLE memory_candidate_evidence_refs; DROP TABLE memory_lifecycle_events; DROP TABLE memory_search_tokens; DROP TABLE memory_search_values; DROP TABLE memory_search_df; DROP TABLE memory_search_state; DELETE FROM schema_migrations WHERE version IN (14,15,16,17,18)');legacy.close();
     reopened=await Store.open(filename,'index-project-a');
     assert.equal((reopened.db.prepare('SELECT count(*) count FROM memory_search_state').get() as any).count,2);
     assert.equal((reopened.db.prepare('SELECT DISTINCT normalizer_version FROM memory_search_state').get() as any).normalizer_version,SEARCH_NORMALIZER_VERSION);assert.equal((reopened.db.prepare('SELECT DISTINCT ranker_version FROM memory_search_state').get() as any).ranker_version,SEARCH_RANKER_VERSION);
@@ -22,7 +22,7 @@ test('v14 rebuild streams and indexes every project/environment scope and rolls 
     assert.equal((reopened.db.prepare('SELECT count(*) count FROM memory_search_values WHERE node_id=? AND trust_view=0').get(secondId) as any).count>0,true);
     reopened.close();reopened=undefined;
 
-      const broken=new Database(filename);broken.exec('DROP INDEX memory_audit_verify_subject_latest; DROP INDEX evidence_assertion_provenance_lookup; DROP INDEX memory_search_edges_from_bounded; DROP INDEX memory_search_edges_to_bounded; DROP TABLE memory_candidate_evidence_refs; DROP TABLE memory_lifecycle_events; DROP TABLE memory_search_tokens; DROP TABLE memory_search_values; DROP TABLE memory_search_df; DROP TABLE memory_search_state; DELETE FROM schema_migrations WHERE version IN (14,15,16,17)');
+      const broken=new Database(filename);broken.exec('DROP INDEX memory_audit_verify_subject_latest; DROP INDEX evidence_assertion_provenance_lookup; DROP INDEX memory_search_edges_from_bounded; DROP INDEX memory_search_edges_to_bounded; DROP TABLE memory_candidate_evidence_refs; DROP TABLE memory_lifecycle_events; DROP TABLE memory_search_tokens; DROP TABLE memory_search_values; DROP TABLE memory_search_df; DROP TABLE memory_search_state; DELETE FROM schema_migrations WHERE version IN (14,15,16,17,18)');
     broken.prepare(`INSERT INTO nodes(id,project_id,environment,type,stable_key,canonical_key,display_name,attributes_json,origin,verification_status,confidence) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run('legacy-too-wide','index-project-b','staging','screen','legacy-too-wide','legacy-too-wide','x'.repeat(16*1024+1),'{}','agent','proposed',0.5);broken.close();
      await assert.rejects(Store.open(filename,'index-project-a'),/legacy-too-wide.*16384 UTF-8 bytes/);
      const inspect=new Database(filename);try{assert.equal((inspect.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version,13);assert.equal(inspect.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_search_values'").get(),undefined);assert.equal((inspect.prepare('SELECT count(*) count FROM nodes WHERE id=?').get('legacy-too-wide') as any).count,1);}finally{inspect.close();}
@@ -32,7 +32,7 @@ test('v14 rebuild streams and indexes every project/environment scope and rolls 
   }finally{reopened?.close();first?.close();second?.close();await rm(root,{recursive:true,force:true});}
 });
 
-test('incremental index tracks trust-view postings, DF deltas, generations, and fails closed for sensitive actions',async()=>{
+test('incremental index tracks trust-view postings, DF deltas, generations, and indexes declared source fields regardless of former sensitivity flags',async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'memory-search-incremental-')),filename=path.join(root,'memory.sqlite');let store:Store|undefined;
   try{
     store=new Store(filename,'search-project');
@@ -47,9 +47,9 @@ test('incremental index tracks trust-view postings, DF deltas, generations, and 
     const screen=ids.find(row=>row.type==='screen')!,action=ids.find(row=>row.type==='action')!;
     const values=(id:string,view:number)=>store!.db.prepare('SELECT path,raw_value,value_hash FROM memory_search_values WHERE project_id=? AND environment=? AND node_id=? AND trust_view=?').all(store!.projectId,store!.memoryEnvironment,id,view) as Array<{path:string;raw_value:string;value_hash:string}>;
     assert.deepEqual(values(screen.id,0),[],'YAML seed is absent from verified-only view');
-    const seeded=values(screen.id,1);assert(seeded.some(row=>row.path==='attributes.elements[0].description'&&row.raw_value==='Public payment description'));assert.equal(seeded.some(row=>row.raw_value.includes('PRIVATE_SENTINEL')||row.raw_value==='private-selector'),false);
+    const seeded=values(screen.id,1);assert(seeded.some(row=>row.path==='attributes.elements[0].description'&&row.raw_value==='Public payment description'));assert.equal(seeded.some(row=>row.raw_value.includes('PRIVATE_SENTINEL')),true);assert.equal(seeded.some(row=>row.raw_value==='private-selector'),true);
      assert.equal((store.db.prepare('SELECT 1 FROM memory_search_tokens WHERE project_id=? AND environment=? AND node_id=? AND token=?').get(store.projectId,store.memoryEnvironment,screen.id,'payment')!==undefined),true);
-     assert.equal(seeded.some(row=>row.path==='attributes.actions[0].id'),true);assert.equal(seeded.some(row=>row.path==='attributes.actions[1].id'),false);
+     assert.equal(seeded.some(row=>row.path==='attributes.actions[0].id'),true);assert.equal(seeded.some(row=>row.path==='attributes.actions[1].id'),true);
      storeLearningCommit.preparedEdge(store,{from_id:screen.id,to_id:action.id,relation:'TRIGGERED_BY',attributes:withNlpMetadata({},'ignored')});
      const actionValues=values(action.id,1);assert.equal(actionValues.length>0,true);assert.equal(actionValues.some(row=>row.raw_value==='Graph action display'),true);
      store.close();store=undefined;
@@ -62,7 +62,7 @@ test('incremental index tracks trust-view postings, DF deltas, generations, and 
     const update=makePlan();update.entities[0]!.attrs=withNlpMetadata({id:'checkout',elements:[{id:'public-element',sensitive:true,description:'Public payment description',locator:{by:'test_id',value:'public-control'}},{id:'private-element',sensitive:true,description:'PRIVATE_SENTINEL',locator:{value:'private-selector'}}],actions:[{id:'safe-action',element:'public-element',effect:{navigates_to:'receipt'}}]},'ignored');update.entities[0]!.hash='b'.repeat(64);update.sources[0]!.hash='b'.repeat(64);update.entities[1]!.hash='b'.repeat(64);update.edges[0]!.source=source;
     storeLearningCommit.reconciliation(store,update as any);
     const after=(store.db.prepare('SELECT generation FROM memory_search_state WHERE project_id=? AND environment=?').get(store.projectId,store.memoryEnvironment) as any).generation;
-    assert.equal(after,generation+1);assert.equal(values(action.id,1).length,0,'dependent graph action is excluded when its owning element becomes sensitive');assert.equal(values(screen.id,1).some(row=>row.path.startsWith('attributes.elements[0].')),false);assert.equal(df('public'),0);
+    assert.equal(after,generation+1);assert(values(action.id,1).length>0,'action remains indexed regardless of the source element flag');assert.equal(values(screen.id,1).some(row=>row.path.startsWith('attributes.elements[0].')),true);assert.equal(df('public'),1);
     const beforeNodes=(store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get(store.projectId) as any).count,beforeGeneration=after;
     assert.throws(()=>storeLearningCommit.proposedNode(store!,{type:'validation_rule',stable_key:'too-wide',display_name:'Too wide',attributes:withNlpMetadata({description:'x'.repeat(16*1024)},'ignored')}),/searchable values exceed 16384 UTF-8 bytes/);
     assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get(store.projectId) as any).count,beforeNodes);assert.equal((store.db.prepare('SELECT generation FROM memory_search_state WHERE project_id=? AND environment=?').get(store.projectId,store.memoryEnvironment) as any).generation,beforeGeneration);

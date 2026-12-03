@@ -25,20 +25,20 @@ async function seedLegacyGraph(store:Store,filename:string){
   runFixtureSql(filename,"INSERT INTO edges(id,project_id,environment,from_node_id,to_node_id,relation_type,attributes_json,origin,verification_status,stable_key) VALUES('legacy-edge',?,?,?,'legacy-note','MENTIONS','{\"private\":\"EDGE_SENTINEL\",\"summary\":\"Home\",\"action\":\"open\"}','agent','proposed','legacy-edge')",store.projectId,store.memoryEnvironment,app);
 }
 
-test('memory backfill is redacted, durable, resumable, idempotent, and scoped',async()=>{
+test('memory backfill preserves input, is durable, resumable, idempotent, and scoped',async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'umb-backfill-')),filename=path.join(dir,'memory.sqlite');
   const staging=new Store(filename,'backfill-project','staging');let production:Store|undefined;
   try{
     await seedLegacyGraph(staging,filename);
-    const inputs:string[]=[],writer=testLearningWriter(staging,{inputs,sensitivePaths:['/attributes/private'],candidateMentions:true});
+    const inputs:string[]=[],writer=testLearningWriter(staging,{inputs,candidateMentions:true});
     const first=await backfillMemory(staging,writer,{batchSize:1});
     assert.equal(first.status,'completed');assert.equal(first.total,3);assert.equal(first.processed,3);assert.equal(first.pending,0);
     assert.deepEqual(first.invocation,{scanned:3,migrated:3,merged:0,rejected:0,stale:0,failed:0,unchanged:0});
     assertInvocationAccounting(first);
-    assert.equal(inputs.length,3);assert(inputs.every(input=>!input.includes('BACKFILL_SENTINEL')&&!input.includes('EDGE_SENTINEL')));
+    assert.equal(inputs.length,3);assert(inputs.some(input=>input.includes('BACKFILL_SENTINEL')));assert(inputs.some(input=>input.includes('EDGE_SENTINEL')));
     const node=staging.get('legacy-note') as any,edge=(staging.listEdges() as any[]).find(row=>row.id==='legacy-edge') as any;
-    assert.equal(node.id,'legacy-note');assert.equal(node.display_name,'Old note');assert.equal(JSON.stringify(node.attributes_json).includes('BACKFILL_SENTINEL'),false);
-    assert.equal(JSON.stringify(edge.attributes_json).includes('EDGE_SENTINEL'),false);
+    assert.equal(node.id,'legacy-note');assert.equal(node.display_name,'Old note');assert.equal(node.attributes_json.includes('BACKFILL_SENTINEL'),true);
+    assert.equal(edge.attributes_json.includes('EDGE_SENTINEL'),true);
     const nodeObservation=staging.listCandidateObservations({source_kind:'backfill_node'}).find(row=>row.source_key==='node:legacy-note')!;
     const edgeObservation=staging.listCandidateObservations({source_kind:'backfill_edge'}).find(row=>row.source_key==='edge:legacy-edge')!;
     const firstJobFingerprint=(staging.db.prepare('SELECT pipeline_fingerprint FROM memory_backfill_jobs WHERE id=?').get(first.jobId) as any).pipeline_fingerprint;
@@ -47,18 +47,18 @@ test('memory backfill is redacted, durable, resumable, idempotent, and scoped',a
     assert.equal(nodeObservation.status,'proposed');assert.deepEqual(nodeObservation.links,[]);assert.equal(nodeObservation.extraction_ready,true);
     assert.equal(edgeObservation.status,'proposed');assert.deepEqual(edgeObservation.links,[]);
     for(const observation of [nodeObservation,edgeObservation]){
-      assert.equal(JSON.stringify(observation).includes('BACKFILL_SENTINEL'),false);assert.equal(JSON.stringify(observation).includes('EDGE_SENTINEL'),false);
-      for(const mention of observation.entities as any[])assert.equal(Array.from(observation.redacted_source_text!).slice(mention.start,mention.end).join(''),mention.text);
+      if(observation.source_kind==='backfill_node')assert.equal(JSON.stringify(observation).includes('BACKFILL_SENTINEL'),true);if(observation.source_kind==='backfill_edge')assert.equal(JSON.stringify(observation).includes('EDGE_SENTINEL'),true);
+      for(const mention of observation.entities as any[])assert.equal(Array.from(observation.source_text!).slice(mention.start,mention.end).join(''),mention.text);
     }
     const edgeCandidates=edgeObservation.entities as any[],edgeRelations=edgeObservation.relations as any[];
     assert.equal(edgeRelations[0].from_candidate_id,edgeCandidates[0].id);assert.equal(edgeRelations[0].to_candidate_id,edgeCandidates[1].id);
-    assert.equal(Array.from(edgeObservation.redacted_source_text!).slice(edgeRelations[0].evidence.start,edgeRelations[0].evidence.end).join(''),edgeRelations[0].evidence.text);
+    assert.equal(Array.from(edgeObservation.source_text!).slice(edgeRelations[0].evidence.start,edgeRelations[0].evidence.end).join(''),edgeRelations[0].evidence.text);
     const repeat=await backfillMemory(staging,writer,{batchSize:1});
     assert.equal(repeat.jobId,first.jobId);assert.equal(repeat.status,'completed');assert.equal(repeat.processed,3);assert.equal(inputs.length,3,'completed rows are not sent through NLP twice');
     assert.deepEqual(repeat.invocation,{scanned:3,migrated:0,merged:0,rejected:0,stale:0,failed:0,unchanged:3});
     assertInvocationAccounting(repeat);
     assert.equal(staging.listCandidateObservations({source_kind:'backfill_node'}).length,2,'same source/revision/pipeline replay is idempotent');
-    const changedWriter=testLearningWriter(staging,{patternsDigest:'c'.repeat(64),modelVersion:'2.0',candidateMentions:true,sensitivePaths:['/attributes/private']});
+    const changedWriter=testLearningWriter(staging,{patternsDigest:'c'.repeat(64),modelVersion:'2.0',candidateMentions:true});
     const changed=await backfillMemory(staging,changedWriter,{batchSize:1});
     assert.notEqual(changed.jobId,first.jobId);assert.equal(changed.status,'completed');
     const changedJobFingerprint=(staging.db.prepare('SELECT pipeline_fingerprint FROM memory_backfill_jobs WHERE id=?').get(changed.jobId) as any).pipeline_fingerprint;
@@ -144,7 +144,7 @@ test('backfill reports content changed during NLP as stale and resumes next invo
   }finally{store?.close();await rm(dir,{recursive:true,force:true});}
 });
 
-test('backfill classifies deterministic redaction rejection separately from item failure',async()=>{
+test('backfill classifies oversized input rejection separately from item failure',async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'umb-backfill-rejected-')),filename=path.join(dir,'memory.sqlite');let store:Store|undefined;
   try{
     store=new Store(filename,'rejected-project');
@@ -187,7 +187,7 @@ test('read-only reindex preview classifies bounded records and leaves project st
     runFixtureSql(filename,"INSERT INTO nodes(id,project_id,environment,type,stable_key,canonical_key,display_name,attributes_json,origin,verification_status,confidence) VALUES('preview-current','preview-project','legacy','note','preview-current','preview-current','Current','{}','agent','proposed',0.5),('preview-change','preview-project','legacy','note','preview-change','preview-change','Change','{}','agent','proposed',0.5),('preview-reject','preview-project','legacy','note','preview-reject','preview-reject','Reject','{}','agent','proposed',0.5),('preview-stale','preview-project','legacy','note','preview-stale','preview-stale','Stale','{}','agent','proposed',0.5)");
     const samePipeline='f'.repeat(64),processedHash='c'.repeat(64),payloadHash=hashBackfillNode({type:'note',stable_key:'preview-current',display_name:'Current',attributes:{}});
     runFixtureSql(filename,"INSERT INTO memory_backfill_jobs(id,project_id,environment,pipeline_fingerprint,status,created_at,updated_at) VALUES('preview-job','preview-project','legacy',?,'completed','now','now')",samePipeline);
-    runFixtureSql(filename,"INSERT INTO memory_backfill_items(project_id,environment,job_id,entity_kind,entity_id,payload_hash,redacted_hash,status,updated_at) VALUES('preview-project','legacy','preview-job','node','preview-current',?,?,'processed','now')",payloadHash,processedHash);
+    runFixtureSql(filename,"INSERT INTO memory_backfill_items(project_id,environment,job_id,entity_kind,entity_id,payload_hash,content_hash,status,updated_at) VALUES('preview-project','legacy','preview-job','node','preview-current',?,?,'processed','now')",payloadHash,processedHash);
     const before=store.db.prepare("SELECT (SELECT count(*) FROM memory_backfill_jobs) jobs,(SELECT count(*) FROM memory_backfill_items) items,(SELECT count(*) FROM memory_candidate_observations) observations,(SELECT count(*) FROM nodes) nodes,(SELECT count(*) FROM edges) edges").get();
     const fileState=async()=>{const fs=await import('node:fs/promises'),result=new Map<string,string>();for(const file of [filename,`${filename}-wal`,`${filename}-shm`])try{result.set(path.basename(file),createHash('sha256').update(await fs.readFile(file)).digest('hex'));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}return result;};
     const analyzer:PreviewAnalyzer={ensureReady:async()=>{},close:async()=>{},analyzeNode:async record=>{

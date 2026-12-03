@@ -10,7 +10,7 @@ const valid={schema_version:1,kind:'workflow',id:'login',name:'Login flow',start
 const validDoc=()=>structuredClone(valid);
 const rejects=(doc:unknown)=>assert.equal(workflowSchema.safeParse(doc).success,false);
 test('accepts a strict login workflow and resolves declared env values only for caller',()=>{
-  const workflow=parseWorkflowDocument(validDoc());assert.equal(workflow.steps.length,6);assert.equal(workflow.variables?.USERNAME?.sensitive,true);
+  const workflow=parseWorkflowDocument(validDoc());assert.equal(workflow.steps.length,6);assert.equal(workflow.variables?.USERNAME?.from_env,'APP_USER');
   const values=resolveWorkflowVariables(workflow,{APP_USER:'local-user',APP_PASSWORD:'local-password'});assert.deepEqual(values,{USERNAME:'local-user',PASSWORD:'local-password'});
 });
 test('accepts PRD-style prefixed screen and role references',()=>{const doc=validDoc() as any;doc.start_screen='screen:login';doc.end_screen='screen:home';doc.requires.role='role:member';doc.steps[1].target.screen='screen:login';assert.equal(workflowSchema.safeParse(doc).success,true);});
@@ -33,6 +33,7 @@ test('accepts only whole-field declared variable references and static environme
   const ok=validDoc();(ok as any).steps[1].value='${{ variables.USERNAME }}';assert.equal(workflowSchema.safeParse(ok).success,true);
   for(const value of ['prefix-${{ variables.USERNAME }}','${{ variables.MISSING }}','${{ variables.USERNAME + "x" }}']){const doc=validDoc();(doc as any).steps[1].value=value;rejects(doc);}
   const doc=validDoc();(doc as any).variables.EXTRA={from_env:'not-valid'};rejects(doc);
+  const oldSensitiveFlag=validDoc() as any;oldSensitiveFlag.variables.USERNAME.sensitive=true;rejects(oldSensitiveFlag);
 });
 test('preflight missing environment errors identify only the variable name',()=>{
   const workflow=parseWorkflowDocument(validDoc());const secret='do-not-leak-this-value';

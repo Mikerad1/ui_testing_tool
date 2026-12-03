@@ -124,14 +124,15 @@ export async function runMemoryDoctor(
           health.patterns_ready ? 'Packaged default patterns loaded; no project pattern file is configured.' : 'No effective pattern rules are available from the packaged defaults.',
           health.patterns_ready ? 'Configure memory.patterns_file to use project rules; packaged defaults are currently active.' : 'Restore or reinstall the packaged rules, or configure memory.patterns_file with project rules.');
       }
-    } catch {
-      add(checks, 'nlp-health', 'fail', 'NLP sidecar could not be reached or returned an invalid health response.', 'Check the configured runtime and sidecar installation.');
+    } catch (error) {
+      const detail=error instanceof Error?error.message:String(error);
+      add(checks, 'nlp-health', 'fail', `NLP sidecar could not be reached or returned an invalid health response: ${detail}`, 'Check the configured runtime and sidecar installation.');
       add(checks, 'nlp-rules-version', 'warning', 'Pattern metadata is unavailable because sidecar health could not be read.');
       add(checks, 'pattern-loading', 'warning', loaded.config.memory.patterns_file
-        ? 'Configured project pattern loading could not be verified because sidecar health is unavailable.'
-        : 'Packaged default pattern loading could not be verified because sidecar health is unavailable.');
+        ? `Configured project pattern loading could not be verified because sidecar health is unavailable: ${detail}`
+        : `Packaged default pattern loading could not be verified because sidecar health is unavailable: ${detail}`);
     } finally {
-      try { await client?.shutdown(); } catch { /* Best-effort cleanup; omit unsafe details. */ }
+      try { await client?.shutdown(); } catch { /* Best-effort cleanup. */ }
     }
   } else {
     add(checks, 'nlp-health', 'fail', 'Sidecar health was not checked because no runtime is available.', 'Configure an existing supported NLP runtime.');

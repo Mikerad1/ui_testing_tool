@@ -20,14 +20,14 @@ const common = { schema_version: z.literal(1), id: z.string().min(1).max(120).re
 const schemas: Record<string, z.ZodTypeAny> = {
   application: z.object({ ...common, kind: z.literal('application'), base_url: z.string().url().optional(), start_screen: z.string().optional(), route_patterns: z.array(z.object({ screen: z.string(), path: z.string() }).strict()).optional() }).strict(),
   role: z.object({ ...common, kind: z.literal('role'), permissions: z.array(z.string().max(150)).optional() }).strict(),
-  screen: z.object({ ...common, kind: z.literal('screen'), route: z.string().optional(), landmarks: z.array(z.object({ locator }).strict()).optional(), elements: z.array(z.object({ id: z.string().min(1).max(120), description: z.string().optional(), locator, fallback_locators: z.array(locator).optional(), sensitive: z.boolean().optional() }).strict()).optional(), actions: z.array(z.object({ id: z.string(), element: z.string(), effect: z.object({ navigates_to: z.string().optional() }).strict().optional() }).strict()).optional() }).strict(),
+  screen: z.object({ ...common, kind: z.literal('screen'), route: z.string().optional(), landmarks: z.array(z.object({ locator }).strict()).optional(), elements: z.array(z.object({ id: z.string().min(1).max(120), description: z.string().optional(), locator, fallback_locators: z.array(locator).optional() }).strict()).optional(), actions: z.array(z.object({ id: z.string(), element: z.string(), effect: z.object({ navigates_to: z.string().optional() }).strict().optional() }).strict()).optional() }).strict(),
   workflow: workflowSchema,
   navigation_rules: z.object({ schema_version: z.literal(1), id: z.string().min(1).max(120).regex(/^[\w-]+$/), name: z.string().min(1).max(300).default('Navigation rules'), kind: z.literal('navigation_rules'), rules: z.array(z.object({ id: z.string().min(1).max(120), from: z.string(), to: z.string(), via: z.object({ action: z.enum(['click', 'navigate']), target: locator.optional() }).strict(), preconditions: z.array(z.record(z.unknown()).refine(value => Object.keys(value).length > 0)).max(20).optional(), verify: z.object({ condition: z.string().min(1).max(120), pattern: z.string().max(500).optional() }).strict().optional() }).strict()) }).strict(),
 };
 
 const toPosixRelative = (root: string, file: string) => path.relative(root, file).split(path.sep).join('/');
 type Doc = { file: string; doc: any; hash: string };
-type RedactedDoc=Doc&{validated:ValidatedYamlDocument};
+type ValidatedDoc=Doc&{validated:ValidatedYamlDocument};
 type PreparedDoc = Doc & { normalized: string; fingerprint:YamlRecordFingerprint; observation?:import('../memory/store.js').CandidateObservationInput };
 type Entity = { type: string; key: string; name: string; attrs: LearningAttributes; hash: string; parent?: string; source: string };
 type Edge = { key: string; from: string; to: string; relation: string; attrs: LearningAttributes; source: string };
@@ -101,20 +101,20 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
     rawDocs.push({file,doc:parsed,hash:rawHash});
   }
 
-  const redactedDocs:RedactedDoc[]=[];
+  const validatedDocs:ValidatedDoc[]=[];
   for(const entry of rawDocs){
     const sourcePath=toPosixRelative(root,entry.file),schema=schemas[entry.doc.kind]!;
     const validated=await writer.validateYamlDocument(entry.doc,{sourcePath,documentKind:entry.doc.kind,documentId:entry.doc.id,rawHash:entry.hash,projectionVersion:YAML_PROJECTION_VERSION},value=>{
-      try{return schema.parse(value);}catch{throw new Error('Redacted knowledge document failed validation');}
+      try{return schema.parse(value);}catch{throw new Error('Knowledge document failed validation');}
     });
-    redactedDocs.push({...entry,doc:validated.value,validated});
+    validatedDocs.push({...entry,doc:validated.value,validated});
   }
 
-  // Validate the complete redacted source set before allowing any NLP cache hit or analysis.
-  validateReferences(redactedDocs);
+  // Validate the complete source set before allowing any NLP cache hit or analysis.
+  validateReferences(validatedDocs);
 
   const docs:PreparedDoc[]=[];
-  for(const entry of redactedDocs){
+  for(const entry of validatedDocs){
     const prepared=await writer.normalizeYamlDocument(entry.validated);
     docs.push({...entry,doc:prepared.value,normalized:prepared.normalized,fingerprint:entry.validated.fingerprint,observation:prepared.observation});
   }

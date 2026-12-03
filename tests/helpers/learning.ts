@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import type { Store } from '../../src/memory/store.js';
-import { createMemoryRedactor } from '../../src/memory/redactor.js';
 import { LearningWriter, type NlpProcessor } from '../../src/memory/learning-writer.js';
 import { withNlpMetadata } from '../../src/memory/learning-types.js';
 
@@ -48,7 +47,7 @@ export function withTestEvidence(writer: LearningWriter, store: Store): TestLear
   return writer as TestLearningWriter;
 }
 
-export function testLearningWriter(store: Store, state: { ready?: boolean; failAnalyze?: boolean; failAtAnalysis?: number; inputs?: string[]; sensitivePaths?: string[]; sensitiveValuesEnv?: string[]; env?: NodeJS.ProcessEnv;python?:string;spacy?:string;model?:string;modelVersion?:string;rules?:string;protocol?:number;patternsDigest?:string;emptyPatterns?:boolean;candidateMentions?:boolean;normalized?:string;onAnalyze?:(text:string,count:number)=>void|Promise<void> } = {}): TestLearningWriter {
+export function testLearningWriter(store: Store, state: { ready?: boolean; failAnalyze?: boolean; failAtAnalysis?: number; inputs?: string[]; env?: NodeJS.ProcessEnv;python?:string;spacy?:string;model?:string;modelVersion?:string;rules?:string;protocol?:number;patternsDigest?:string;emptyPatterns?:boolean;candidateMentions?:boolean;normalized?:string;onAnalyze?:(text:string,count:number)=>void|Promise<void> } = {}): TestLearningWriter {
   let analysisCount = 0;
   const nlp: NlpProcessor = {
     async health() {
@@ -68,7 +67,7 @@ export function testLearningWriter(store: Store, state: { ready?: boolean; failA
     },
     async shutdown() {},
   };
-  return withTestEvidence(new LearningWriter(store, nlp, createMemoryRedactor({ sensitive_paths: state.sensitivePaths ?? [], sensitive_values_env: state.sensitiveValuesEnv ?? [] }, state.env ?? {}), true, false, true), store);
+  return withTestEvidence(new LearningWriter(store, nlp, true, false, true), store);
 }
 
 export function testWriter(store: Store): TestLearningWriter {

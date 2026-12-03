@@ -6,7 +6,6 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import {Store} from '../src/memory/store.js';
 import {LearningWriter,type NlpProcessor} from '../src/memory/learning-writer.js';
-import {createMemoryRedactor} from '../src/memory/redactor.js';
 import {storeLearningCommit} from '../src/memory/store-internal.js';
 import {withNlpMetadata} from '../src/memory/learning-types.js';
 import {withTestEvidence} from './helpers/learning.js';
@@ -51,7 +50,7 @@ function writer(store:Store,options:{failAnalyze?:boolean;emptyPatterns?:boolean
       return{version:3,id:'a',ok:true,op:'analyze',normalized:'fixture normalized',tokens:[],entities,relations};
     },async shutdown(){}
   };
-  return withTestEvidence(new LearningWriter(store,processor,createMemoryRedactor({sensitive_paths:[],sensitive_values_env:[]},{})),store);
+  return withTestEvidence(new LearningWriter(store,processor),store);
 }
 
 const edgeInput=(observation_id:string,description='🌞 Button opens Checkout')=>({observation_id,from_id:'node-from',to_id:'node-to',relation:'NAVIGATES_TO',attributes:{description}});
@@ -75,18 +74,18 @@ test('MCP node observation retries return stable graph ID; fresh observations pr
   }finally{store?.close();await rm(dir,{recursive:true,force:true});}
 });
 
-test('MCP evidence refs are excluded from NLP and persisted candidate/graph content',async()=>{
-  const dir=await mkdtemp(path.join(os.tmpdir(),'umb-mcp-evidence-redaction-'));let store:Store|undefined;
+test('MCP evidence refs remain separate from NLP and graph content',async()=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),'umb-mcp-evidence-source-'));let store:Store|undefined;
   try{
-    store=await Store.open(path.join(dir,'memory.sqlite'),'mcp-evidence-redaction');
+    store=await Store.open(path.join(dir,'memory.sqlite'),'mcp-evidence-source');
     const subject=store.applicationSubject()!,assertion=store.recordAssertion({session_id:'evidence-ref-test',subject_node_id:subject.id,passed:true,observed_count:1});
     const ref={evidence_id:(assertion.evidence as any).id,run_id:assertion.id,subject_node_id:subject.id},inputs:string[]=[];
     const proposal=await writer(store,{inputs}).propose({observation_id:'refs-not-nlp',type:'screen',stable_key:'refs-not-nlp',display_name:'Refs not NLP',evidence_refs:[ref]}) as any;
     assert.equal(inputs.length,1);
     for(const value of Object.values(ref))assert.equal(inputs[0]!.includes(value),false,`NLP input leaked ${value}`);
     const observation=store.listCandidateObservations({source_key:'refs-not-nlp'})[0]!;
-    assert.equal(observation.redacted_source_text!.includes(ref.evidence_id),false);
-    assert.equal(observation.redacted_source_text!.includes(ref.run_id),false);
+    assert.equal(observation.source_text!.includes(ref.evidence_id),false);
+    assert.equal(observation.source_text!.includes(ref.run_id),false);
     const serializedNode=JSON.stringify(store.get(proposal.id));
     assert.equal(serializedNode.includes(ref.evidence_id),false);
     assert.equal(serializedNode.includes(ref.run_id),false);
@@ -104,8 +103,8 @@ test('MCP edge observations preserve candidates, code-point spans, exact links a
     assert.equal(edge.id,repeat.id);const [observation]=store.listCandidateObservations({source_kind:'mcp_edge'});
     assert.equal(observation!.extraction_ready,true);assert.deepEqual(observation!.links,[{kind:'edge',id:edge.id}]);
     const entities=observation!.entities as any[],relations=observation!.relations as any[];
-    assert.equal(entities[0].text,'Button');assert.equal(entities[0].start,Array.from(observation!.redacted_source_text!.slice(0,observation!.redacted_source_text!.indexOf('Button'))).length);
-    assert.equal(Array.from(observation!.redacted_source_text!).slice(entities[0].start,entities[0].end).join(''),entities[0].text);
+    assert.equal(entities[0].text,'Button');assert.equal(entities[0].start,Array.from(observation!.source_text!.slice(0,observation!.source_text!.indexOf('Button'))).length);
+    assert.equal(Array.from(observation!.source_text!).slice(entities[0].start,entities[0].end).join(''),entities[0].text);
     assert.equal(relations[0].from_candidate_id,entities[0].id);assert.equal(relations[0].to_candidate_id,entities[1].id);assert.equal(relations[0].evidence.text,'opens');
     const semanticRepeat=await learning.addEdge({...input,observation_id:'edge-observation-2'}) as any;
     assert.equal(semanticRepeat.id,edge.id);assert.equal(semanticRepeat.conflict_status,'none');assert.equal(store.listCandidateObservations({source_kind:'mcp_edge'}).length,2);
@@ -199,7 +198,7 @@ test('closed graph registry rejects unsupported node types, relations, and endpo
      const evidenceRef={evidence_id:(assertion.evidence as any).id,run_id:assertion.id,subject_node_id:from.id};
      await assert.rejects(()=>learning.addEdge({observation_id:'unsupported-relation',from_id:from.id,to_id:to.id,relation:'links'}));
     await assert.rejects(()=>learning.addEdge({observation_id:'bad-signature',from_id:from.id,to_id:to.id,relation:'HAS_ACTION'}));
-    const observation={source_kind:'mcp_node' as const,source_key:'boundary-node',source_revision_hash:'a'.repeat(64),pipeline_fingerprint:'b'.repeat(64),nlp_protocol_version:3,python_version:'3.12',spacy_version:'3.8',model_name:'test',model_version:'1',rules_version:'r1',patterns_schema_version:1,patterns_digest:'b'.repeat(64),redaction_policy_fingerprint:'c'.repeat(64),extraction_ready:false,entities:[],relations:[],links:[],status:'proposed' as const};
+    const observation={source_kind:'mcp_node' as const,source_key:'boundary-node',source_revision_hash:'a'.repeat(64),pipeline_fingerprint:'b'.repeat(64),nlp_protocol_version:3,python_version:'3.12',spacy_version:'3.8',model_name:'test',model_version:'1',rules_version:'r1',patterns_schema_version:1,patterns_digest:'b'.repeat(64),extraction_ready:false,entities:[],relations:[],links:[],status:'proposed' as const};
      assert.throws(()=>storeLearningCommit.mcpNode(store!,{observation,type:'unsupported_type',stable_key:'bad',display_name:'Bad',attributes:withNlpMetadata({},'normalized')}),/Unsupported memory graph node type/);
      assert.throws(()=>storeLearningCommit.mcpEdge(store!,{observation:{...observation,source_kind:'mcp_edge',source_key:'bad-relation'},evidence_refs:[evidenceRef],from_id:from.id,to_id:to.id,relation:'links',attributes:withNlpMetadata({},'normalized')}),/Unsupported memory graph relation/);
     assert.equal(store.listCandidateObservations().length,2);

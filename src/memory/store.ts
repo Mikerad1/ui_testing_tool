@@ -14,11 +14,12 @@ import {migrateCandidateObservations} from './schema-v13.js';
 import {appendLifecycleEvent,migrateLifecycleEventsV15} from './schema-v15.js';
 import {migrateEvidenceAssociationsV16} from './schema-v16.js';
 import {migrateProvenanceIndexesV17} from './schema-v17.js';
+import {migrateRawContentV18} from './schema-v18.js';
 import {normalizeSearchText, SEARCH_NORMALIZER_VERSION, SEARCH_RANKER_VERSION} from './search-index.js';
 import {commitYamlReconciliation} from './yaml-commit.js';
 import {backupSqlite} from './sqlite-backup.js';
 import {hashBackfillEdge, hashBackfillNode, stableJson, withoutNlpMetadata, type BackfillEdgeValue, type BackfillNodeValue} from './content-fingerprint.js';
-import type {BackfillEdgeRecord, BackfillNodeRecord, BackfillRecord, BackfillRedactedHash, BackfillSummary, BackfillCursor} from './backfill-types.js';
+import type {BackfillEdgeRecord, BackfillNodeRecord, BackfillRecord, BackfillContentHash, BackfillSummary, BackfillCursor} from './backfill-types.js';
 
 type Evidence = { id:string; project_id:string; run_id:string; subject_node_id:string; kind:string; outcome:string; metadata_json:string; artifact_ref:string|null; created_at:string };
 export class BackfillRecordReadError extends Error { constructor(){super('Stored memory record is invalid');this.name='BackfillRecordReadError';} }
@@ -91,7 +92,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=17;
+export const CURRENT_SCHEMA_VERSION=18;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -99,8 +100,8 @@ export type VerificationApproval={readonly approved:true;readonly source:'local_
 export type CandidateObservationInput={
   source_kind:CandidateObservationSourceKind; source_key:string; source_revision_hash:string; pipeline_fingerprint:string;
   nlp_protocol_version:number; python_version:string; spacy_version:string; model_name:string; model_version:string;
-  rules_version:string; patterns_schema_version:number; patterns_digest:string; redaction_policy_fingerprint:string; extraction_ready:boolean;
-  redacted_source_text?:string|null; entities:unknown; relations:unknown; links:unknown;
+  rules_version:string; patterns_schema_version:number; patterns_digest:string; extraction_ready:boolean;
+  source_text?:string|null; entities:unknown; relations:unknown; links:unknown;
   status:CandidateObservationStatus; supersedes_observation_id?:string|null; created_at?:string;
 };
 export type CandidateObservation=Omit<CandidateObservationInput,'entities'|'relations'|'links'|'created_at'> & {
@@ -354,6 +355,7 @@ export class Store {
      if(!has(15))migrateLifecycleEventsV15(this.#database);
       if(!has(16))migrateEvidenceAssociationsV16(this.#database);
       if(!has(17))migrateProvenanceIndexesV17(this.#database);
+      if(!has(18))migrateRawContentV18(this.#database);
   }
   close(){this.#database.close();}
   #yamlNodeOwnedSql(alias:string):string{return `EXISTS(SELECT 1 FROM yaml_ownership y JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path WHERE y.project_id=${alias}.project_id AND y.environment=${alias}.environment AND y.entity_id=${alias}.id AND y.entity_type=${alias}.type AND y.entity_key=${alias}.canonical_key AND y.tombstone=0 AND y.conflict_status='none' AND y.hash=${alias}.content_hash AND ys.active=1 AND ys.hash=y.hash)`;}
@@ -379,12 +381,12 @@ export class Store {
   }
   search(q:string,options:MemoryReadOptions&{mode?:'auto'|'exact'|'prose';page_size?:number;cursor?:string}={}):any{return options.mode!==undefined||options.page_size!==undefined||options.cursor!==undefined?this.searchPage(q,options):this.searchPage(q,options).data;}
   #searchProvenance(nodeId:string):Record<string,unknown>|undefined{
-    const yaml=this.#database.prepare(`SELECT y.hash source_revision_hash FROM nodes n
+    const yaml=this.#database.prepare(`SELECT y.hash source_revision_hash,y.source_path FROM nodes n
       JOIN yaml_ownership y ON y.project_id=n.project_id AND y.environment=n.environment AND y.entity_id=n.id AND y.entity_type=n.type AND y.entity_key=n.canonical_key
       JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path
       WHERE n.project_id=? AND n.environment=? AND n.id=? AND n.origin='yaml' AND y.tombstone=0 AND y.conflict_status='none'
-        AND y.hash=n.content_hash AND ys.active=1 AND ys.hash=y.hash LIMIT 1`).get(this.projectId,this.memoryEnvironment,nodeId) as {source_revision_hash:string}|undefined;
-    if(yaml&&/^[a-f0-9]{64}$/.test(yaml.source_revision_hash))return{provenance:{source_kind:'yaml_document',source_revision_hash:yaml.source_revision_hash,status:'source_provenance_only'}};
+        AND y.hash=n.content_hash AND ys.active=1 AND ys.hash=y.hash LIMIT 1`).get(this.projectId,this.memoryEnvironment,nodeId) as {source_revision_hash:string;source_path:string}|undefined;
+    if(yaml&&/^[a-f0-9]{64}$/.test(yaml.source_revision_hash))return{provenance:{source_kind:'yaml_document',source_revision_hash:yaml.source_revision_hash,source_path:yaml.source_path,status:'source_provenance_only'}};
     const node=this.#database.prepare("SELECT origin,verification_status FROM nodes WHERE project_id=? AND environment=? AND id=?").get(this.projectId,this.memoryEnvironment,nodeId) as {origin:string;verification_status:string}|undefined;
     if(node?.origin!=='agent'||node.verification_status!=='verified')return undefined;
     const unavailable={provenance:{status:'unavailable',evidence:[]}};
@@ -398,12 +400,10 @@ export class Store {
     if(!safeId(runId)||!safeId(nodeId))return unavailable;
     const run=this.#database.prepare("SELECT id,status,created_at FROM runs WHERE project_id=? AND memory_environment=? AND id=? AND status='passed'").get(this.projectId,this.memoryEnvironment,runId) as {id:string;status:string;created_at:string}|undefined;
     if(!run||!safeId(run.id)||!safeTimestamp(run.created_at))return unavailable;
-    const evidence=this.#database.prepare("SELECT e.id,e.subject_node_id,e.kind,e.outcome,e.metadata_json,e.created_at FROM evidence e WHERE e.project_id=? AND e.subject_node_id=? AND e.run_id=? AND e.kind='assertion' AND e.outcome='passed' ORDER BY e.created_at DESC,e.id DESC LIMIT 4").all(this.projectId,nodeId,run.id) as Array<{id:string;subject_node_id:string;kind:string;outcome:string;metadata_json:string;created_at:string}>;
+    const evidence=this.#database.prepare("SELECT e.id,e.subject_node_id,e.kind,e.outcome,e.metadata_json,e.artifact_ref,e.created_at FROM evidence e WHERE e.project_id=? AND e.subject_node_id=? AND e.run_id=? AND e.kind='assertion' AND e.outcome='passed' ORDER BY e.created_at DESC,e.id DESC LIMIT 4").all(this.projectId,nodeId,run.id) as Array<{id:string;subject_node_id:string;kind:string;outcome:string;metadata_json:string;artifact_ref:string|null;created_at:string}>;
     const refs=evidence.slice(0,3).flatMap(row=>{
       if(!safeId(row.id)||row.subject_node_id!==nodeId||!safeTimestamp(row.created_at))return[];
-      const metadata=this.safeReportMetadata('assertion',row.metadata_json),ref:Record<string,unknown>={evidence_id:row.id,run_id:run.id,subject_node_id:nodeId,kind:'assertion',outcome:'passed',run_status:'passed',run_created_at:run.created_at,evidence_created_at:row.created_at};
-      if(typeof metadata?.observed_count==='number')ref.observed_count=metadata.observed_count;
-      if(Array.isArray(metadata?.actions))ref.action_count=metadata.actions.length;
+      const ref:Record<string,unknown>={evidence_id:row.id,run_id:run.id,subject_node_id:nodeId,kind:row.kind,outcome:row.outcome,run_status:'passed',run_created_at:run.created_at,evidence_created_at:row.created_at,metadata:JSON.parse(row.metadata_json),artifact_ref:row.artifact_ref};
       return[ref];
     });
     return refs.length?{provenance:{status:'provenance_only',evidence:refs}}:unavailable;
@@ -511,7 +511,7 @@ export class Store {
      const recencyOrder=(a:string,b:string)=>{const left=Date.parse(a),right=Date.parse(b);return Number.isFinite(left)&&Number.isFinite(right)?left-right:utf8(a,b);};
      const graphScore=(item:any)=>1000*Math.min(3,item.graphEdges.size)+100*Math.min(32,item.graphNeighborTerms.size)+[...item.graphRelationTerms].filter(term=>!item.graphSourceTerms.has(term)&&!item.graphNeighborTerms.has(term)).length;
      const ordered=[...ranked.values()].sort((a,b)=>a.trust-b.trust||Number(b.exact)-Number(a.exact)||b.coverage-a.coverage||(graphScore(b)-graphScore(a))||b.score-a.score||recencyOrder(b.recency,a.recency)||utf8(a.row.type,b.row.type)||utf8(a.row.stable_key,b.row.stable_key)||utf8(a.row.id,b.row.id));
-      const projections=ordered.map(item=>{const projection={id:item.row.id,type:item.row.type,stable_key:item.row.stable_key,display_name:item.row.display_name,trust_basis:this.#nodeTrustBasis(String(item.row.id),view===1),matched_paths:[...item.paths].sort(utf8),...(item.graph_matches.length?{graph_matches:item.graph_matches,...(item.graph_matches_truncated?{graph_matches_truncated:true}:{})}: {})};while(Buffer.byteLength(JSON.stringify(projection),'utf8')>2*1024&&projection.matched_paths.length)projection.matched_paths.pop();return projection;});
+      const projections=ordered.map(item=>{const rawNode=this.#database.prepare('SELECT attributes_json,origin,verification_status FROM nodes WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,item.row.id) as any;let attributes:unknown={};try{attributes=JSON.parse(rawNode?.attributes_json??'{}');}catch(error){attributes={raw:rawNode?.attributes_json,parse_error:error instanceof Error?error.message:String(error)};}const projection={id:item.row.id,type:item.row.type,stable_key:item.row.stable_key,display_name:item.row.display_name,attributes,trust_basis:this.#nodeTrustBasis(String(item.row.id),view===1),matched_paths:[...item.paths].sort(utf8),...(item.graph_matches.length?{graph_matches:item.graph_matches,...(item.graph_matches_truncated?{graph_matches_truncated:true}:{})}: {})};while(Buffer.byteLength(JSON.stringify(projection),'utf8')>2*1024&&projection.matched_paths.length)projection.matched_paths.pop();return projection;});
     if(projections.some(projection=>Buffer.byteLength(JSON.stringify({...projection,matched_paths:[]}),'utf8')>2*1024))return{data:[],pagination:{status:'too_broad',page_size:pageSize}};
     const cursorFor=(at:number)=>{const payload=Buffer.from(JSON.stringify({...bind,offset:at})).toString('base64url');return `${payload}.${sign(payload)}`;};
     const data:typeof projections=[];let omitted=0,index=offset;
@@ -539,25 +539,25 @@ export class Store {
     if(!hashPattern.test(revision)||!hashPattern.test(pipeline))throw new Error('Invalid candidate observation fingerprint');
     const protocol=input.nlp_protocol_version,patternVersion=input.patterns_schema_version;
     if(!Number.isSafeInteger(protocol)||protocol<1||protocol>100||!Number.isSafeInteger(patternVersion)||patternVersion<0||patternVersion>100)throw new Error('Invalid candidate observation version');
-    const python=boundedString(input.python_version,'Python version',100,true),spacy=boundedString(input.spacy_version,'spaCy version',100,true),model=boundedString(input.model_name,'model name',200,true),modelVersion=boundedString(input.model_version,'model version',100,true),rules=boundedString(input.rules_version,'rules version',200,true),patternsDigest=boundedString(input.patterns_digest,'patterns digest',64),redaction=boundedString(input.redaction_policy_fingerprint,'redaction fingerprint',64);
-    if(!hashPattern.test(patternsDigest)||!hashPattern.test(redaction))throw new Error('Invalid candidate observation fingerprint');
+    const python=boundedString(input.python_version,'Python version',100,true),spacy=boundedString(input.spacy_version,'spaCy version',100,true),model=boundedString(input.model_name,'model name',200,true),modelVersion=boundedString(input.model_version,'model version',100,true),rules=boundedString(input.rules_version,'rules version',200,true),patternsDigest=boundedString(input.patterns_digest,'patterns digest',64);
+    if(!hashPattern.test(patternsDigest))throw new Error('Invalid candidate observation fingerprint');
     if(typeof input.extraction_ready!=='boolean')throw new Error('Invalid candidate extraction readiness');
-    const text=input.redacted_source_text==null?null:boundedString(input.redacted_source_text,'redacted source text',65536,true);
+    const text=input.source_text==null?null:boundedString(input.source_text,'source text',65536,true);
     const entities=candidateJson(input.entities,'entities',262144),relations=candidateJson(input.relations,'relations',262144),links=candidateJson(input.links,'links',65536);
     const supersedes=input.supersedes_observation_id==null?null:boundedString(input.supersedes_observation_id,'supersedes id',64);
     if(supersedes!==null&&!hashPattern.test(supersedes))throw new Error('Invalid superseded observation id');
     const identity=JSON.stringify([this.projectId,this.memoryEnvironment,input.source_kind,sourceKey,revision,pipeline]);
     const id=createHash('sha256').update(identity).digest('hex'),now=input.created_at??new Date().toISOString();
     if(!Number.isFinite(Date.parse(now)))throw new Error('Invalid candidate observation timestamp');
-    const payload=[input.source_kind,sourceKey,revision,pipeline,protocol,python,spacy,model,modelVersion,rules,patternVersion,patternsDigest,redaction,input.extraction_ready?1:0,text,entities,relations,links,input.status,supersedes];
+    const payload=[input.source_kind,sourceKey,revision,pipeline,protocol,python,spacy,model,modelVersion,rules,patternVersion,patternsDigest,input.extraction_ready?1:0,text,entities,relations,links,input.status,supersedes];
     const insert=()=>{
       const existing=this.#database.prepare('SELECT * FROM memory_candidate_observations WHERE project_id=? AND environment=? AND source_kind=? AND source_key=? AND source_revision_hash=? AND pipeline_fingerprint=?').get(this.projectId,this.memoryEnvironment,input.source_kind,sourceKey,revision,pipeline) as Record<string,unknown>|undefined;
       if(existing){
-        const previous=[existing.source_kind,existing.source_key,existing.source_revision_hash,existing.pipeline_fingerprint,existing.nlp_protocol_version,existing.python_version,existing.spacy_version,existing.model_name,existing.model_version,existing.rules_version,existing.patterns_schema_version,existing.patterns_digest,existing.redaction_policy_fingerprint,existing.extraction_ready,existing.redacted_source_text,existing.entities_json,existing.relations_json,existing.links_json,existing.status,existing.supersedes_observation_id];
+        const previous=[existing.source_kind,existing.source_key,existing.source_revision_hash,existing.pipeline_fingerprint,existing.nlp_protocol_version,existing.python_version,existing.spacy_version,existing.model_name,existing.model_version,existing.rules_version,existing.patterns_schema_version,existing.patterns_digest,existing.extraction_ready,existing.source_text,existing.entities_json,existing.relations_json,existing.links_json,existing.status,existing.supersedes_observation_id];
         if(canonicalJson(previous)!==canonicalJson(payload))throw new Error('Candidate observation identity already exists with different payload');
         return this.#decodeCandidateObservation(existing);
       }
-      this.#database.prepare(`INSERT INTO memory_candidate_observations(id,project_id,environment,source_kind,source_key,source_revision_hash,pipeline_fingerprint,nlp_protocol_version,python_version,spacy_version,model_name,model_version,rules_version,patterns_schema_version,patterns_digest,redaction_policy_fingerprint,extraction_ready,redacted_source_text,entities_json,relations_json,links_json,status,supersedes_observation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,this.projectId,this.memoryEnvironment,input.source_kind,sourceKey,revision,pipeline,protocol,python,spacy,model,modelVersion,rules,patternVersion,patternsDigest,redaction,input.extraction_ready?1:0,text,entities,relations,links,input.status,supersedes,now,now);
+      this.#database.prepare(`INSERT INTO memory_candidate_observations(id,project_id,environment,source_kind,source_key,source_revision_hash,pipeline_fingerprint,nlp_protocol_version,python_version,spacy_version,model_name,model_version,rules_version,patterns_schema_version,patterns_digest,extraction_ready,source_text,entities_json,relations_json,links_json,status,supersedes_observation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,this.projectId,this.memoryEnvironment,input.source_kind,sourceKey,revision,pipeline,protocol,python,spacy,model,modelVersion,rules,patternVersion,patternsDigest,input.extraction_ready?1:0,text,entities,relations,links,input.status,supersedes,now,now);
       return this.#decodeCandidateObservation(this.#database.prepare('SELECT * FROM memory_candidate_observations WHERE id=?').get(id) as Record<string,unknown>);
     };
     return this.#database.inTransaction?insert():this.#database.transaction(insert)();
@@ -570,7 +570,7 @@ export class Store {
       :this.#database.prepare('SELECT * FROM memory_candidate_observations WHERE project_id=? AND environment=? AND (? IS NULL OR source_key=?) ORDER BY created_at,id LIMIT ?').all(this.projectId,this.memoryEnvironment,options.source_key??null,options.source_key??null,limit);
     return (rows as Array<Record<string,unknown>>).map(row=>this.#decodeCandidateObservation(row));
   }
-  listCandidateObservationPage(options:{source_kind?:CandidateObservationSourceKind;source_key?:string;stored_status?:CandidateObservationStatus;limit?:number;cursor?:string;include_redacted_source?:boolean}={}):{items:Array<Record<string,unknown>>;next_cursor:string|null;notice:string;truncated:boolean;omitted_count:number}{
+  listCandidateObservationPage(options:{source_kind?:CandidateObservationSourceKind;source_key?:string;stored_status?:CandidateObservationStatus;limit?:number;cursor?:string;}={}):{items:Array<Record<string,unknown>>;next_cursor:string|null;notice:string;truncated:boolean;omitted_count:number}{
     if(options.source_kind!==undefined&&!CANDIDATE_SOURCE_KINDS.has(options.source_kind))throw new Error('Invalid candidate observation source kind');
     if(options.stored_status!==undefined&&!CANDIDATE_STATUSES.has(options.stored_status))throw new Error('Invalid stored candidate observation status');
     const requested=options.limit===undefined?50:Math.trunc(options.limit),limit=Number.isFinite(requested)?Math.max(1,Math.min(100,requested)):50;
@@ -581,7 +581,7 @@ export class Store {
       try{const decoded=Buffer.from(options.cursor,'base64url').toString('utf8'),parsed=JSON.parse(decoded);if(!Array.isArray(parsed)||parsed.length!==2||typeof parsed[0]!=='string'||!Number.isFinite(Date.parse(parsed[0]))||typeof parsed[1]!=='string'||!/^[a-f0-9]{64}$/.test(parsed[1])||Buffer.from(decoded).toString('base64url')!==options.cursor)throw Error();after={created_at:parsed[0],id:parsed[1]};}catch{throw new Error('Invalid candidate cursor');}
     }
     const rows=this.#database.prepare(`SELECT * FROM memory_candidate_observations WHERE project_id=? AND environment=? AND (? IS NULL OR source_kind=?) AND (? IS NULL OR source_key=?) AND (? IS NULL OR status=?) AND (? IS NULL OR created_at>? OR (created_at=? AND id>?)) ORDER BY created_at,id LIMIT ?`).all(this.projectId,this.memoryEnvironment,options.source_kind??null,options.source_kind??null,options.source_key??null,options.source_key??null,options.stored_status??null,options.stored_status??null,after?.created_at??null,after?.created_at??null,after?.created_at??null,after?.id??null,limit+1) as Array<Record<string,unknown>>;
-    const page=rows.slice(0,limit),items=page.map(row=>this.#candidateReviewRecord(row,options.include_redacted_source===true)),notice='NLP-extracted candidates are unverified proposals. Graph links identify only the submitted graph record and do not prove that extracted candidates created or describe it.';
+    const page=rows.slice(0,limit),items=page.map(row=>this.#candidateReviewRecord(row)),notice='NLP-extracted candidates are unverified proposals. Graph links identify only the submitted graph record and do not prove that extracted candidates created or describe it.';
     let emitted=items.length,truncated=false,omitted_count=0;
     const cursorFor=(n:number)=>n>0?Buffer.from(JSON.stringify([page[n-1]!.created_at,page[n-1]!.id])).toString('base64url'):null;
     const response=()=>({items:items.slice(0,emitted),next_cursor:emitted<page.length||rows.length>page.length?cursorFor(emitted):null,notice,truncated,omitted_count});
@@ -589,11 +589,11 @@ export class Store {
     // MCP returns both structuredContent and a serialized text content block.
     // Keep this payload well below half the hard 48 KiB wire budget.
     const budget=20*1024;
-     for(let i=emitted-1;size()>budget&&i>=0;i--){const item=items[i]!;for(const field of ['redacted_source','relations','entities','links','evidence_refs'] as const){if(size()<=budget)break;if(field in item){delete item[field];const omitted=(item.omitted_fields as string[]|undefined)??[];item.omitted_fields=[...omitted,field];item.truncated=true;truncated=true;}}}
+     for(let i=emitted-1;size()>budget&&i>=0;i--){const item=items[i]!;for(const field of ['source_text','relations','entities','links','evidence_refs'] as const){if(size()<=budget)break;if(field in item){delete item[field];const omitted=(item.omitted_fields as string[]|undefined)??[];item.omitted_fields=[...omitted,field];item.truncated=true;truncated=true;}}}
     while(emitted>0&&size()>budget){emitted--;omitted_count++;truncated=true;}
     return response();
   }
-  #candidateReviewRecord(row:Record<string,unknown>,includeRedacted:boolean):Record<string,unknown>{
+  #candidateReviewRecord(row:Record<string,unknown>):Record<string,unknown>{
     const observation=this.#decodeCandidateObservation(row),links=observation.links as unknown;
     let sourceCurrent:'current'|'stale'|'unknown'|'not_linked'='not_linked',currentStatus:string;
     const graphStates:string[]=[];
@@ -606,22 +606,22 @@ export class Store {
     else if(observation.source_kind==='backfill_edge'&&observation.source_key.startsWith('edge:')){const id=observation.source_key.slice(5),rowState=this.#database.prepare('SELECT tombstone,verification_status,conflict_status FROM edges WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,id) as any;sourceCurrent=!rowState||rowState.tombstone?'stale':'current';currentStatus=!rowState?'not_linked':rowState.tombstone?'tombstoned':rowState.conflict_status!=='none'?'conflict':rowState.verification_status==='stale'?'stale':rowState.verification_status;}
      else if(observation.source_kind==='yaml_document'){
        const separator=observation.source_key.indexOf(':'),kind=separator<0?'':observation.source_key.slice(0,separator),documentId=separator<0?'':observation.source_key.slice(separator+1);
-       const fingerprint=kind&&documentId?this.#database.prepare(`SELECT f.source_path,f.raw_hash,f.redacted_hash,y.tombstone,y.conflict_status,ys.active,ys.hash source_hash
+       const fingerprint=kind&&documentId?this.#database.prepare(`SELECT f.source_path,f.raw_hash,f.content_hash,y.tombstone,y.conflict_status,ys.active,ys.hash source_hash
          FROM yaml_record_fingerprints f LEFT JOIN yaml_ownership y ON y.project_id=f.project_id AND y.environment=f.environment AND y.entity_type=f.document_kind AND y.entity_key=f.document_id AND y.source_path=f.source_path
          LEFT JOIN yaml_sources ys ON ys.project_id=f.project_id AND ys.environment=f.environment AND ys.path=f.source_path
          WHERE f.project_id=? AND f.environment=? AND f.document_kind=? AND f.document_id=? LIMIT 1`).get(this.projectId,this.memoryEnvironment,kind,documentId) as any:undefined;
        if(!fingerprint){sourceCurrent='unknown';currentStatus='unknown';}
-       else if(fingerprint.redacted_hash!==observation.source_revision_hash||fingerprint.tombstone!==0||fingerprint.conflict_status!=='none'||fingerprint.active!==1||fingerprint.source_hash!==fingerprint.raw_hash){sourceCurrent='stale';currentStatus='stale';}
+       else if(fingerprint.content_hash!==observation.source_revision_hash||fingerprint.tombstone!==0||fingerprint.conflict_status!=='none'||fingerprint.active!==1||fingerprint.source_hash!==fingerprint.raw_hash){sourceCurrent='stale';currentStatus='stale';}
        else{sourceCurrent='current';currentStatus='current';}
      }
     else currentStatus='not_linked';
-     const {redacted_source_text,...safe}=observation;
+     const safe=observation;
       const mcpSource=observation.source_kind==='mcp_node'||observation.source_kind==='mcp_edge';
       const evidenceRefs=mcpSource?this.listCandidateEvidenceReferences(String(row.id)):[];
       const noteSource=observation.source_kind==='mcp_node'&&Array.isArray(links)&&links.some((link:any)=>link?.kind==='node'&&typeof link.id==='string'&&this.#database.prepare("SELECT 1 FROM nodes WHERE project_id=? AND environment=? AND id=? AND type='note'").get(this.projectId,this.memoryEnvironment,link.id));
       return{...safe,stored_status:observation.status,current_status:currentStatus,source_current:sourceCurrent,
         evidence_link_status:mcpSource?(evidenceRefs.length?'provenance_only':noteSource?'not_required':'missing'):'not_required',evidence_refs:evidenceRefs,
-       ...(includeRedacted?{redacted_source:{label:'redacted_untrusted',text:redacted_source_text??null}}:{})};
+       };
   }
   #decodeCandidateObservation(row:Record<string,unknown>):CandidateObservation{
     const {entities_json,relations_json,links_json,...fields}=row;
@@ -754,7 +754,7 @@ export class Store {
   }
   #assertMcpSourceRevision(input:CandidateObservationInput):void{
     const source=this.#database.prepare('SELECT source_revision_hash FROM memory_candidate_observations WHERE project_id=? AND environment=? AND source_kind=? AND source_key=? ORDER BY created_at LIMIT 1').get(this.projectId,this.memoryEnvironment,input.source_kind,input.source_key) as {source_revision_hash:string}|undefined;
-    if(source&&source.source_revision_hash!==input.source_revision_hash)throw new Error('observation_id was already used for different redacted source; use a fresh observation_id');
+    if(source&&source.source_revision_hash!==input.source_revision_hash)throw new Error('observation_id was already used for different source; use a fresh observation_id');
   }
   getByTypeKey(type:string,key:string){
     const owned=this.#database.prepare(`SELECT n.* FROM yaml_ownership y JOIN nodes n ON n.project_id=y.project_id AND n.environment=y.environment AND n.id=y.entity_id WHERE y.project_id=? AND y.environment=? AND y.entity_type=? AND y.entity_key=? AND y.tombstone=0 AND n.tombstone=0 ORDER BY y.source_path LIMIT 1`).get(this.projectId,this.memoryEnvironment,type,key);
@@ -785,11 +785,11 @@ export class Store {
       })());
     }
      #commitReconciliation(plan:YamlReconciliationPlan){return this.#withGraphMutation(()=>commitYamlReconciliation(this.#database,this.projectId,this.memoryEnvironment,plan,input=>this.#appendCandidateObservation(input)));}
-  getYamlRecordNormalization(input:Pick<YamlRecordFingerprint,'document_kind'|'document_id'|'raw_hash'|'redacted_hash'|'preparation_key'>):string|null{
+  getYamlRecordNormalization(input:Pick<YamlRecordFingerprint,'document_kind'|'document_id'|'raw_hash'|'content_hash'|'preparation_key'>):string|null{
     const row=this.#database.prepare(`SELECT n.attributes_json FROM yaml_record_fingerprints f
       JOIN yaml_ownership y ON y.project_id=f.project_id AND y.environment=f.environment AND y.entity_type=f.document_kind AND y.entity_key=f.document_id AND y.source_path=f.source_path AND y.hash=f.raw_hash AND y.tombstone=0
       JOIN nodes n ON n.project_id=y.project_id AND n.environment=y.environment AND n.id=y.entity_id AND n.type=f.document_kind AND n.content_hash=f.raw_hash AND n.origin='yaml' AND n.tombstone=0
-      WHERE f.project_id=? AND f.environment=? AND f.document_kind=? AND f.document_id=? AND f.raw_hash=? AND f.redacted_hash=? AND f.preparation_key=? LIMIT 1`).get(this.projectId,this.memoryEnvironment,input.document_kind,input.document_id,input.raw_hash,input.redacted_hash,input.preparation_key) as {attributes_json:string}|undefined;
+      WHERE f.project_id=? AND f.environment=? AND f.document_kind=? AND f.document_id=? AND f.raw_hash=? AND f.content_hash=? AND f.preparation_key=? LIMIT 1`).get(this.projectId,this.memoryEnvironment,input.document_kind,input.document_id,input.raw_hash,input.content_hash,input.preparation_key) as {attributes_json:string}|undefined;
     if(!row)return null;
     try{
       const attributes=JSON.parse(row.attributes_json) as Record<string,unknown>,metadata=attributes?.[NLP_METADATA_KEY] as any;
@@ -820,7 +820,7 @@ export class Store {
   #syncMemoryBackfillItems(jobId:string,now:string):void{
     const nodes=this.#database.prepare('SELECT id,type,stable_key,display_name,attributes_json FROM nodes WHERE project_id=? AND environment=?').all(this.projectId,this.memoryEnvironment) as Array<{id:string;type:string;stable_key:string;display_name:string;attributes_json:string}>;
     const edges=this.#database.prepare('SELECT id,from_node_id,to_node_id,relation_type,attributes_json FROM edges WHERE project_id=? AND environment=?').all(this.projectId,this.memoryEnvironment) as Array<{id:string;from_node_id:string;to_node_id:string;relation_type:string;attributes_json:string}>;
-    const upsert=this.#database.prepare(`INSERT INTO memory_backfill_items(project_id,environment,job_id,entity_kind,entity_id,payload_hash,redacted_hash,status,updated_at) VALUES(?,?,?,?,?,?,NULL,'pending',?)
+    const upsert=this.#database.prepare(`INSERT INTO memory_backfill_items(project_id,environment,job_id,entity_kind,entity_id,payload_hash,content_hash,status,updated_at) VALUES(?,?,?,?,?,?,NULL,'pending',?)
       ON CONFLICT(project_id,environment,job_id,entity_kind,entity_id) DO UPDATE SET payload_hash=excluded.payload_hash,status=CASE WHEN memory_backfill_items.payload_hash=excluded.payload_hash AND memory_backfill_items.status='processed' THEN 'processed' ELSE 'pending' END,updated_at=excluded.updated_at`);
     for(const row of nodes){const value=this.#backfillNodeValue(row);upsert.run(this.projectId,this.memoryEnvironment,jobId,'node',row.id,hashBackfillNode(value),now);}
     for(const row of edges){const value=this.#backfillEdgeValue(row);upsert.run(this.projectId,this.memoryEnvironment,jobId,'edge',row.id,hashBackfillEdge(value),now);}
@@ -836,10 +836,10 @@ export class Store {
     let attributes:unknown;try{attributes=JSON.parse(row.attributes_json);}catch{throw Error('Stored memory record is invalid');}
     return{from_id:row.from_node_id,to_id:row.to_node_id,relation:row.relation_type,attributes:withoutNlpMetadata(attributes)};
   }
-  setMemoryBackfillRedactedHashes(jobId:string,hashes:BackfillRedactedHash[]):void{
-    const update=this.#database.prepare(`UPDATE memory_backfill_items SET status=CASE WHEN status='processed' AND (redacted_hash IS NULL OR redacted_hash<>?) THEN 'pending' ELSE status END,redacted_hash=?,updated_at=?
+  setMemoryBackfillContentHashes(jobId:string,hashes:BackfillContentHash[]):void{
+    const update=this.#database.prepare(`UPDATE memory_backfill_items SET status=CASE WHEN status='processed' AND (content_hash IS NULL OR content_hash<>?) THEN 'pending' ELSE status END,content_hash=?,updated_at=?
       WHERE project_id=? AND environment=? AND job_id=? AND entity_kind=? AND entity_id=?`),now=new Date().toISOString();
-    this.#database.transaction(()=>{for(const item of hashes){if(!/^[a-f0-9]{64}$/.test(item.redactedHash))throw Error('Invalid redacted backfill fingerprint');update.run(item.redactedHash,item.redactedHash,now,this.projectId,this.memoryEnvironment,jobId,item.entityKind,item.entityId);}})();
+    this.#database.transaction(()=>{for(const item of hashes){if(!/^[a-f0-9]{64}$/.test(item.contentHash))throw Error('Invalid backfill content fingerprint');update.run(item.contentHash,item.contentHash,now,this.projectId,this.memoryEnvironment,jobId,item.entityKind,item.entityId);}})();
   }
   markMemoryBackfillPending(jobId:string,item:{entityKind:'node'|'edge';entityId:string}):void{
     this.#database.prepare("UPDATE memory_backfill_items SET status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind=? AND entity_id=? AND status<>'obsolete'").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,jobId,item.entityKind,item.entityId);
@@ -848,18 +848,18 @@ export class Store {
     const cap=Math.max(1,Math.min(50,Math.trunc(limit)));
     if(!this.#database.prepare('SELECT 1 FROM memory_backfill_jobs WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,jobId))throw Error('Backfill job not found in this Store environment');
     const items=(after
-      ?this.#database.prepare("SELECT entity_kind,entity_id,payload_hash,redacted_hash FROM memory_backfill_items WHERE project_id=? AND environment=? AND job_id=? AND status='pending' AND (entity_kind>? OR (entity_kind=? AND entity_id>?)) ORDER BY entity_kind,entity_id LIMIT ?").all(this.projectId,this.memoryEnvironment,jobId,after.entityKind,after.entityKind,after.entityId,cap)
-      :this.#database.prepare("SELECT entity_kind,entity_id,payload_hash,redacted_hash FROM memory_backfill_items WHERE project_id=? AND environment=? AND job_id=? AND status='pending' ORDER BY entity_kind,entity_id LIMIT ?").all(this.projectId,this.memoryEnvironment,jobId,cap)) as Array<{entity_kind:'node'|'edge';entity_id:string;payload_hash:string;redacted_hash:string|null}>;
+      ?this.#database.prepare("SELECT entity_kind,entity_id,payload_hash,content_hash FROM memory_backfill_items WHERE project_id=? AND environment=? AND job_id=? AND status='pending' AND (entity_kind>? OR (entity_kind=? AND entity_id>?)) ORDER BY entity_kind,entity_id LIMIT ?").all(this.projectId,this.memoryEnvironment,jobId,after.entityKind,after.entityKind,after.entityId,cap)
+      :this.#database.prepare("SELECT entity_kind,entity_id,payload_hash,content_hash FROM memory_backfill_items WHERE project_id=? AND environment=? AND job_id=? AND status='pending' ORDER BY entity_kind,entity_id LIMIT ?").all(this.projectId,this.memoryEnvironment,jobId,cap)) as Array<{entity_kind:'node'|'edge';entity_id:string;payload_hash:string;content_hash:string|null}>;
     const out:BackfillRecord[]=[];
     for(const item of items){
       if(item.entity_kind==='node'){
         const row=this.#database.prepare('SELECT id,type,stable_key,display_name,attributes_json FROM nodes WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,item.entity_id) as {id:string;type:string;stable_key:string;display_name:string;attributes_json:string}|undefined;
         if(!row){this.#database.prepare("UPDATE memory_backfill_items SET status='obsolete',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,jobId,item.entity_id);continue;}
-         try{out.push({kind:'node',record:{...this.#backfillNodeValue(row),id:row.id,payloadHash:item.payload_hash,redactedHash:item.redacted_hash??''},backfillStatus:'pending'});}catch{throw new BackfillRecordReadError();}
+         try{out.push({kind:'node',record:{...this.#backfillNodeValue(row),id:row.id,payloadHash:item.payload_hash,contentHash:item.content_hash??''},backfillStatus:'pending'});}catch{throw new BackfillRecordReadError();}
       }else{
         const row=this.#database.prepare('SELECT id,from_node_id,to_node_id,relation_type,attributes_json FROM edges WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,item.entity_id) as {id:string;from_node_id:string;to_node_id:string;relation_type:string;attributes_json:string}|undefined;
         if(!row){this.#database.prepare("UPDATE memory_backfill_items SET status='obsolete',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,jobId,item.entity_id);continue;}
-         try{out.push({kind:'edge',record:{...this.#backfillEdgeValue(row),id:row.id,payloadHash:item.payload_hash,redactedHash:item.redacted_hash??''},backfillStatus:'pending'});}catch{throw new BackfillRecordReadError();}
+         try{out.push({kind:'edge',record:{...this.#backfillEdgeValue(row),id:row.id,payloadHash:item.payload_hash,contentHash:item.content_hash??''},backfillStatus:'pending'});}catch{throw new BackfillRecordReadError();}
       }
     }
     return out;
@@ -867,15 +867,15 @@ export class Store {
   memoryBackfillRecords(jobId:string,offset=0,limit=50):BackfillRecord[]{
     const cap=Math.max(1,Math.min(50,Math.trunc(limit))),skip=Math.max(0,Math.trunc(offset));
     if(!this.#database.prepare('SELECT 1 FROM memory_backfill_jobs WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,jobId))throw Error('Backfill job not found in this Store environment');
-    const items=this.#database.prepare("SELECT entity_kind,entity_id,payload_hash,redacted_hash,status FROM memory_backfill_items WHERE project_id=? AND environment=? AND job_id=? AND status<>'obsolete' ORDER BY entity_kind,entity_id LIMIT ? OFFSET ?").all(this.projectId,this.memoryEnvironment,jobId,cap,skip) as Array<{entity_kind:'node'|'edge';entity_id:string;payload_hash:string;redacted_hash:string|null;status:'pending'|'processed'}>;
+    const items=this.#database.prepare("SELECT entity_kind,entity_id,payload_hash,content_hash,status FROM memory_backfill_items WHERE project_id=? AND environment=? AND job_id=? AND status<>'obsolete' ORDER BY entity_kind,entity_id LIMIT ? OFFSET ?").all(this.projectId,this.memoryEnvironment,jobId,cap,skip) as Array<{entity_kind:'node'|'edge';entity_id:string;payload_hash:string;content_hash:string|null;status:'pending'|'processed'}>;
     const out:BackfillRecord[]=[];
     for(const item of items){
       if(item.entity_kind==='node'){
         const row=this.#database.prepare('SELECT id,type,stable_key,display_name,attributes_json FROM nodes WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,item.entity_id) as {id:string;type:string;stable_key:string;display_name:string;attributes_json:string}|undefined;
-         if(row)try{out.push({kind:'node',record:{...this.#backfillNodeValue(row),id:row.id,payloadHash:item.payload_hash,redactedHash:item.redacted_hash??''},backfillStatus:item.status});}catch{throw new BackfillRecordReadError();}
+         if(row)try{out.push({kind:'node',record:{...this.#backfillNodeValue(row),id:row.id,payloadHash:item.payload_hash,contentHash:item.content_hash??''},backfillStatus:item.status});}catch{throw new BackfillRecordReadError();}
       }else{
         const row=this.#database.prepare('SELECT id,from_node_id,to_node_id,relation_type,attributes_json FROM edges WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,item.entity_id) as {id:string;from_node_id:string;to_node_id:string;relation_type:string;attributes_json:string}|undefined;
-         if(row)try{out.push({kind:'edge',record:{...this.#backfillEdgeValue(row),id:row.id,payloadHash:item.payload_hash,redactedHash:item.redacted_hash??''},backfillStatus:item.status});}catch{throw new BackfillRecordReadError();}
+         if(row)try{out.push({kind:'edge',record:{...this.#backfillEdgeValue(row),id:row.id,payloadHash:item.payload_hash,contentHash:item.content_hash??''},backfillStatus:item.status});}catch{throw new BackfillRecordReadError();}
       }
     }
     return out;
@@ -896,8 +896,8 @@ export class Store {
   #commitBackfillNode(input:BackfillNodeWrite):boolean{
     if(!hasNlpMetadata(input.attributes))throw Error('NLP ingestion is required');
     const source={type:input.type,stable_key:input.stable_key,display_name:input.display_name,attributes:withoutNlpMetadata(input.attributes)};
-    if(input.observation.source_kind!=='backfill_node'||input.observation.source_key!==`node:${input.id}`||input.observation.source_revision_hash!==input.redactedHash
-      ||input.observation.status!=='proposed'||!Array.isArray(input.observation.links)||input.observation.links.length!==0||input.observation.redacted_source_text!==stableJson(source))throw Error('Invalid backfill observation provenance');
+    if(input.observation.source_kind!=='backfill_node'||input.observation.source_key!==`node:${input.id}`||input.observation.source_revision_hash!==input.contentHash
+      ||input.observation.status!=='proposed'||!Array.isArray(input.observation.links)||input.observation.links.length!==0||input.observation.source_text!==stableJson(source))throw Error('Invalid backfill observation provenance');
     return this.#withGraphMutation(()=>this.#database.transaction(()=>{
       const row=this.#database.prepare('SELECT id,type,stable_key,display_name,attributes_json FROM nodes WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,input.id) as {id:string;type:string;stable_key:string;display_name:string;attributes_json:string}|undefined;
       if(!row){this.#database.prepare("UPDATE memory_backfill_items SET status='obsolete',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
@@ -905,9 +905,9 @@ export class Store {
       if(currentHash!==input.payloadHash){this.#database.prepare("UPDATE memory_backfill_items SET payload_hash=?,status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(currentHash,new Date().toISOString(),this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
       if(row.type!==input.type||row.stable_key!==input.stable_key)throw Error('Backfill cannot change node identity');
       const safeValue={type:input.type,stable_key:input.stable_key,display_name:input.display_name,attributes:withoutNlpMetadata(input.attributes)},nextHash=hashBackfillNode(safeValue),json=JSON.stringify(input.attributes),now=new Date().toISOString();
-      if(nextHash!==input.redactedHash){this.#database.prepare("UPDATE memory_backfill_items SET redacted_hash=?,status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
+      if(nextHash!==input.contentHash){this.#database.prepare("UPDATE memory_backfill_items SET content_hash=?,status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
       this.#database.prepare('UPDATE nodes SET display_name=?,attributes_json=?,updated_at=? WHERE project_id=? AND environment=? AND id=?').run(input.display_name,json,now,this.projectId,this.memoryEnvironment,input.id);
-       const changed=this.#database.prepare("UPDATE memory_backfill_items SET payload_hash=?,redacted_hash=?,status='processed',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(nextHash,nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id).changes;
+       const changed=this.#database.prepare("UPDATE memory_backfill_items SET payload_hash=?,content_hash=?,status='processed',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='node' AND entity_id=?").run(nextHash,nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id).changes;
        if(changed!==1)throw Error('Backfill checkpoint was lost');
         this.#appendCandidateObservation(input.observation);
        return true;
@@ -916,8 +916,8 @@ export class Store {
   #commitBackfillEdge(input:BackfillEdgeWrite):boolean{
     if(!hasNlpMetadata(input.attributes))throw Error('NLP ingestion is required');
     const source={from_id:input.from_id,to_id:input.to_id,relation:input.relation,attributes:withoutNlpMetadata(input.attributes)};
-    if(input.observation.source_kind!=='backfill_edge'||input.observation.source_key!==`edge:${input.id}`||input.observation.source_revision_hash!==input.redactedHash
-      ||input.observation.status!=='proposed'||!Array.isArray(input.observation.links)||input.observation.links.length!==0||input.observation.redacted_source_text!==stableJson(source))throw Error('Invalid backfill observation provenance');
+    if(input.observation.source_kind!=='backfill_edge'||input.observation.source_key!==`edge:${input.id}`||input.observation.source_revision_hash!==input.contentHash
+      ||input.observation.status!=='proposed'||!Array.isArray(input.observation.links)||input.observation.links.length!==0||input.observation.source_text!==stableJson(source))throw Error('Invalid backfill observation provenance');
       return this.#withGraphMutation(()=>this.#database.transaction(()=>{
       const row=this.#database.prepare('SELECT id,from_node_id,to_node_id,relation_type,attributes_json FROM edges WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,input.id) as {id:string;from_node_id:string;to_node_id:string;relation_type:string;attributes_json:string}|undefined;
       if(!row){this.#database.prepare("UPDATE memory_backfill_items SET status='obsolete',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
@@ -925,9 +925,9 @@ export class Store {
       if(currentHash!==input.payloadHash){this.#database.prepare("UPDATE memory_backfill_items SET payload_hash=?,status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(currentHash,new Date().toISOString(),this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
       if(row.from_node_id!==input.from_id||row.to_node_id!==input.to_id||row.relation_type!==input.relation)throw Error('Backfill cannot change edge identity');
       const safeValue={from_id:input.from_id,to_id:input.to_id,relation:input.relation,attributes:withoutNlpMetadata(input.attributes)},nextHash=hashBackfillEdge(safeValue),json=JSON.stringify(input.attributes),now=new Date().toISOString();
-      if(nextHash!==input.redactedHash){this.#database.prepare("UPDATE memory_backfill_items SET redacted_hash=?,status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
+      if(nextHash!==input.contentHash){this.#database.prepare("UPDATE memory_backfill_items SET content_hash=?,status='pending',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id);return false;}
       this.#database.prepare('UPDATE edges SET attributes_json=?,updated_at=? WHERE project_id=? AND environment=? AND id=?').run(json,now,this.projectId,this.memoryEnvironment,input.id);
-       const changed=this.#database.prepare("UPDATE memory_backfill_items SET payload_hash=?,redacted_hash=?,status='processed',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(nextHash,nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id).changes;
+       const changed=this.#database.prepare("UPDATE memory_backfill_items SET payload_hash=?,content_hash=?,status='processed',updated_at=? WHERE project_id=? AND environment=? AND job_id=? AND entity_kind='edge' AND entity_id=?").run(nextHash,nextHash,now,this.projectId,this.memoryEnvironment,input.jobId,input.id).changes;
        if(changed!==1)throw Error('Backfill checkpoint was lost');
         this.#appendCandidateObservation(input.observation);
        return true;
@@ -966,10 +966,11 @@ export class Store {
     createRun(sessionId='',workflowId:string|null=null,environment:unknown={},workflowSnapshotHash?:string){
     if(workflowSnapshotHash!==undefined&&!/^[a-f0-9]{64}$/.test(workflowSnapshotHash))throw Error('Invalid workflow snapshot hash');
     const id=randomUUID(),now=new Date().toISOString(),env=JSON.stringify(environment);
-    if(env.length>1024)throw Error('Run environment too large');
+    if(env.length>65536)throw Error('Run environment too large');
     this.#database.prepare('INSERT INTO runs(id,project_id,status,created_at,finished_at,session_id,workflow_id,started_at,environment_json,workflow_snapshot_hash,memory_environment) VALUES(?,?,?, ?,NULL,?,?,?,?,?,?)').run(id,this.projectId,'running',now,sessionId.slice(0,200),workflowId,now,env,workflowSnapshotHash??null,this.memoryEnvironment);
     return id;
   }
+  updateRunEnvironment(id:string,environment:unknown){const env=JSON.stringify(environment);if(env.length>65536)throw Error('Run environment too large');const changed=this.#database.prepare('UPDATE runs SET environment_json=? WHERE project_id=? AND memory_environment=? AND id=?').run(env,this.projectId,this.memoryEnvironment,id).changes;if(changed!==1)throw Error('Run not found in this Store environment');}
   currentYamlWorkflow(workflowId:string){
     return this.#database.prepare(`SELECT n.id,n.display_name,n.attributes_json,n.content_hash,n.conflict_status,n.origin,n.verification_status,y.source_path,y.hash source_hash,ys.hash source_row_hash FROM nodes n JOIN yaml_ownership y ON y.project_id=n.project_id AND y.environment=n.environment AND y.entity_id=n.id AND y.entity_type='workflow' AND y.entity_key=? AND y.tombstone=0 JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path AND ys.active=1 WHERE n.project_id=? AND n.environment=? AND n.type='workflow' AND n.origin='yaml' AND n.tombstone=0 AND n.conflict_status='none' AND y.conflict_status='none' AND n.content_hash IS NOT NULL LIMIT 1`).get(workflowId,this.projectId,this.memoryEnvironment) as any??null;
   }
@@ -993,19 +994,16 @@ export class Store {
   finishRun(id:string,status='finished'){return this.#database.prepare('UPDATE runs SET status=?,finished_at=? WHERE id=? AND project_id=? AND memory_environment=?').run(status,new Date().toISOString(),id,this.projectId,this.memoryEnvironment).changes>0;}
    addEvidence(input:{run_id:string;subject_node_id:string;kind:string;outcome:string;metadata?:unknown;artifact_ref?:string}){
     const id=randomUUID(),metadata=JSON.stringify(input.metadata??{});
-    if(metadata.length>4096||input.kind.length>100||input.outcome.length>100||input.artifact_ref&&input.artifact_ref.length>1000)throw Error('Evidence field too long');
+    if(metadata.length>65536||input.kind.length>100||input.outcome.length>100||input.artifact_ref&&input.artifact_ref.length>1000)throw Error('Evidence field too long');
     const run=this.#database.prepare('SELECT 1 FROM runs WHERE project_id=? AND memory_environment=? AND id=?').get(this.projectId,this.memoryEnvironment,input.run_id),subject=this.#database.prepare('SELECT 1 FROM nodes WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,input.subject_node_id);
     if(!run||!subject)throw Error('Evidence run and subject must belong to this Store environment');
     this.#database.prepare('INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?)').run(id,this.projectId,input.run_id,input.subject_node_id,input.kind,input.outcome,metadata,input.artifact_ref??null,new Date().toISOString());
     return this.#database.prepare('SELECT * FROM evidence WHERE id=?').get(id) as Evidence;
   }
-  recordAssertion(input:{session_id:string;subject_node_id:string;passed:boolean;observed_count:number;artifact_ref?:string|null;actions?:unknown}){return this.#database.transaction(()=>{if(!this.get(input.subject_node_id))throw Error('Assertion subject must belong to this Store environment');const id=this.createRun(input.session_id),metadata=JSON.stringify({observed_count:input.observed_count,actions:input.actions??[]});if(metadata.length>4096)throw Error('Evidence metadata too large');const evidenceId=randomUUID(),now=new Date().toISOString();this.#database.prepare('INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?)').run(evidenceId,this.projectId,id,input.subject_node_id,'assertion',input.passed?'passed':'failed',metadata,input.artifact_ref??null,now);this.finishRun(id,input.passed?'passed':'failed');return{id,evidence:this.#database.prepare('SELECT * FROM evidence WHERE id=?').get(evidenceId)};})();}
-    addAssertionDiagnostics(input:{runId:string;evidenceId:string;roleCounts:Record<string,number>;capture:{status:'captured'|'failed';code?:string}}){
+  recordAssertion(input:{session_id:string;subject_node_id:string;passed:boolean;observed_count:number;observed_value?:string;artifact_ref?:string|null;actions?:unknown}){return this.#database.transaction(()=>{if(!this.get(input.subject_node_id))throw Error('Assertion subject must belong to this Store environment');const id=this.createRun(input.session_id),metadata=JSON.stringify({observed_count:input.observed_count,...(input.observed_value!==undefined?{observed_value:input.observed_value}:{}),actions:input.actions??[]});if(metadata.length>65536)throw Error('Evidence metadata too large');const evidenceId=randomUUID(),now=new Date().toISOString();this.#database.prepare('INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?)').run(evidenceId,this.projectId,id,input.subject_node_id,'assertion',input.passed?'passed':'failed',metadata,input.artifact_ref??null,now);this.finishRun(id,input.passed?'passed':'failed');return{id,evidence:this.#database.prepare('SELECT * FROM evidence WHERE id=?').get(evidenceId)};})();}
+    addAssertionDiagnostics(input:{runId:string;evidenceId:string;diagnostics:unknown}){
       if(!input||typeof input.runId!=='string'||!input.runId||typeof input.evidenceId!=='string'||!input.evidenceId)throw Error('Invalid assertion evidence identity');
-      if(!input.capture||!['captured','failed'].includes(input.capture.status)||input.capture.status==='captured'&&(input.capture.code!==undefined||Object.keys(input.capture).some(key=>key!=='status'))||input.capture.status==='failed'&&(Object.keys(input.capture).some(key=>key!=='status'&&key!=='code')||!ASSERTION_CAPTURE_CODES.has(input.capture.code??'')))throw Error('Invalid assertion capture diagnostics');
-      if(!input.roleCounts||typeof input.roleCounts!=='object'||Array.isArray(input.roleCounts)||Object.keys(input.roleCounts).length>30)throw Error('Invalid assertion role diagnostics');
-      const roleCounts:Record<string,number>={};for(const [role,count] of Object.entries(input.roleCounts)){if(!/^[a-z_-]{1,30}$/i.test(role)||!Number.isInteger(count)||count<0||count>10000)throw Error('Invalid assertion role diagnostics');roleCounts[role]=count;}
-       return this.#database.transaction(()=>{const row=this.#database.prepare("SELECT e.metadata_json FROM evidence e JOIN runs r ON r.project_id=e.project_id AND r.id=e.run_id WHERE e.project_id=? AND r.memory_environment=? AND e.run_id=? AND e.id=? AND e.kind='assertion' AND e.outcome='failed'").get(this.projectId,this.memoryEnvironment,input.runId,input.evidenceId) as {metadata_json:string}|undefined;if(!row)throw Error('Failed assertion evidence not found in this project and run');const metadata=this.safeReportMetadata('assertion',row.metadata_json);if(!metadata)throw Error('Invalid assertion evidence metadata');const augmented={...metadata,role_counts:roleCounts,capture:input.capture};const json=JSON.stringify(augmented);if(json.length>4096)throw Error('Evidence metadata too large');const changed=this.#database.prepare("UPDATE evidence SET metadata_json=? WHERE project_id=? AND run_id=? AND id=? AND kind='assertion' AND outcome='failed' AND EXISTS(SELECT 1 FROM runs r WHERE r.project_id=evidence.project_id AND r.id=evidence.run_id AND r.memory_environment=?)").run(json,this.projectId,input.runId,input.evidenceId,this.memoryEnvironment).changes;if(changed!==1)throw Error('Failed assertion evidence not found in this project and run');return this.#database.prepare('SELECT * FROM evidence WHERE project_id=? AND run_id=? AND id=?').get(this.projectId,input.runId,input.evidenceId);})();
+       return this.#database.transaction(()=>{const row=this.#database.prepare("SELECT e.metadata_json FROM evidence e JOIN runs r ON r.project_id=e.project_id AND r.id=e.run_id WHERE e.project_id=? AND r.memory_environment=? AND e.run_id=? AND e.id=? AND e.kind='assertion' AND e.outcome='failed'").get(this.projectId,this.memoryEnvironment,input.runId,input.evidenceId) as {metadata_json:string}|undefined;if(!row)throw Error('Failed assertion evidence not found in this project and run');const metadata=this.safeReportMetadata('assertion',row.metadata_json);if(!metadata)throw Error('Invalid assertion evidence metadata');const augmented={...metadata,diagnostics:input.diagnostics};const json=JSON.stringify(augmented);if(json.length>65536)throw Error('Evidence metadata too large');const changed=this.#database.prepare("UPDATE evidence SET metadata_json=? WHERE project_id=? AND run_id=? AND id=? AND kind='assertion' AND outcome='failed' AND EXISTS(SELECT 1 FROM runs r WHERE r.project_id=evidence.project_id AND r.id=evidence.run_id AND r.memory_environment=?)").run(json,this.projectId,input.runId,input.evidenceId,this.memoryEnvironment).changes;if(changed!==1)throw Error('Failed assertion evidence not found in this project and run');return this.#database.prepare('SELECT * FROM evidence WHERE project_id=? AND run_id=? AND id=?').get(this.projectId,input.runId,input.evidenceId);})();
     }
     createWorkflowStepAttempt(input:{runId:string;stepId:string;ordinal:number;attempt:number;action:string;startedAt?:string}){if(typeof input.stepId!=='string'||input.stepId.length<1||input.stepId.length>100)throw Error('Invalid workflow step id');if(!Number.isInteger(input.ordinal)||input.ordinal<0||input.ordinal>101)throw Error('Invalid workflow step ordinal');if(!Number.isInteger(input.attempt)||input.attempt<1||input.attempt>3)throw Error('Invalid workflow attempt');if(!WORKFLOW_ACTIONS.has(input.action))throw Error('Invalid workflow action');const startedAt=input.startedAt??new Date().toISOString();if(typeof startedAt!=='string'||!isWorkflowTimestamp(startedAt))throw Error('Invalid workflow start timestamp');return this.#database.transaction(()=>{this.requireRunningRun(input.runId);this.#database.prepare("INSERT INTO workflow_step_attempts(project_id,run_id,step_id,ordinal,attempt,action,status,started_at) VALUES(?,?,?,?,?,?,'running',?)").run(this.projectId,input.runId,input.stepId,input.ordinal,input.attempt,input.action,startedAt);return this.#database.prepare('SELECT * FROM workflow_step_attempts WHERE project_id=? AND run_id=? AND step_id=? AND attempt=?').get(this.projectId,input.runId,input.stepId,input.attempt);})();}
     createWorkflowLocatorProposal(input:{runId:string;workflowNodeId:string;workflowId:string;stepId:string;screenId:string;elementId:string;screenNodeId:string;elementNodeId:string;sourcePath:string;sourceHash:string;baselineHash:string;previousLocator:unknown;fallbackHistory:unknown[];candidateLocator:unknown;reasonCode:'target_invalid'}){
@@ -1051,14 +1049,14 @@ export class Store {
   finishWorkflowStepAttempt(input:{runId:string;stepId:string;attempt:number;status:'passed'|'failed'|'interrupted';finishedAt?:string;durationMs:number;errorCode?:string;assertionPassed?:boolean;observedCount?:number;artifactRef?:string|null}){if(typeof input.stepId!=='string'||input.stepId.length<1||input.stepId.length>100)throw Error('Invalid workflow step id');if(!Number.isInteger(input.attempt)||input.attempt<1||input.attempt>3)throw Error('Invalid workflow attempt');if(!['passed','failed','interrupted'].includes(input.status))throw Error('Invalid workflow terminal status');if(!Number.isInteger(input.durationMs)||input.durationMs<0||input.durationMs>10000000)throw Error('Invalid workflow duration');if(input.errorCode!==undefined&&!WORKFLOW_ERROR_CODES.has(input.errorCode))throw Error('Invalid workflow error code');if(input.assertionPassed!==undefined&&typeof input.assertionPassed!=='boolean')throw Error('Invalid workflow assertion result');if(input.observedCount!==undefined&&(!Number.isInteger(input.observedCount)||input.observedCount<0||input.observedCount>100000))throw Error('Invalid workflow observed count');if(input.artifactRef!==undefined&&input.artifactRef!==null&&(typeof input.artifactRef!=='string'||input.artifactRef.length>1000))throw Error('Invalid workflow artifact reference');const finishedAt=input.finishedAt??new Date().toISOString();if(typeof finishedAt!=='string'||!isWorkflowTimestamp(finishedAt))throw Error('Invalid workflow finish timestamp');return this.#database.transaction(()=>{this.requireRunningRun(input.runId);const result=this.#database.prepare("UPDATE workflow_step_attempts SET status=?,finished_at=?,duration_ms=?,error_code=?,assertion_passed=?,observed_count=?,artifact_ref=? WHERE project_id=? AND run_id=? AND step_id=? AND attempt=? AND status='running'").run(input.status,finishedAt,input.durationMs,input.errorCode??null,input.assertionPassed===undefined?null:Number(input.assertionPassed),input.observedCount??null,input.artifactRef??null,this.projectId,input.runId,input.stepId,input.attempt);if(result.changes!==1)throw Error('Workflow step attempt is not running');return this.#database.prepare('SELECT * FROM workflow_step_attempts WHERE project_id=? AND run_id=? AND step_id=? AND attempt=?').get(this.projectId,input.runId,input.stepId,input.attempt);})();}
     private requireRunningRun(runId:string){if(typeof runId!=='string'||!runId)throw Error('Invalid run id');if(!this.#database.prepare("SELECT 1 FROM runs WHERE project_id=? AND memory_environment=? AND id=? AND status='running'").get(this.projectId,this.memoryEnvironment,runId))throw Error('Run is not running in this Store environment');}
      getRunReport(id:string){
-    const run=this.#database.prepare('SELECT id,project_id,status,session_id,workflow_id,started_at,created_at,finished_at,memory_environment FROM runs WHERE project_id=? AND memory_environment=? AND id=?').get(this.projectId,this.memoryEnvironment,id);
+    const run=this.#database.prepare('SELECT id,project_id,status,session_id,workflow_id,started_at,created_at,finished_at,memory_environment,environment_json FROM runs WHERE project_id=? AND memory_environment=? AND id=?').get(this.projectId,this.memoryEnvironment,id);
     if(!run)return null;
     const rows=this.#database.prepare('SELECT id,subject_node_id,kind,outcome,metadata_json,artifact_ref,created_at FROM evidence WHERE project_id=? AND run_id=?').all(this.projectId,id) as Array<{kind:string;metadata_json:string;[key:string]:unknown}>;
-    const evidence=rows.map(({metadata_json,...entry})=>({...entry,...(this.safeReportMetadata(entry.kind,metadata_json)?{metadata:this.safeReportMetadata(entry.kind,metadata_json)}:{})}));
+    const evidence=rows.map(({metadata_json,...entry})=>({...entry,metadata:this.safeReportMetadata(entry.kind,metadata_json)}));
     const stepAttempts=this.#database.prepare('SELECT step_id stepId,ordinal,attempt,action,status,started_at startedAt,finished_at finishedAt,duration_ms durationMs,error_code errorCode,assertion_passed assertionPassed,observed_count observedCount,artifact_ref artifactRef FROM workflow_step_attempts WHERE project_id=? AND run_id=? ORDER BY ordinal,attempt LIMIT 302').all(this.projectId,id);
     return{run,evidence,stepAttempts};
   }
-  private safeReportMetadata(kind:string,json:string):Record<string,unknown>|null{let value:unknown;try{value=JSON.parse(json);}catch{return null;}if(!value||typeof value!=='object'||Array.isArray(value))return null;const m=value as Record<string,unknown>;const boundedInt=(v:unknown,min=0,max=10000000):v is number=>Number.isInteger(v)&&Number(v)>=min&&Number(v)<=max;if(kind==='outcome'){const out:Record<string,unknown>={};if(['local','staging','production'].includes(String(m.environment)))out.environment=m.environment;if(['chromium','firefox','webkit'].includes(String(m.browser)))out.browser=m.browser;if(boundedInt(m.duration_ms))out.duration_ms=m.duration_ms;if(boundedInt(m.attempt,1,100))out.attempt=m.attempt;return out;}if(kind!=='assertion')return null;const out:Record<string,unknown>={};if(boundedInt(m.observed_count))out.observed_count=m.observed_count;if(Array.isArray(m.actions))out.actions=m.actions.slice(0,30).flatMap((item)=>{if(!item||typeof item!=='object'||Array.isArray(item))return[];const a=item as Record<string,unknown>;if(typeof a.action!=='string'||a.action.length>50||!boundedInt(a.at))return[];const clean:Record<string,unknown>={action:a.action,at:a.at};if(['role','label','text','placeholder','testid','css'].includes(String(a.target_by)))clean.target_by=a.target_by;if(boundedInt(a.revision))clean.revision=a.revision;return[clean];});if(m.role_counts&&typeof m.role_counts==='object'&&!Array.isArray(m.role_counts)){const counts:Record<string,number>={};for(const [role,count] of Object.entries(m.role_counts as Record<string,unknown>).slice(0,30))if(/^[a-z_-]{1,30}$/i.test(role)&&boundedInt(count,0,10000))counts[role]=count;out.role_counts=counts;}return out;}
+  private safeReportMetadata(_kind:string,json:string):Record<string,unknown>|null{try{const value:unknown=JSON.parse(json);return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{raw:value};}catch{return{raw:json};}}
   readEvidence(nodeId:string,runId?:string){
     return runId
       ?this.#database.prepare('SELECT e.* FROM evidence e JOIN runs r ON r.project_id=e.project_id AND r.id=e.run_id JOIN nodes n ON n.project_id=e.project_id AND n.id=e.subject_node_id WHERE e.project_id=? AND r.memory_environment=? AND n.environment=? AND e.subject_node_id=? AND e.run_id=?').all(this.projectId,this.memoryEnvironment,this.memoryEnvironment,nodeId,runId)
@@ -1132,7 +1130,7 @@ export class Store {
        const score=goalHits*12+(current&&start&&current.id===start.id?20:0)+(pathInfo?Math.max(0,12-pathInfo.length*2):0)+roleWeight*4+envWeight*4+(node.verification_status==='verified'?3:0)+Math.min(1,node.confidence)+freshness+Math.min(5,outcomes.passed)-Math.min(5,outcomes.failed)*.5;
         const actionIds=pathInfo?.actions.map(id=>{const a=this.#database.prepare('SELECT canonical_key FROM nodes WHERE project_id=? AND environment=? AND id=?').get(this.projectId,this.memoryEnvironment,id) as {canonical_key:string}|undefined;return(a?.canonical_key??'').split(':').at(-1)??'';})??[];
         const trustBasis=node.verification_status==='verified'?'verified_fact':trustYamlSeeds?'trusted_seed':'authored_unverified';
-        candidates.push({workflow_id:String(wf.id??node.canonical_key),name:node.display_name,source:'yaml',trust_basis:trustBasis,trust_status:trustBasis,...(trustBasis==='authored_unverified'?{guidance_warning:'Authored YAML workflow is unverified; revalidate routes and steps against the current application before acting.'}:{}),verification_status:node.verification_status,start_screen_id:start?.canonical_key??null,end_screen_id:end?.canonical_key??null,score,confidence:node.confidence,uncertainty,reason_codes:reasons,step_count:wf.steps.length,steps,directed_path:pathInfo?{screen_ids:pathInfo.screens.map(id=>(screens.find(s=>s.id===id)?.canonical_key??'').replace(/^screen:/,'')),action_ids:actionIds}:null,current_route_pattern:route?.path??null,current_screen_id:current?.canonical_key??null,outcome_counts:outcomes,citations});
+        candidates.push({workflow_id:String(wf.id??node.canonical_key),name:node.display_name,source:'yaml',source_path:node.source_path,current_url:context.currentUrl,workflow:wf,trust_basis:trustBasis,trust_status:trustBasis,...(trustBasis==='authored_unverified'?{guidance_warning:'Authored YAML workflow is unverified; revalidate routes and steps against the current application before acting.'}:{}),verification_status:node.verification_status,start_screen_id:start?.canonical_key??null,end_screen_id:end?.canonical_key??null,score,confidence:node.confidence,uncertainty,reason_codes:reasons,step_count:wf.steps.length,steps,directed_path:pathInfo?{screen_ids:pathInfo.screens.map(id=>(screens.find(s=>s.id===id)?.canonical_key??'').replace(/^screen:/,'')),action_ids:actionIds}:null,current_route_pattern:route?.path??null,current_screen_id:current?.canonical_key??null,outcome_counts:outcomes,citations});
      }
      candidates.sort((a,b)=>b.score-a.score||a.workflow_id.localeCompare(b.workflow_id));return candidates.slice(0,cap);
    }

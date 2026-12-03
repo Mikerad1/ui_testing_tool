@@ -11,7 +11,7 @@ const png = Buffer.from([137,80,78,71,13,10,26,10,1,2,3]);
 async function setup() {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-jira-')); const art = path.join(root, 'artifacts');
   await mkdir(path.join(art, '.umb-managed'), { recursive: true }); await writeFile(path.join(art, '.umb-managed', 'shot.png'), png);
-  const config = { artifacts: { directory: './artifacts', redact_sensitive: true, max_file_bytes: 1000 } } as Config;
+  const config = { artifacts: { directory: './artifacts', max_file_bytes: 1000 } } as Config;
   return { root, art, config, clean: () => rm(root, { recursive: true, force: true }) };
 }
 const base = { issueKey: 'PROJ-12', site: 'https://example.atlassian.net', image: '.umb-managed/shot.png', experimentalInlineWiki: true };

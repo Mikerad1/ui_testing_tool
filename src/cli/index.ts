@@ -2,14 +2,14 @@
 import { Command } from 'commander';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { loadConfig, safePath } from '../config/config.js';
+import { loadConfig, loadInstanceManifest, safePath } from '../config/config.js';
 import { Store } from '../memory/store.js';
 import { createProjectLearningWriter, createLearningWriter, createMemoryPreviewAnalyzer, memoryBackfillEnabled } from '../memory/runtime.js';
 import { backfillMemory, MemoryBackfillError } from '../memory/backfill.js';
 import { previewMemoryReindex } from '../memory/reindex-preview.js';
 import { reconcile, validateKnowledge } from '../knowledge/reconcile.js';
 import { BrowserController } from '../browser/controller.js';
-import { serve } from '../mcp/server.js';
+import { serve, type ServeProject } from '../mcp/server.js';
 import { acquireProjectLock } from '../security/project-lock.js';
 import { runDoctor } from './doctor.js';
 import { runMemoryDoctor } from './memory-doctor.js';
@@ -36,7 +36,7 @@ cli.command('init').description('Safely create starter project configuration and
  try {
   const url=new URL(o.url); if(!/^https?:$/.test(url.protocol)) throw Error('Use an http or https base URL.');
   if(typeof o.project!=='string'||!/^[_\w-]+$/.test(o.project))throw Error('Project id must be nonempty and contain only letters, numbers, underscores, or hyphens.');
-  const config=stringify({version:1,project:{id:o.project,name:o.project,base_url:url.href.replace(/\/$/,'')},server:{host:'127.0.0.1',port:7317,auth:{mode:'token',token_env:'UMB_MCP_TOKEN'}},browser:{headless:true,allowed_origins:[url.origin]},artifacts:{directory:'./.umb/artifacts',redact_sensitive:true},memory:{database:'./.umb/memory.sqlite'},knowledge:{path:'./umb-knowledge'}});
+  const config=stringify({version:1,project:{id:o.project,name:o.project,base_url:url.href.replace(/\/$/,'')},server:{host:'127.0.0.1',port:7317,auth:{mode:'token',token_env:'UMB_MCP_TOKEN'}},browser:{headless:true,allowed_origins:[url.origin]},artifacts:{directory:'./.umb/artifacts'},memory:{database:'./.umb/memory.sqlite'},knowledge:{path:'./umb-knowledge'}});
   for(const target of ['umb.config.yaml','umb-knowledge']) try{await access(target);throw Error(`${target} already exists; nothing was changed.`);}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
   if(!o.yes&&process.stdin.isTTY){const rl=createInterface({input:process.stdin,output:process.stdout});let answer;try{answer=await rl.question(`Create umb.config.yaml and umb-knowledge/ for ${url.origin}? [y/N] `);}finally{rl.close();}if(answer.trim().toLowerCase()!=='y'){console.log('Initialization cancelled; no changes were made.');return;}}
    const generated=['application.yaml','home.yaml'];await mkdir('umb-knowledge');
@@ -77,7 +77,7 @@ memory.command('doctor').description('Read-only diagnostics for memory runtime a
    }catch{console.error('Memory reindex preview failed safely. Check the existing database, WAL sidecars, and NLP readiness, then retry.');process.exitCode=1;}
    finally{await analyzer?.close();}
  });
- memory.command('backfill').description('Resume redacted NLP processing of stored records; reports per-invocation counts, uses batches of at most 50, and has no total-record or time cap').option('--config <path>','Config file','umb.config.yaml').action(async o=>{
+ memory.command('backfill').description('Resume NLP processing of stored records; reports per-invocation counts, uses batches of at most 50, and has no total-record or time cap').option('--config <path>','Config file','umb.config.yaml').action(async o=>{
   let store:Store|undefined,learningWriter:ReturnType<typeof createLearningWriter>|undefined,lock:Awaited<ReturnType<typeof acquireProjectLock>>|undefined;
   try{
     const{config,root}=await loadConfig(o.config);
@@ -132,37 +132,46 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
    await writeWorkflowSpec(root,relative,source);console.log(`Generated ${relative}. Review the static source before running it; no test was executed.`);
    }catch(error){console.error(`Workflow export failed: ${(error as Error).message}`);process.exitCode=1;}finally{await learningWriter?.close();store?.close();await lock?.release().catch(()=>{});}
  });
-   cli.command('serve').option('--config <path>', 'Config file', 'umb.config.yaml').option('--watch-knowledge','Watch YAML knowledge and reconcile validated changes').option('--no-update-check','Disable the non-blocking release check').action(async o => {
-  let store: Store | undefined, browser: BrowserController | undefined, learningWriter:ReturnType<typeof createLearningWriter>|undefined, stop: (() => Promise<void>) | undefined;
- let lock: Awaited<ReturnType<typeof acquireProjectLock>> | undefined;
-  const lifecycle = new ShutdownLifecycle(async () => {
-    try { await stop?.(); } finally { try { await learningWriter?.close(); } finally { try { await browser?.close(); } finally { try { store?.close(); } finally { await lock?.release(); } } } }
-   });
- const signal = () => { lifecycle.requestStop(); };
- process.on('SIGINT', signal); process.on('SIGTERM', signal);
- try {
-   const { config, root } = await loadConfig(o.config);
-    if (updateCheckEnabled(o.updateCheck === false)) void checkForUpdate().then(version => { if (version) console.error(`A newer UMB release (${version}) is available. Run "umb update" to update this official bundle.`); }).catch(() => undefined);
-   if (lifecycle.stopRequested) throw Error('Shutdown requested during startup');
-  if (config.server.auth.mode === 'none' && !['127.0.0.1', 'localhost', '::1'].includes(config.server.host)) throw Error('Unauthenticated mode must be loopback');
-  const db = await safePath(root, config.memory.database);
-  lock = await acquireProjectLock(root, config.project.id, config.memory.database);
-   if (lifecycle.stopRequested) throw Error('Shutdown requested during startup');
-   await mkdir(path.dirname(db), { recursive: true }); store = await Store.open(db, config.project.id, config.memory.environment ?? 'legacy');learningWriter=await createProjectLearningWriter(store,config,root);
-   try{await reconcile(await safePath(root, config.knowledge.path), store,learningWriter);}catch(error){if(!(error instanceof Error&&error.message==='NLP sidecar request failed'))throw error;console.error('Knowledge load deferred; the last valid graph remains active and learning writes are unavailable.');}
-   if (lifecycle.stopRequested) throw Error('Shutdown requested during startup');
-  browser = new BrowserController(config, root); await browser.start();
-   if (lifecycle.stopRequested) throw Error('Shutdown requested during startup');
-   let applicationReady = false;
-   try { await browser.navigate(config.project.base_url, 'domcontentloaded', 2500); applicationReady = true; } catch { /* The configured application may start after UMB. */ }
-    if (lifecycle.stopRequested) throw Error('Shutdown requested during startup');
-     const stopServer=await serve(config, store, browser, { applicationReady, projectRoot:root,knowledgeRoot:await safePath(root,config.knowledge.path),learningWriter,watchKnowledge:Boolean(o.watchKnowledge),approver: async prompt => { if(!process.stdin.isTTY||!process.stdout.isTTY)return false;const rl=createInterface({input:process.stdin,output:process.stdout});try{return (await rl.question(prompt)).trim().toLowerCase()==='y';}finally{rl.close();} } });
-     stop=async()=>{try{await stopServer();}finally{await learningWriter?.close();}};
-  lifecycle.markReady();
-  console.error(`UMB project ${config.project.id} listening at http://${config.server.host}:${config.server.port}/mcp`);
-  await lifecycle.waitForStopRequest();
- } catch (e) { console.error(`Serve failed: ${(e as Error).message}`); process.exitCode = 1; }
-  finally { process.off('SIGINT', signal); process.off('SIGTERM', signal); try { await lifecycle.shutdown(); } catch (e) { console.error(`Shutdown failed: ${(e as Error).message}`); process.exitCode = 1; } finally { await learningWriter?.close(); } }
+   cli.command('serve').option('--config <path>', 'Single-project config file').option('--instance <path>','Multi-project instance manifest').option('--watch-knowledge','Watch YAML knowledge and reconcile validated changes').option('--no-update-check','Disable the non-blocking release check').action(async o => {
+  const resources:Array<{store?:Store;browser?:BrowserController;learningWriter?:ReturnType<typeof createLearningWriter>;lock?:Awaited<ReturnType<typeof acquireProjectLock>>}>=[];
+  let stop:(()=>Promise<void>)|undefined;
+  const lifecycle=new ShutdownLifecycle(async()=>{try{await stop?.();}finally{for(const resource of resources.reverse()){try{await resource.learningWriter?.close();}finally{try{await resource.browser?.close();}finally{try{resource.store?.close();}finally{await resource.lock?.release().catch(()=>{});}}}}}});
+  const signal=()=>lifecycle.requestStop();process.on('SIGINT',signal);process.on('SIGTERM',signal);
+  try{
+    if(o.instance&&o.config)throw Error('Choose either --instance or --config, not both');
+    if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
+    const maybeCheckForUpdate=()=>{if(updateCheckEnabled(o.updateCheck===false))void checkForUpdate().then(version=>{if(version)console.error(`A newer UMB release (${version}) is available. Run "umb update" to update this official bundle.`);}).catch(()=>undefined);};
+    const approver=async(prompt:string)=>{if(!process.stdin.isTTY||!process.stdout.isTTY)return false;const rl=createInterface({input:process.stdin,output:process.stdout});try{return(await rl.question(prompt)).trim().toLowerCase()==='y';}finally{rl.close();}};
+    if(o.instance){
+      const loaded=await loadInstanceManifest(o.instance),runtimeProjects:ServeProject[]=[];maybeCheckForUpdate();
+      if(loaded.manifest.server.auth.mode==='none'&&!['127.0.0.1','localhost','::1'].includes(loaded.manifest.server.host))throw Error('Unauthenticated mode must be loopback');
+      for(const project of loaded.projects){
+        if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
+        const config={...project.config,server:loaded.manifest.server};const db=await safePath(project.root,config.memory.database),lock=await acquireProjectLock(project.root,config.project.id,config.memory.database),resource:{store?:Store;learningWriter?:ReturnType<typeof createLearningWriter>;lock?:Awaited<ReturnType<typeof acquireProjectLock>>}={lock};resources.push(resource);
+        await mkdir(path.dirname(db),{recursive:true});resource.store=await Store.open(db,config.project.id,config.memory.environment??'legacy');resource.learningWriter=await createProjectLearningWriter(resource.store,config,project.root);
+        const knowledgeRoot=await safePath(project.root,config.knowledge.path);
+        try{await reconcile(knowledgeRoot,resource.store,resource.learningWriter);}catch(error){if(!(error instanceof Error&&error.message==='NLP sidecar request failed'))throw error;console.error(`Knowledge load deferred for project ${config.project.id}; the last valid graph remains active and learning writes are unavailable.`);}
+        const createBrowser=()=>new BrowserController(config,project.root),probe=createBrowser();try{await probe.start();}finally{await probe.close();}
+        runtimeProjects.push({config,store:resource.store,projectRoot:project.root,knowledgeRoot,...(resource.learningWriter?{learningWriter:resource.learningWriter}:{}),createBrowser});
+      }
+      if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
+      const first=runtimeProjects[0]!;
+      stop=await serve(first.config,first.store,first.createBrowser(),{projects:runtimeProjects,maxBrowserContexts:loaded.manifest.max_browser_contexts,watchKnowledge:Boolean(o.watchKnowledge),approver});
+      lifecycle.markReady();console.error(`UMB instance listening at http://${first.config.server.host}:${first.config.server.port}/mcp with ${runtimeProjects.length} project(s)`);
+    }else{
+      const{config,root}=await loadConfig(o.config??'umb.config.yaml');maybeCheckForUpdate();
+      if(config.server.auth.mode==='none'&&!['127.0.0.1','localhost','::1'].includes(config.server.host))throw Error('Unauthenticated mode must be loopback');
+      const db=await safePath(root,config.memory.database),resource:{store?:Store;browser?:BrowserController;learningWriter?:ReturnType<typeof createLearningWriter>;lock?:Awaited<ReturnType<typeof acquireProjectLock>>}={};resources.push(resource);
+      resource.lock=await acquireProjectLock(root,config.project.id,config.memory.database);if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
+      await mkdir(path.dirname(db),{recursive:true});resource.store=await Store.open(db,config.project.id,config.memory.environment??'legacy');resource.learningWriter=await createProjectLearningWriter(resource.store,config,root);
+      const knowledgeRoot=await safePath(root,config.knowledge.path);try{await reconcile(knowledgeRoot,resource.store,resource.learningWriter);}catch(error){if(!(error instanceof Error&&error.message==='NLP sidecar request failed'))throw error;console.error('Knowledge load deferred; the last valid graph remains active and learning writes are unavailable.');}
+      if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');resource.browser=new BrowserController(config,root);await resource.browser.start();let applicationReady=false;try{await resource.browser.navigate(config.project.base_url,'domcontentloaded',2500);applicationReady=true;}catch{}
+      if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');stop=await serve(config,resource.store,resource.browser,{applicationReady,projectRoot:root,knowledgeRoot,learningWriter:resource.learningWriter,watchKnowledge:Boolean(o.watchKnowledge),approver});
+      lifecycle.markReady();console.error(`UMB project ${config.project.id} listening at http://${config.server.host}:${config.server.port}/mcp`);
+    }
+    await lifecycle.waitForStopRequest();
+  }catch(error){console.error(`Serve failed: ${(error as Error).message}`);process.exitCode=1;}
+  finally{process.off('SIGINT',signal);process.off('SIGTERM',signal);try{await lifecycle.shutdown();}catch(error){console.error(`Shutdown failed: ${(error as Error).message}`);process.exitCode=1;}}
  });
  cli.command('mcp').option('--stdio','Use local subprocess stdio transport').option('--config <path>','Config file','umb.config.yaml').action(async o => {
   if(!o.stdio){console.error('Specify --stdio for the local subprocess transport.');process.exitCode=1;return;}
@@ -191,8 +200,8 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
   const signal=()=>finish();process.on('SIGINT',signal);process.on('SIGTERM',signal);process.stdin.once('end',signal);process.stdin.resume();
   try{
    if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(o.tokenEnv))throw Error('Invalid --token-env variable name');
-   const token=process.env[o.tokenEnv];if(!token)throw Error(`Set ${o.tokenEnv} before starting endpoint`);
    const{config,root}=await loadConfig(o.config);lock=await acquireProjectLock(root,config.project.id,config.memory.database);
+   const token=process.env[o.tokenEnv];if(!token)throw Error(`Set ${o.tokenEnv} before starting endpoint`);
     endpoint=await startPlaywrightEndpoint(token,config.browser.engine);if(closing)throw Error('Shutdown requested during startup');
    console.error(`Playwright endpoint available at ${endpoint.endpoint} (Bearer auth required; local loopback only)`);
    await stopped;
