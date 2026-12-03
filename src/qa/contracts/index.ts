@@ -46,6 +46,13 @@ export const ProvenanceSchema = z.object({
 }).strict();
 export type QaProvenance = z.infer<typeof ProvenanceSchema>;
 
+const RetrievalWarningSchema = z.object({
+  code: z.enum(['source_missing', 'source_unreadable']),
+  message: z.string().min(1).max(500),
+  source_ref: SourceRefSchema.optional(),
+}).strict();
+export type QaRetrievalWarning = z.infer<typeof RetrievalWarningSchema>;
+
 export const EvidenceChunkSchema = z.object({
   evidence_id: stableIdSchema,
   source_ref: SourceRefSchema,
@@ -54,6 +61,8 @@ export const EvidenceChunkSchema = z.object({
   provenance: ProvenanceSchema,
   mandatory: z.boolean().optional(),
   ranking_score: z.number().finite().optional(),
+  score: z.number().finite().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  selection_reasons: z.array(z.string().min(1).max(128)).max(10).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.source_ref.source_type !== 'observed_evidence') {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['source_ref', 'source_type'], message: 'Evidence chunks must cite observed_evidence sources' });
@@ -139,6 +148,7 @@ export const ContextPackSchema = z.object({
   confidence: ConfidenceSchema,
   provenance: ProvenanceSchema,
   retrieval: QaRetrievalMetadataSchema.optional(),
+  warnings: z.array(RetrievalWarningSchema).max(100).optional(),
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirements.map(item => item.requirement_id), ['requirements'], 'Requirement IDs must be unique', ctx);
   addDuplicateIssues(value.evidence.map(item => item.evidence_id), ['evidence'], 'Evidence IDs must be unique', ctx);
@@ -544,7 +554,7 @@ export interface PullRequestPort {
   getSourceRefs(input: { project: QaProjectIdentity; pull_request_id: string; revision?: string }): Promise<QaPortResult<SourceRef[]>>;
 }
 export interface RetrievalPort {
-  retrieve(input: { project: QaProjectIdentity; requirements: readonly Requirement[]; source_refs: readonly SourceRef[] }): Promise<QaPortResult<ContextPack>>;
+  retrieve(input: { project: QaProjectIdentity; requirements: readonly Requirement[]; source_refs: readonly SourceRef[]; changed_symbols?: readonly string[] }): Promise<QaPortResult<ContextPack>>;
 }
 export interface EmbeddingPort {
   embed(input: EmbeddingRequest): Promise<QaPortResult<EmbeddingResult>>;
