@@ -39,6 +39,16 @@ Response bounds are encoded in the schemas: summaries are at most 500 characters
 
 `QaEngineProviders` groups ports for Jira requirements, pull-request source references, retrieval, review decisions, generation, execution, and reporting. Implementations are supplied by the host; each operation returns `QaPortResult<T>` so provider failures use the bounded `QaFailure` codes rather than leaking provider exceptions or credentials into a wire response. Tests can implement each port as a local fake without network access.
 
+## QA-09 linked context adapter
+
+`src/qa/linked-context.ts` adds a plan-aware, read-only adapter for explicitly linked Jira issues and configured Confluence pages. A policy layer supplies one mandatory Jira issue, an allowlisted graph of optional links, approved Jira projects and Confluence spaces, allowed origins, immutable `SourceRef` metadata, trust classifications, and depth, item, and byte limits.
+
+The adapter calls only the exact `readIssue` and `readPage` methods supplied through dependency injection. It does not search, discover links, write to Jira or Confluence, or follow a URL merely because it appears in source content. Unapproved origins, projects, spaces, and untrusted links are recorded as bounded failures before a provider call. The mandatory issue is fetched independently of optional linked-source failures.
+
+Returned excerpts preserve the link type, source revision through `source_ref`, trust classification, traversal depth, and UTF-8 byte count. The result also reports permission denial, missing sources, stale provider revisions, cycle detection, deduplication, and configured limit stops without exposing provider exceptions.
+
+This adapter intentionally does not change the v1 `RetrievalPort`: that shared port currently accepts requirements and source references but has no retrieval-plan field. The future policy/engine integration must pass the plan into this adapter and map its excerpts into the host's `ContextPack`; no Jira or Confluence network behavior is added when QA is disabled.
+
 ## Local UMB retrieval
 
 `src/qa/retrieval.ts` provides `LocalUmbKnowledgeRetrievalAdapter`, a read-only `RetrievalPort` implementation over the existing UMB memory read paths. Inject a `Store` (or the narrower `LocalUmbKnowledgeReader` test seam); the adapter searches requirement terms, expands bounded graph neighbors, and includes bounded workflow recall. It preserves the QA project/environment identity and returns QA-01 `ContextPack` values with stable evidence IDs and provenance.
