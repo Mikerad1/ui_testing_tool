@@ -98,7 +98,13 @@ The `AzureDevOpsPullRequestAdapter` is an opt-in, read-only provider under `src/
 
 The adapter accepts an exact Jira issue key, optional PR links, branch names, and commit IDs. It scans only configured repositories, uses exact identifier boundaries, returns all matches, reports unresolved references and repeated branch/commit matches, and leaves active, abandoned, or unverified completed PRs in an alternatives list. A PR is marked merged only after its completed status, successful merge status, immutable merge SHA, and commit lookup all agree. The rich PR snapshot API is adapter-local and includes bounded comments, paths, change types, and before/after content pinned to immutable commits. Deleted, renamed, binary, unavailable, and truncated content are represented explicitly; pagination or adapter limits are reported through completeness flags.
 
-`PullRequestPort.getSourceRefs` implements the QA-01 port for a known adapter PR ID and returns its verified merge revision as an implementation `SourceRef`. QA-01's port does not define Jira-key discovery or a rich PR detail/diff result, so future workflow orchestration will need a shared discovery/detail interface. This ticket leaves the versioned QA-01 contracts unchanged and does not register MCP tools.
+`PullRequestPort.getSourceRefs` implements the QA-01 port for a known adapter PR ID and returns its verified merge revision as an implementation `SourceRef`. QA-01's port does not define Jira-key discovery or a rich PR detail/diff result, so future workflow orchestration will need a shared discovery/detail interface. Existing Jira, pull-request, retrieval, and execution contracts remain unchanged by QA-15, and the ticket does not register MCP tools.
+
+## QA-15 scenario generation
+
+QA-15 adds backward-compatible optional `Scenario` metadata for BDD step keywords, tags, test type, evidence IDs, assumptions, setup needs, and cleanup needs. It also adds structured diagnostics to `QaFailure` and optional token usage to `GenerationOutput`. Existing v1 payloads remain valid; generated output is stricter and must include BDD keywords, tags, test type, and evidence linkage when evidence is available.
+
+`GenerationPort` accepts optional targeted feedback and selected scenario snapshots for feedback-driven regeneration. The shared orchestration service owns bounded retries, validation, provider-independent safety rules, and revision merging. The configurable HTTP provider is optional and uses the existing server-side model endpoint pattern. The UMB MCP server is not wired to QA in this ticket, so direct tool registration remains an integration dependency.
 
 ## Fixtures and compatibility
 

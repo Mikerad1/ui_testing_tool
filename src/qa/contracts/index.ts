@@ -213,8 +213,17 @@ export const DecisionSchema = z.object({
 });
 export type Decision = z.infer<typeof DecisionSchema>;
 
+export const ScenarioStepKeywordSchema = z.enum(['given', 'when', 'then', 'and', 'but']);
+export type ScenarioStepKeyword = z.infer<typeof ScenarioStepKeywordSchema>;
+export const ScenarioTestTypeSchema = z.enum(['positive', 'negative', 'boundary', 'permissions', 'regression']);
+export type ScenarioTestType = z.infer<typeof ScenarioTestTypeSchema>;
+
+const scenarioTextSchema = z.string().min(1).max(1000);
+const scenarioTagSchema = z.string().min(1).max(64).regex(/^@?[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+
 const ScenarioStepSchema = z.object({
   step_id: stableIdSchema,
+  keyword: ScenarioStepKeywordSchema.optional(),
   instruction: z.string().min(1).max(2000),
   requirement_ids: z.array(stableIdSchema).max(50),
 }).strict();
@@ -229,11 +238,19 @@ export const ScenarioSchema = z.object({
   requirement_ids: z.array(stableIdSchema).min(1).max(100),
   source_refs: z.array(SourceRefSchema).max(100),
   steps: z.array(ScenarioStepSchema).min(1).max(100),
+  tags: z.array(scenarioTagSchema).max(25).optional(),
+  test_type: ScenarioTestTypeSchema.optional(),
+  evidence_ids: z.array(stableIdSchema).max(100).optional(),
+  assumptions: z.array(scenarioTextSchema).max(25).optional(),
+  setup_needs: z.array(scenarioTextSchema).max(25).optional(),
+  cleanup_needs: z.array(scenarioTextSchema).max(25).optional(),
   confidence: ConfidenceSchema,
   provenance: ProvenanceSchema,
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
   addDuplicateIssues(value.steps.map(step => step.step_id), ['steps'], 'Scenario step IDs must be unique', ctx);
+  if (value.tags) addDuplicateIssues(value.tags, ['tags'], 'Scenario tags must be unique', ctx);
+  if (value.evidence_ids) addDuplicateIssues(value.evidence_ids, ['evidence_ids'], 'Scenario evidence IDs must be unique', ctx);
   const requirements = new Set(value.requirement_ids);
   value.steps.forEach((step, stepIndex) => step.requirement_ids.forEach((id, idIndex) => {
     if (!requirements.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['steps', stepIndex, 'requirement_ids', idIndex], message: 'Step references a requirement outside this scenario' });
@@ -264,6 +281,25 @@ export const CoverageReportSchema = z.object({
 });
 export type CoverageReport = z.infer<typeof CoverageReportSchema>;
 
+export const QaGenerationDiagnosticSchema = z.object({
+  diagnostic_id: stableIdSchema,
+  kind: z.enum(['question', 'defect_candidate']),
+  message: z.string().min(1).max(2000),
+  requirement_ids: z.array(stableIdSchema).max(100),
+  evidence_ids: z.array(stableIdSchema).max(100),
+  source_refs: z.array(SourceRefSchema).max(100),
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Diagnostic requirement IDs must be unique', ctx);
+  addDuplicateIssues(value.evidence_ids, ['evidence_ids'], 'Diagnostic evidence IDs must be unique', ctx);
+});
+export type QaGenerationDiagnostic = z.infer<typeof QaGenerationDiagnosticSchema>;
+
+export const QaTokenUsageSchema = z.record(
+  z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+  z.number().int().min(0).max(1_000_000_000),
+);
+export type QaTokenUsage = z.infer<typeof QaTokenUsageSchema>;
+
 export const QaFailureSchema = z.object({
   code: z.enum([
     'invalid_request', 'not_found', 'conflict', 'stale_revision', 'invalid_scenario',
@@ -274,6 +310,7 @@ export const QaFailureSchema = z.object({
   retryable: z.boolean(),
   provider: z.enum(['jira', 'pull_request', 'retrieval', 'decision', 'generation', 'execution', 'reporting']).optional(),
   retry_after_ms: z.number().int().min(0).max(300_000).optional(),
+  diagnostics: z.array(QaGenerationDiagnosticSchema).max(100).optional(),
 }).strict();
 export type QaFailure = z.infer<typeof QaFailureSchema>;
 
@@ -314,6 +351,14 @@ export const QaRunRequestSchema = z.object({
   addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
 });
 export type QaRunRequest = z.infer<typeof QaRunRequestSchema>;
+
+export const GenerationOutputSchema = z.object({
+  scenario_set_revision: revisionSchema,
+  scenarios: z.array(ScenarioSchema).min(1).max(100),
+  coverage: CoverageReportSchema,
+  token_usage: QaTokenUsageSchema.optional(),
+}).strict();
+export type GenerationOutput = z.infer<typeof GenerationOutputSchema>;
 
 export const QaRunResultSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
@@ -565,8 +610,14 @@ export interface RerankingPort {
 export interface DecisionPort {
   review(input: { project: QaProjectIdentity; generation_run_id: string; scenario_set_revision: string; scenarios: readonly Scenario[] }): Promise<QaPortResult<Decision>>;
 }
+export type GenerationPortInput = {
+  request: QaRunRequest;
+  context: ContextPack;
+  feedback?: readonly QaReviewFeedback[];
+  selected_scenarios?: readonly Scenario[];
+};
 export interface GenerationPort {
-  generate(input: { request: QaRunRequest; context: ContextPack }): Promise<QaPortResult<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }>>;
+  generate(input: GenerationPortInput): Promise<QaPortResult<GenerationOutput>>;
 }
 export interface ExecutionPort {
   execute(input: ExecutionHandoffManifest): Promise<QaPortResult<QaExecutionSummary>>;

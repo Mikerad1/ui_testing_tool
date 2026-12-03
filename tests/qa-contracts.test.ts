@@ -19,6 +19,9 @@ import {
   McpStatusRequestSchema,
   McpStatusResponseSchema,
   ProvenanceSchema,
+  GenerationOutputSchema,
+  QaGenerationDiagnosticSchema,
+  QaTokenUsageSchema,
   QaContractValidationError,
   QaExecutionStatusSchema,
   QaFailureSchema,
@@ -36,6 +39,8 @@ import {
   QaSourceTypeSchema,
   RequirementSchema,
   ScenarioSchema,
+  ScenarioStepKeywordSchema,
+  ScenarioTestTypeSchema,
   SourceRefSchema,
   RerankingRequestSchema,
   RerankingResultSchema,
@@ -51,7 +56,9 @@ const schemaRegistry = {
   QaProjectIdentitySchema, QaSourceTypeSchema, QaRetrievalStrategySchema, QaRetrievalFallbackReasonSchema, SourceRefSchema, ConfidenceSchema, ProvenanceSchema, EvidenceChunkSchema,
   QaSemanticCandidateSchema, QaRetrievalMetadataSchema, EmbeddingRequestSchema, EmbeddingResultSchema, RerankingRequestSchema, RerankingResultSchema,
   RequirementSchema, ContextPackSchema, QaScenarioRevisionSchema, DecisionSchema, ScenarioSchema,
+  ScenarioStepKeywordSchema, ScenarioTestTypeSchema,
   CoverageReportSchema, QaFailureSchema, QaRunStatusSchema, QaGenerationStatusSchema,
+  QaGenerationDiagnosticSchema, QaTokenUsageSchema, GenerationOutputSchema,
   QaExecutionStatusSchema, QaRunLifecycleSchema, QaRunRequestSchema, QaRunResultSchema,
   ExecutionReferenceSchema, ExecutionHandoffManifestSchema, McpStartRequestSchema, McpStartResponseSchema,
   McpStatusRequestSchema, McpStatusResponseSchema, McpResultRequestSchema, McpResultResponseSchema,
@@ -89,6 +96,15 @@ test('confidence, provenance, source roles, requirement criteria and coverage ma
   assert.equal(RequirementSchema.safeParse({...requirement,source_refs:[]}).success,false);
   assert.equal(CoverageReportSchema.safeParse({total_requirements:2,covered_requirement_ids:['r1'],uncovered_requirement_ids:['r1'],coverage_percent:50}).success,false);
   assert.equal(CoverageReportSchema.safeParse({total_requirements:2,covered_requirement_ids:['r1'],uncovered_requirement_ids:[],coverage_percent:50}).success,false);
+  const legacyScenario={...(qaContractFixtures.ScenarioSchema.valid as any),steps:[{...(qaContractFixtures.ScenarioSchema.valid as any).steps[0]}]};
+  delete legacyScenario.steps[0].keyword;
+  delete legacyScenario.tags;
+  delete legacyScenario.test_type;
+  delete legacyScenario.evidence_ids;
+  delete legacyScenario.assumptions;
+  delete legacyScenario.setup_needs;
+  delete legacyScenario.cleanup_needs;
+  assert.equal(ScenarioSchema.safeParse(legacyScenario).success,true,'legacy scenarios remain valid when QA-15 metadata is absent');
 });
 
 test('run lifecycle separates generation from execution and enforces legal transitions',()=>{
