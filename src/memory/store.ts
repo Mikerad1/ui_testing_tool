@@ -16,6 +16,8 @@ import {migrateEvidenceAssociationsV16} from './schema-v16.js';
 import {migrateProvenanceIndexesV17} from './schema-v17.js';
 import {migrateRawContentV18} from './schema-v18.js';
 import {normalizeSearchText, SEARCH_NORMALIZER_VERSION, SEARCH_RANKER_VERSION} from './search-index.js';
+import {migrateQaPersistenceV19} from '../qa/schema-v19.js';
+import {QaPersistence} from '../qa/persistence.js';
 import {commitYamlReconciliation} from './yaml-commit.js';
 import {backupSqlite} from './sqlite-backup.js';
 import {hashBackfillEdge, hashBackfillNode, stableJson, withoutNlpMetadata, type BackfillEdgeValue, type BackfillNodeValue} from './content-fingerprint.js';
@@ -92,7 +94,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=18;
+export const CURRENT_SCHEMA_VERSION=19;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -108,7 +110,7 @@ export type CandidateObservation=Omit<CandidateObservationInput,'entities'|'rela
   id:string; project_id:string; environment:string; entities:unknown; relations:unknown; links:unknown; created_at:string; updated_at:string;
 };
 export class Store {
-  declare readonly db: ReadOnlyDatabase; declare readonly projectId: string; declare readonly memoryEnvironment: string; #database: Database.Database; #graphMutationDepth=0; #searchCursorKey=randomBytes(32); #searchCursorKeyId=randomBytes(12).toString('base64url');
+  declare readonly db: ReadOnlyDatabase; declare readonly projectId: string; declare readonly memoryEnvironment: string; readonly qa: QaPersistence; #database: Database.Database; #graphMutationDepth=0; #searchCursorKey=randomBytes(32); #searchCursorKeyId=randomBytes(12).toString('base64url');
   static async open(filename:string,projectId:string,memoryEnvironment=LEGACY_MEMORY_ENVIRONMENT):Promise<Store>{
     if(Store.requiresMigrationBackup(filename)){
       const backupFilename=`${path.resolve(filename)}.pre-v${CURRENT_SCHEMA_VERSION}-${Date.now()}-${randomUUID()}.sqlite`;
@@ -140,6 +142,7 @@ export class Store {
       Object.defineProperty(this,'db',{enumerable:true,configurable:false,get:()=>databaseView});
         this.#database.pragma('journal_mode = WAL'); this.#database.pragma('foreign_keys = ON');
         this.migrate();
+        this.qa = new QaPersistence(this.#database, projectId);
         rebuildSearchIndexIfVersionChanged(this.#database);
         installGraphMutationCapture(this.#database);
         attachPendingGraphMutationFinalizers(this);
@@ -356,6 +359,7 @@ export class Store {
       if(!has(16))migrateEvidenceAssociationsV16(this.#database);
       if(!has(17))migrateProvenanceIndexesV17(this.#database);
       if(!has(18))migrateRawContentV18(this.#database);
+      if(!has(19))migrateQaPersistenceV19(this.#database);
   }
   close(){this.#database.close();}
   #yamlNodeOwnedSql(alias:string):string{return `EXISTS(SELECT 1 FROM yaml_ownership y JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path WHERE y.project_id=${alias}.project_id AND y.environment=${alias}.environment AND y.entity_id=${alias}.id AND y.entity_type=${alias}.type AND y.entity_key=${alias}.canonical_key AND y.tombstone=0 AND y.conflict_status='none' AND y.hash=${alias}.content_hash AND ys.active=1 AND ys.hash=y.hash)`;}

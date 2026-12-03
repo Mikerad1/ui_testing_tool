@@ -1,0 +1,400 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { CURRENT_SCHEMA_VERSION, Store } from '../src/memory/store.js';
+import { migrateQaPersistenceV19 } from '../src/qa/schema-v19.js';
+import { QaPersistenceError, type QaExecutionResultInput } from '../src/qa/persistence.js';
+import {
+  type ContextPack,
+  type CoverageReport,
+  type Decision,
+  type ExecutionHandoffManifest,
+  type ExecutionReference,
+  type QaProjectIdentity,
+  type QaRunRequest,
+  type Scenario,
+} from '../src/qa/contracts/index.js';
+import {
+  qaContractFixtures,
+  qaContractFixtureContext,
+  qaContractFixtureScenarios,
+} from './fixtures/qa-contracts.js';
+
+const project = qaContractFixtureContext.project as QaProjectIdentity;
+const requestFixture = qaContractFixtures.QaRunRequestSchema.valid;
+const contextFixture = qaContractFixtures.ContextPackSchema.valid as ContextPack;
+const scenariosFixture = qaContractFixtureContext.scenarios as readonly Scenario[];
+const coverageFixture = qaContractFixtures.CoverageReportSchema.valid as CoverageReport;
+const referenceFixture = qaContractFixtures.ExecutionReferenceSchema.valid as ExecutionReference;
+
+async function fixture() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'umb-qa-persistence-'));
+  return { directory, filename: path.join(directory, 'memory.sqlite') };
+}
+
+function request(key: string): QaRunRequest {
+  return { ...structuredClone(requestFixture), idempotency_key: key } as QaRunRequest;
+}
+
+function assertQaError(operation: () => unknown, code: string): void {
+  assert.throws(operation, (error: unknown) => {
+    assert(error instanceof QaPersistenceError);
+    assert.equal(error.code, code);
+    return true;
+  });
+}
+
+function dropQaTables(database: Database.Database): void {
+  const tables = [
+    'qa_execution_reconciliations',
+    'qa_execution_results',
+    'qa_execution_attempts',
+    'qa_validated_references',
+    'qa_decisions',
+    'qa_scenario_sets',
+    'qa_scenarios',
+    'qa_run_stages',
+    'qa_stage_dependencies',
+    'qa_stage_results',
+    'qa_evidence',
+    'qa_run_sources',
+    'qa_runs',
+  ];
+  for (const table of tables) database.exec('DROP TABLE IF EXISTS ' + table);
+  database.prepare('DELETE FROM schema_migrations WHERE version=19').run();
+}
+
+function decisionFor(runId: string, scenarios: readonly Scenario[], suffix: string): Decision {
+  const base = structuredClone(qaContractFixtureScenarios.partialApproval) as Record<string, any>;
+  return {
+    ...base,
+    decision_id: 'decision-' + suffix,
+    project,
+    generation_run_id: runId,
+    scenario_set_revision: 'set:7',
+    scenario_revisions: scenarios.map(scenario => ({
+      scenario_id: scenario.scenario_id,
+      revision: scenario.revision,
+      content_hash: scenario.content_hash,
+    })),
+    selected_scenario_ids: [scenarios[0]!.scenario_id],
+    idempotency_key: 'review-' + suffix,
+    decided_at: '2026-12-03T12:05:00.000Z',
+    host_authorization: {
+      source: 'authenticated_host',
+      explicit_human_approval: true,
+      authorization_id: 'authorization-' + suffix,
+      authorized_at: '2026-12-03T12:05:00.000Z',
+    },
+  } as Decision;
+}
+
+function handoffFor(
+  runId: string,
+  decision: Decision,
+  reference: ExecutionReference,
+  idempotencyKey: string,
+): ExecutionHandoffManifest {
+  const selected = new Set(decision.selected_scenario_ids);
+  return {
+    contract_version: 1,
+    run_id: runId,
+    project,
+    target: project,
+    idempotency_key: idempotencyKey,
+    scenario_set_revision: decision.scenario_set_revision,
+    selected_scenario_revisions: decision.scenario_revisions.filter(item => selected.has(item.scenario_id)),
+    decision,
+    validated_references: [reference],
+    created_at: '2026-12-03T12:06:00.000Z',
+  } as ExecutionHandoffManifest;
+}
+
+function resultFor(scenarioId: string, requestId: string, reference?: ExecutionReference): QaExecutionResultInput {
+  return {
+    request_id: requestId,
+    scenario_id: scenarioId,
+    outcome: 'passed',
+    evidence_refs: reference ? [reference] : [],
+  };
+}
+
+async function prepareApprovedRun(store: Store, suffix: string) {
+  const start = store.qa.startRun(request('start-' + suffix));
+  const runId = start.run_id;
+  const owner = 'generation-' + suffix;
+  store.qa.claimGeneration(project, runId, owner);
+  store.qa.saveContextPack(project, runId, owner, structuredClone(contextFixture), { input_tokens: 7, output_tokens: 2 });
+  const scenarios = structuredClone(scenariosFixture) as Scenario[];
+  store.qa.saveScenarioSet({
+    project,
+    run_id: runId,
+    owner_id: owner,
+    scenario_set_revision: 'set:7',
+    scenarios,
+    coverage: structuredClone(coverageFixture),
+    summary: 'Scenarios are ready for review.',
+  });
+  const decision = decisionFor(runId, scenarios, suffix);
+  store.qa.recordDecision(project, runId, decision);
+  const reference = structuredClone(referenceFixture) as ExecutionReference;
+  store.qa.recordValidatedReference(project, runId, reference);
+  const manifest = handoffFor(runId, decision, reference, 'execute-' + suffix);
+  return { runId, owner, scenarios, decision, reference, manifest };
+}
+
+test('schema v19 upgrades atomically and rolls back a failed QA migration', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    assert.equal(CURRENT_SCHEMA_VERSION, 19);
+    store.createRun('memory-run');
+    const nodeCount = (store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count;
+    store.close();
+    store = undefined;
+
+    const native = new Database(f.filename);
+    dropQaTables(native);
+    native.exec("CREATE TRIGGER fail_qa_v19 BEFORE INSERT ON schema_migrations WHEN NEW.version=19 BEGIN SELECT RAISE(ABORT,'forced QA migration failure'); END");
+    assert.throws(() => migrateQaPersistenceV19(native), /forced QA migration failure/);
+    const qaTableCount = (native.prepare("SELECT count(*) count FROM sqlite_master WHERE type='table' AND name LIKE 'qa_%'").get() as { count: number }).count;
+    assert.equal(qaTableCount, 0);
+    assert.equal((native.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 18);
+    assert.equal((native.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
+    native.exec('DROP TRIGGER fail_qa_v19');
+    native.close();
+
+    store = await Store.open(f.filename, 'storefront');
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 19);
+    assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
+    assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_runs'").get());
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('start and stage writes are idempotent, source revisions invalidate dependent stages, and ContextPack evidence stays in QA storage', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    const run1 = store.qa.startRun(request('start-cache-one'));
+    const duplicateStart = store.qa.startRun(request('start-cache-one'));
+    assert.equal(duplicateStart.created, false);
+    assert.equal(duplicateStart.run_id, run1.run_id);
+    assertQaError(() => store!.qa.startRun({ ...request('start-cache-one'), requested_by: 'different-user' }), 'conflict');
+
+    const owner1 = 'worker-cache-one';
+    store.qa.claimGeneration(project, run1.run_id, owner1);
+    const pack = structuredClone(contextFixture) as ContextPack;
+    const firstContext = store.qa.saveContextPack(project, run1.run_id, owner1, pack, { input_tokens: 7, output_tokens: 2 });
+    assert.equal(firstContext.reused, false);
+    assert.equal((store.db.prepare('SELECT count(*) count FROM qa_evidence WHERE project_id=? AND environment_id=? AND run_id=?').get(project.project_id, project.environment_id, run1.run_id) as { count: number }).count, 1);
+
+    const sourceRef = requestFixture.source_refs[0];
+    const dependency = { source_ref: sourceRef, content_hash: 'a'.repeat(64) };
+    store.qa.writeStageResult({
+      run_id: run1.run_id, project, owner_id: owner1, stage: 'lookup',
+      input: { query: 'same source revision' }, dependencies: [dependency],
+      payload: { selected: ['source-1'] }, token_usage: { input_tokens: 3, output_tokens: 1 },
+    });
+    store.qa.writeStageResult({
+      run_id: run1.run_id, project, owner_id: owner1, stage: 'generation',
+      input: { prompt_revision: 'p1' }, dependencies: [dependency],
+      payload: { draft: 'draft one' }, token_usage: { input_tokens: 4, output_tokens: 5 },
+    });
+
+    const run2 = store.qa.startRun(request('start-cache-two'));
+    const owner2 = 'worker-cache-two';
+    store.qa.claimGeneration(project, run2.run_id, owner2);
+    const cachedContext = store.qa.saveContextPack(project, run2.run_id, owner2, pack, { input_tokens: 7, output_tokens: 2 });
+    assert.equal(cachedContext.reused, true);
+    const cachedLookup = store.qa.writeStageResult({
+      run_id: run2.run_id, project, owner_id: owner2, stage: 'lookup',
+      input: { query: 'same source revision' }, dependencies: [dependency],
+      payload: { selected: ['source-1'] }, token_usage: { input_tokens: 3, output_tokens: 1 },
+    });
+    assert.equal(cachedLookup.reused, true);
+    assert.equal((store.db.prepare('SELECT count(*) count FROM qa_stage_results WHERE project_id=? AND environment_id=? AND stage=?').get(project.project_id, project.environment_id, 'lookup') as { count: number }).count, 1);
+
+    const requirementRef = pack.source_refs.find(ref => ref.source_type === 'requirement')!;
+    const changedRef = { ...requirementRef, revision: 'jira:44' };
+    const changedPack: ContextPack = {
+      ...pack,
+      source_refs: pack.source_refs.map(ref => ref.source_id === requirementRef.source_id ? changedRef : ref),
+      requirements: pack.requirements.map(requirement => ({
+        ...requirement,
+        source_refs: requirement.source_refs.map(ref => ref.source_id === requirementRef.source_id ? changedRef : ref),
+      })),
+    };
+    const newContext = store.qa.saveContextPack(project, run1.run_id, owner1, changedPack, { input_tokens: 7, output_tokens: 2 });
+    assert.equal(newContext.reused, false);
+    assert.equal(store.qa.readStageResult(project, run1.run_id, 'generation'), null);
+    assert.equal((store.db.prepare('SELECT count(*) count FROM qa_evidence WHERE project_id=? AND environment_id=? AND run_id=?').get(project.project_id, project.environment_id, run1.run_id) as { count: number }).count, 1);
+    assert.equal((store.qa.getRun(project, run1.run_id).token_usage.input_tokens), 7);
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('generation ownership and checkpoints survive restart, with project/environment scoped lookup and cancellation state', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    const input = request('restart-key');
+    store = new Store(f.filename, 'storefront');
+    const run = store.qa.startRun(input);
+    store.qa.claimGeneration(project, run.run_id, 'before-restart');
+    const dependency = { source_ref: input.source_refs[0], content_hash: 'b'.repeat(64) };
+    store.qa.updateProgress(project, run.run_id, 'before-restart', { stage: 'retrieval', completed: 1, total: 3 });
+    store.qa.writeStageResult({
+      run_id: run.run_id, project, owner_id: 'before-restart', stage: 'retrieval',
+      input: { source_revision: input.source_refs[0].revision }, dependencies: [dependency],
+      payload: { cached: true }, token_usage: { input_tokens: 11, output_tokens: 2 },
+    });
+    store.close();
+    store = new Store(f.filename, 'storefront');
+
+    assert.deepEqual(store.qa.recoverInterrupted(project), { generation_released: 1, execution_interrupted: 0 });
+    const resumed = store.qa.getRun(project, run.run_id);
+    assert.equal(resumed.resumable, true);
+    assert.equal(resumed.progress.resumed, 1);
+    assert.deepEqual(store.qa.readStageResult(project, run.run_id, 'retrieval')?.payload, { cached: true });
+    store.qa.claimGeneration(project, run.run_id, 'after-restart');
+    const replayedStage = store.qa.writeStageResult({
+      run_id: run.run_id, project, owner_id: 'after-restart', stage: 'retrieval',
+      input: { source_revision: input.source_refs[0].revision }, dependencies: [dependency],
+      payload: { cached: true }, token_usage: { input_tokens: 11, output_tokens: 2 },
+    });
+    assert.equal(replayedStage.reused, true);
+    assert.equal((store.db.prepare('SELECT count(*) count FROM qa_stage_results WHERE project_id=? AND environment_id=? AND stage=?').get(project.project_id, project.environment_id, 'retrieval') as { count: number }).count, 1);
+
+    assertQaError(() => store!.qa.getRun({ project_id: 'another-project', environment_id: project.environment_id }, run.run_id), 'environment_mismatch');
+    assertQaError(() => store!.qa.getRun({ ...project, environment_id: 'another-environment' }, run.run_id), 'not_found');
+    assert.equal(store.qa.requestCancel(project, run.run_id), true);
+    assert.equal(store.qa.requestCancel(project, run.run_id), false);
+    assert.equal(store.qa.getRun(project, run.run_id).cancel_requested, true);
+    assertQaError(() => store!.qa.writeStageResult({
+      run_id: run.run_id, project, owner_id: 'after-restart', stage: 'later',
+      input: {}, payload: {},
+    }), 'cancelled');
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('reviews and execution claims reject stale revisions, preserve append-only decisions, and make results idempotent', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    const prepared = await prepareApprovedRun(store, 'review-flow');
+    const duplicateDecision = store.qa.recordDecision(project, prepared.runId, prepared.decision);
+    assert.equal(duplicateDecision.created, false);
+    assert.equal(duplicateDecision.decision.decision_id, prepared.decision.decision_id);
+
+    const claim = store.qa.claimExecution(project, prepared.runId, prepared.manifest, 'browser-worker');
+    assert.equal(claim.created, true);
+    const duplicateClaim = store.qa.claimExecution(project, prepared.runId, prepared.manifest, 'browser-worker');
+    assert.equal(duplicateClaim.created, false);
+    assert.equal(duplicateClaim.attempt_id, claim.attempt_id);
+    const competingManifest = { ...prepared.manifest, idempotency_key: 'competing-execution-key' };
+    assertQaError(() => store!.qa.claimExecution(project, prepared.runId, competingManifest, 'other-browser-worker'), 'active_owner_conflict');
+
+    const result = resultFor(prepared.decision.selected_scenario_ids[0]!, 'result-key', prepared.reference);
+    assert.equal(store.qa.recordExecutionResult(project, prepared.runId, claim.attempt_id, 'browser-worker', result).created, true);
+    assert.equal(store.qa.recordExecutionResult(project, prepared.runId, claim.attempt_id, 'browser-worker', result).created, false);
+    assertQaError(() => store!.qa.recordExecutionResult(project, prepared.runId, claim.attempt_id, 'browser-worker', { ...result, outcome: 'failed' }), 'conflict');
+    store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
+    store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
+    assert.equal(store.qa.getRun(project, prepared.runId).lifecycle.status, 'completed');
+
+    const stale = await prepareApprovedRun(store, 'stale-approval');
+    store.qa.claimGeneration(project, stale.runId, 'revision-worker');
+    const revisedScenarios = stale.scenarios.map((scenario, index) => index === 0
+      ? { ...scenario, revision: scenario.revision + 1, content_hash: 'c'.repeat(64), title: 'Revised approved scenario' }
+      : scenario);
+    store.qa.saveScenarioSet({
+      project,
+      run_id: stale.runId,
+      owner_id: 'revision-worker',
+      scenario_set_revision: 'set:8',
+      scenarios: revisedScenarios,
+      coverage: structuredClone(coverageFixture),
+    });
+    assertQaError(() => store!.qa.recordDecision(project, stale.runId, stale.decision), 'stale_revision');
+    assertQaError(() => store!.qa.claimExecution(project, stale.runId, stale.manifest, 'stale-worker'), 'stale_revision');
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('interrupted execution blocks automatic replay until explicit reconciliation', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    const prepared = await prepareApprovedRun(store, 'interrupted');
+    const first = store.qa.claimExecution(project, prepared.runId, prepared.manifest, 'first-executor');
+    store.close();
+    store = new Store(f.filename, 'storefront');
+
+    assert.deepEqual(store.qa.recoverInterrupted(project), { generation_released: 0, execution_interrupted: 1 });
+    assert.equal(store.qa.getRun(project, prepared.runId).lifecycle.status, 'blocked');
+    assertQaError(() => store!.qa.claimExecution(project, prepared.runId, prepared.manifest, 'retry-worker'), 'execution_reconciliation_required');
+
+    assert.deepEqual(
+      store.qa.reconcileInterruptedExecution(project, prepared.runId, first.attempt_id, 'reconcile-key', 'retry', 'Verified that no browser action remains active.'),
+      { created: true, resolution: 'retry' },
+    );
+    assert.equal(
+      store.qa.reconcileInterruptedExecution(project, prepared.runId, first.attempt_id, 'reconcile-key', 'retry', 'Verified that no browser action remains active.').created,
+      false,
+    );
+    const retryManifest = { ...prepared.manifest, idempotency_key: 'execute-after-reconcile' };
+    const second = store.qa.claimExecution(project, prepared.runId, retryManifest, 'second-executor');
+    assert.equal(second.attempt_number, 2);
+    const result = resultFor(prepared.decision.selected_scenario_ids[0]!, 'result-after-reconcile');
+    store.qa.recordExecutionResult(project, prepared.runId, second.attempt_id, 'second-executor', result);
+    store.qa.finishExecution(project, prepared.runId, second.attempt_id, 'second-executor', 'completed', 'Reconciled retry completed.');
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('retention purges eligible QA records without deleting active runs or existing browser evidence', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    const subject = store.applicationSubject()!.id;
+    const browserRecord = store.recordAssertion({ session_id: 'retention-check', subject_node_id: subject, passed: true, observed_count: 1 });
+    const completed = await prepareApprovedRun(store, 'retention-completed');
+    const claim = store.qa.claimExecution(project, completed.runId, completed.manifest, 'retention-worker');
+    const result = resultFor(completed.decision.selected_scenario_ids[0]!, 'retention-result');
+    store.qa.recordExecutionResult(project, completed.runId, claim.attempt_id, 'retention-worker', result);
+    store.qa.finishExecution(project, completed.runId, claim.attempt_id, 'retention-worker', 'completed', 'Retention fixture completed.');
+
+    const active = store.qa.startRun(request('retention-active'));
+    store.qa.claimGeneration(project, active.run_id, 'active-retention-worker');
+    const purged = store.qa.purgeExpired(project, 1, new Date('2030-01-01T00:00:00.000Z'));
+    assert.equal(purged.runs_deleted, 1);
+    assertQaError(() => store!.qa.getRun(project, completed.runId), 'not_found');
+    assert.equal(store.qa.getRun(project, active.run_id).lifecycle.status, 'generating');
+    assert.equal((store.db.prepare('SELECT count(*) count FROM qa_evidence WHERE project_id=? AND environment_id=? AND run_id=?').get(project.project_id, project.environment_id, completed.runId) as { count: number }).count, 0);
+    assert.equal(store.readEvidence(subject, browserRecord.id).length, 1);
+    assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, 1);
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
