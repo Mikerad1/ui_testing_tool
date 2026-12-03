@@ -72,11 +72,13 @@ The optional strict `qa` section is project-scoped and keeps `version: 1`. `enab
 
 Use environment-variable names in `credential_env`; never put credential values in YAML. Project config loading uses the adjacent project `.env` for a single-project server. Instance mode uses only the shared manifest `.env`; project-local `.env` files are ignored. Host-provided values take precedence in both modes. Use provider credentials with read-only permissions. Configuration diagnostics do not print resolved environment values.
 
+For Jira, `credential_env` names the API-token variable; the read adapter pairs it with `JIRA_EMAIL` for Basic authentication (or defaults to `JIRA_API_TOKEN` when `credential_env` is omitted). The Jira provider may also declare `acceptance_criteria_field_ids`, a unique list of 1–20 Jira IDs such as `customfield_10001`. Only those configured custom fields are requested as acceptance criteria. The QA-04 adapter reads only explicitly supplied issue keys and exposes comments through a separate bounded read operation; it does not search, transition, or comment. This adapter is a library provider and does not add MCP tools.
+
 Remote model endpoints require `external_data_policy.allow_source_data: true` before QA ticket, diff, or project evidence can be sent. Omit that policy to reject a remote model configuration. Local model servers can use loopback HTTP without external-data permission. The setting is explicit user consent; it does not verify a provider's contractual retention terms.
 
 `limits` defaults to 4 active runs, a 120,000 ms per-run deadline, result pages capped at 20 items and 65,536 serialized bytes. Bounds are 1–64 active runs, 1,000–900,000 ms per-run, 1–100 result items, and 1,024–262,144 result bytes. `retention_days` defaults to 30 and accepts 1–3650 days.
 
-Execution environments are optional, so generation-only configuration does not need one. Each permitted environment must declare an ID, HTTPS or loopback HTTP `base_url`, a `local`, `test`, or `staging` classification, and `safe_test_data: true`. Production classifications and production-like IDs are rejected. `permittedQaExecutionEnvironment` fails closed if QA is disabled or the requested environment is not configured. This ticket adds config and a policy helper only; it does not add QA adapters, MCP tools, persistence, or execution.
+Execution environments are optional, so generation-only configuration does not need one. Each permitted environment must declare an ID, HTTPS or loopback HTTP `base_url`, a `local`, `test`, or `staging` classification, and `safe_test_data: true`. Production classifications and production-like IDs are rejected. `permittedQaExecutionEnvironment` fails closed if QA is disabled or the requested environment is not configured. The QA-02 ticket adds config and a policy helper; adapters, MCP tools, persistence, and execution remain separate modules.
 
 ```yaml
 qa:
@@ -84,7 +86,7 @@ qa:
   sources:
     allowed_providers: [jira, github]
     providers:
-      - {id: jira, endpoint: https://jira.example.test, credential_env: QA_JIRA_TOKEN}
+      - {id: jira, endpoint: https://jira.example.test, credential_env: QA_JIRA_TOKEN, acceptance_criteria_field_ids: [customfield_10001]}
       - {id: github, endpoint: https://api.github.com, credential_env: QA_GITHUB_TOKEN}
     project_repository_mappings:
       - project_id: QA

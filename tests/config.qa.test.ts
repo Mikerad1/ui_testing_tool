@@ -61,6 +61,36 @@ test('QA can be enabled with explicit source, provider, project, and repository 
   });
 });
 
+test('Jira acceptance-criteria custom fields are optional, bounded, unique numeric field IDs', async () => {
+  const configured = sourceConfig.replace(
+    'id: jira, endpoint: https://jira.example.test',
+    'id: jira, endpoint: https://jira.example.test, acceptance_criteria_field_ids: [customfield_10001, customfield_10002]',
+  );
+  await withConfig(`${base}${configured}`, async configPath => {
+    const { config } = await loadConfig(configPath);
+    const jira = config.qa?.sources?.providers.find(provider => provider.id === 'jira');
+    assert.deepEqual(jira?.id === 'jira' ? jira.acceptance_criteria_field_ids : undefined, ['customfield_10001', 'customfield_10002']);
+  });
+  for (const fields of [
+    '[]',
+    '[customfield_0]',
+    '[customfield_name]',
+    '[customfield_10001, customfield_10001]',
+    `[${Array.from({ length: 21 }, (_, index) => `customfield_${index + 1}`).join(', ')}]`,
+  ]) {
+    const invalid = sourceConfig.replace(
+      'id: jira, endpoint: https://jira.example.test',
+      `id: jira, endpoint: https://jira.example.test, acceptance_criteria_field_ids: ${fields}`,
+    );
+    await withConfig(`${base}${invalid}`, async configPath => assert.rejects(loadConfig(configPath)));
+  }
+  const otherProvider = sourceConfig.replace(
+    'id: github, endpoint: https://github.example.test, credential_env: QA_GITHUB_TOKEN',
+    'id: github, endpoint: https://github.example.test, credential_env: QA_GITHUB_TOKEN, acceptance_criteria_field_ids: [customfield_10001]',
+  );
+  await withConfig(`${base}${otherProvider}`, async configPath => assert.rejects(loadConfig(configPath)));
+});
+
 test('enabled QA requires explicit provider and project/repository allowlists', async () => {
   for (const invalid of [
     `${base}qa: {enabled: true}\n`,
