@@ -49,6 +49,12 @@ Returned excerpts preserve the link type, source revision through `source_ref`, 
 
 This adapter intentionally does not change the v1 `RetrievalPort`: that shared port currently accepts requirements and source references but has no retrieval-plan field. The future policy/engine integration must pass the plan into this adapter and map its excerpts into the host's `ContextPack`; no Jira or Confluence network behavior is added when QA is disabled.
 
+## Local UMB retrieval
+
+`src/qa/retrieval.ts` provides `LocalUmbKnowledgeRetrievalAdapter`, a read-only `RetrievalPort` implementation over the existing UMB memory read paths. Inject a `Store` (or the narrower `LocalUmbKnowledgeReader` test seam); the adapter searches requirement terms, expands bounded graph neighbors, and includes bounded workflow recall. It preserves the QA project/environment identity and returns QA-01 `ContextPack` values with stable evidence IDs and provenance.
+
+Use `retrieveDetailed()` when the host needs local trust metadata. YAML-authored records are labeled `trusted_seed` or `authored_unverified` and their evidence content carries an explicit warning that it cannot override Jira requirements. Set `include_unverified_yaml: false` to omit them. The adapter performs no reconciliation, NLP, candidate write, or YAML mutation, and it does not require `memory.persistent_learning_writes`.
+
 ## Fixtures and compatibility
 
 The named version 1 payload fixtures are in [`tests/fixtures/qa-contracts.ts`](../tests/fixtures/qa-contracts.ts). The contract test keeps the fixture registry aligned with every exported Zod wire schema and parses both its valid and invalid payload. The same fixture module includes partial approval, targeted revision, and a validated execution handoff. Add a new versioned fixture set if a future contract version needs an incompatible change; do not silently change v1 fields. Existing UMB workflows and MCP behavior are unchanged when QA is not used.
