@@ -53,6 +53,7 @@ Commands taking the project lock fail while another lock-taking UMB process owns
 | `browser.ignore_https_errors` | Default `false`. If enabled, disables certificate checking for all HTTPS traffic in that browser context; use only for trusted development. |
 | `browser.diagnostics` | All event switches default false: `console_errors`, `page_errors`, `failed_requests`, `http_errors`. `capacity` defaults to 100 (1–1000). Diagnostics are process-memory bounded metadata, not raw page/network payload capture. |
 | `application_auth` | Optional strict object: `{mode: interactive}` or `{mode: workflow, workflow_id: <safe-id>}`. Interactive mode requires `browser.headless: false`. Startup does not sign in; use the configured MCP sign-in flow. |
+| `coordination.path` | Optional project-relative YAML rules file for per-project agent leases. A configured file is validated at serve startup against existing screen/action/workflow knowledge; an absent file uses a conservative project-wide exclusive lease on first browser use. |
 | `artifacts.directory` | Defaults to `./.umb/artifacts`; `init` writes this value. Paths stay within the config project root. |
 | `artifacts.max_file_bytes`, `max_total_bytes`, `max_count`, `max_age_days` | Defaults respectively 10,000,000; 100,000,000; 100; 30. Schema bounds are 1 KiB–100 MB, 1 KiB–1 GB, 1–10,000 files, and 1–3650 days. |
 | `memory.database` | Defaults to `./.umb/memory.sqlite`; `init` writes this value. SQLite is project-scoped. |
@@ -70,7 +71,44 @@ Commands taking the project lock fail while another lock-taking UMB process owns
 
 `umb.instance.yaml` has `version: 1`, shared `server` settings, optional `max_browser_contexts` (default `8`, range 1–64), and a non-empty `projects` list of config paths. Paths are resolved relative to the manifest; each project's own configured paths stay rooted at its config directory. Project configs continue to provide browser, app, memory, artifact, security, and knowledge settings. Their `server` sections are ignored because the instance manifest owns the listener and token. Duplicate project IDs and canonical database targets reject startup. All configured projects share the manifest's one bearer token; each authenticated MCP client can select every listed project.
 
-Instance-mode MCP sessions begin without a selected project. `project_list` returns hosted IDs and names; `project_select({project_id})` creates that session's isolated browser context. Project-scoped tools and resources require selection. Each session has one current project context; switching closes it before creating the next. Contexts are released on MCP session close/idle expiry and server shutdown. Project knowledge and SQLite state are shared among sessions, while cookies, local storage, and page state are isolated. UMB does not start or isolate app deployments; same-URL sessions can still touch shared app data.
+Instance-mode MCP sessions begin without a selected project. `project_list` returns hosted IDs and names; `project_select({project_id})` creates that session's blank isolated browser context and returns `browser_ready: false`. Acquire a coordination lease, then use `browser_navigate` to a mapped route (or `browser_refresh` if the base route is in the lease) before other browser tools. Project-scoped tools and resources require selection. Each session has one current project context; switching closes it before creating the next. Contexts and coordination leases are released on MCP session close/idle expiry and server shutdown. Project knowledge and SQLite state are shared among sessions, while cookies, local storage, and page state are isolated. UMB does not start or isolate app deployments; same-URL sessions can still touch shared app data.
+
+### Per-project coordination file
+
+Set `coordination.path` in each project's `umb.config.yaml`; the path is resolved beneath that project's root and cannot escape it. The strict coordination YAML uses stable IDs from the existing knowledge graph, so route paths are not duplicated. `screens` map screen IDs to baseline resource claims; `actions` map screen/action IDs to additional claims; `workflows` add workflow-wide claims; and `scopes` define named exploratory areas by screen ID. Claims use `shared` or `exclusive` mode. A screen with no explicit `uses` gets a screen-specific exclusive lock. Unknown workflow routes or ambiguous targets fall back to the project-wide exclusive lease. Restart UMB after editing the coordination file; knowledge YAML reloads are checked against the loaded mapping and scoped browser use fails closed if a reload invalidates it.
+
+```yaml
+# umb.config.yaml
+coordination:
+  path: ./umb-coordination.yaml
+```
+
+```yaml
+# umb-coordination.yaml
+version: 1
+resources: [catalog, inventory, test-customer]
+screens:
+  catalog:
+    uses: [{resource: catalog, mode: shared}]
+  checkout:
+    uses: [{resource: catalog, mode: shared}]
+actions:
+  checkout:
+    place-order:
+      uses:
+        - {resource: inventory, mode: exclusive}
+        - {resource: test-customer, mode: exclusive}
+workflows: {}
+scopes:
+  catalog-browsing:
+    screens: [catalog]
+    uses: []
+  checkout-testing:
+    screens: [checkout]
+    uses: []
+```
+
+Call `coordination_list` to inspect configured scopes and active leases. Acquire one with `coordination_acquire({scope})` for exploratory testing or `coordination_acquire({workflow_id})` for a YAML workflow. The workflow lease derives resources from its start/end screens, route steps, semantic screen/element targets, screen rules, action rules, and workflow additions. It permits the matching workflow plus read-only inspection on mapped screens. A scope lease permits browser work only on its configured screens and known YAML elements; actions represented in screen knowledge also need an action mapping. Unmapped or ambiguous targets/actions return `coordination_mapping_required`. Release with `coordination_release({lease_id})`; a session may hold one lease per project at a time. A busy claim returns `coordination_conflict` immediately. Projects always have separate lock domains, including projects with the same `base_url`; leases coordinate only sessions in the same project and UMB instance.
 
 ## Knowledge YAML
 
@@ -86,7 +124,7 @@ The actual schemas are in [`src/knowledge/reconcile.ts`](../src/knowledge/reconc
 
 At UMB startup, reconciliation validates the complete tree and references before committing a complete desired state. The YAML source tree is re-read/reconciled as a whole; removing a previously YAML-owned document can tombstone its owned graph nodes/edges, while independently owned agent knowledge is preserved. `umb knowledge reload` takes the project lock and mutates graph state. `--watch-knowledge` treats filesystem events as hints for debounced full-tree reconciliation. If NLP preprocessing is unavailable during startup, the last valid graph can remain active and learning ingestion is unavailable; an invalid tree does not replace valid graph data (startup fails rather than reconciling invalid input).
 
-Examples: [demo config](../examples/demo-project/umb.config.yaml), [application seed](../examples/demo-project/umb-knowledge/app.yaml), and [screen seed](../examples/demo-project/umb-knowledge/home.yaml). The example project contains no workflow seed document; use the linked workflow schema source for the implemented contract rather than assuming a workflow example exists.
+Examples: [demo config](../examples/demo-project/umb.config.yaml), [coordination rules](../examples/demo-project/umb-coordination.yaml), [application seed](../examples/demo-project/umb-knowledge/app.yaml), and [screen seed](../examples/demo-project/umb-knowledge/home.yaml). The example project contains no workflow seed document; use the linked workflow schema source for the implemented contract rather than assuming a workflow example exists.
 
 ## MCP transports and behavior
 
@@ -94,7 +132,7 @@ Examples: [demo config](../examples/demo-project/umb.config.yaml), [application 
 
 `umb serve --config <path>` listens at `http://<server.host>:<server.port>/mcp` (defaults `http://127.0.0.1:7317/mcp`). In token mode, the server reads the configured `token_env` variable, default `UMB_MCP_TOKEN`; clients send `Authorization: Bearer <token>`. Missing token prevents startup. HTTP is loopback-only. With auth disabled, requests carrying a browser `Origin` are rejected; do not use unauthenticated mode outside trusted loopback development. HTTP MCP sessions expire after five minutes idle.
 
-`umb serve --instance <path>` uses the same `/mcp` URL and one shared listener/token. Each client session must call `project_select` before using project tools. The instance allows up to `max_browser_contexts` selected sessions at once; another selection fails with `capacity_exceeded` until a context is released. Browser operations are serialized within each session and can proceed concurrently across sessions.
+`umb serve --instance <path>` uses the same `/mcp` URL and one shared listener/token. Each client session must call `project_select` before using project tools. The instance allows up to `max_browser_contexts` selected sessions at once; another selection fails with `capacity_exceeded` until a context is released. Browser operations are serialized within each session. Different sessions can proceed concurrently when their leases do not conflict; missing leases lazily acquire the project's exclusive fallback. Single-project HTTP and stdio servers share one browser context, so `coordination_list` reports `parallel_scopes: false` and all requested leases serialize at project level.
 
 ### Local stdio
 
@@ -110,6 +148,7 @@ Tools below are the implemented groups, not a promise that every operation is ap
 | Browser navigation and page | `browser_navigate`, `browser_snapshot`, `browser_find`, `browser_screenshot`, `browser_set_viewport`, `browser_back`, `browser_forward`, `browser_tabs`, `browser_tab_select`, `browser_tab_create`, `browser_tab_close`. |
 | Browser interaction | `browser_click`, `browser_fill`, `browser_type`, `browser_press`, `browser_keyboard`, `browser_select`, `browser_scroll`, `browser_wait_for`, `browser_upload`. Upload sources must be project-relative. |
 | Workflow, sign-in, assertions | `test_run_workflow` runs a validated YAML workflow and requires current `expected_revision`; `application_sign_in` is only registered when configured; `test_assert` records an operational assertion/evidence record; `test_report` reads a report. |
+| Coordination | `coordination_list`, `coordination_acquire`, `coordination_release`. These manage one project- and session-bound lease; busy resources fail immediately with `coordination_conflict`. |
 | Persistent-memory reads/graph | `memory_context`, `memory_search`, `memory_get_node`, `memory_recall`, `memory_neighbors`, `memory_path`, `memory_stats`, `memory_conflicts`, `memory_export`. `memory_candidates` filters immutable ledger state using `stored_status` and reports derived `current_status`. Its data payload is bounded to 20 KiB; pagination retains progress and indicates omitted fields/rows (MCP responses contain structured and text copies). Extracted candidates remain unverified. `memory_conflicts` is an explicitly unverified review and omits entity keys. |
 
 `memory_search` accepts `query` (required), optional `mode` (`auto`, `exact`, or `prose`), `page_size` (1–50, default 50), and `cursor`. Query-only calls remain supported. Auto combines byte/case-sensitive exact indexed values with NFKC/lowercased all-token prose matches; exact and prose modes select only that branch. Search returns trusted-node projections with their supplied attributes and provenance in `data` and pagination metadata as a sibling field in the MCP success envelope. Continue with `pagination.next_cursor`; cursors bind the query and options and expire after index changes. Cursors are not durable across Store/process restart; because the old process-local key is unavailable for HMAC verification, a cursor from a restart reports `invalid_cursor`. Search pages are bounded to 16 KiB and complete MCP results to 48 KiB; an overlarge required projection or wire response fails closed with empty `data` and `pagination.status: too_broad`. Use `memory_get_node` for the complete stored node record.

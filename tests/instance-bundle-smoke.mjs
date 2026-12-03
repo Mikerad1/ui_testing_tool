@@ -39,7 +39,8 @@ try{
   transport=new StreamableHTTPClientTransport(new URL(base),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}})});
   client=new Client({name:'instance-bundle-smoke',version:'1'});await client.connect(transport);
   const listed=await client.callTool({name:'project_list',arguments:{}});assert.equal(listed.structuredContent.data[0].project_id,'bundle-smoke');
-  const selected=await client.callTool({name:'project_select',arguments:{project_id:'bundle-smoke'}});assert.equal(selected.structuredContent.ok,true);
+  const selected=await client.callTool({name:'project_select',arguments:{project_id:'bundle-smoke'}});assert.equal(selected.structuredContent.ok,true);assert.equal(selected.structuredContent.data.browser_ready,false);
+  const refreshed=await client.callTool({name:'browser_refresh',arguments:{}});assert.equal(refreshed.structuredContent.ok,true,'selected browser context refreshes after acquiring the project fallback lease');
   const status=await client.callTool({name:'browser_status',arguments:{}});assert.equal(status.structuredContent.data.title,'Instance bundle smoke');
   assert.equal(stderr.includes(token),false,'shared .env token never appears in bundle logs');
   console.log('Packaged multi-project instance smoke passed (manifest .env token, token enforcement, project selection, isolated browser startup).');

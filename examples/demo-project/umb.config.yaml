@@ -20,3 +20,5 @@ memory:
   persistent_learning_writes: false
 knowledge:
   path: ./umb-knowledge
+coordination:
+  path: ./umb-coordination.yaml
