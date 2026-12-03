@@ -1,0 +1,11 @@
+version: 1
+resources: []
+screens:
+  home:
+    uses: []
+actions: {}
+workflows: {}
+scopes:
+  home:
+    screens: [home]
+    uses: []

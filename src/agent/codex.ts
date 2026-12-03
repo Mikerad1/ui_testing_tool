@@ -28,6 +28,11 @@ description: Use UMB to test a user-specified issue against observable UI behavi
 
 ## Phase 4: safe UI-test workflow
 
+- In multi-project mode, select the project first, then call \`coordination_list\` before any browser tool (including \`browser_status\` and \`memory_recall\`). For a known workflow, acquire \`coordination_acquire({workflow_id})\`; for exploratory/manual work, acquire a configured named scope with \`coordination_acquire({scope})\`. Keep the returned lease ID and release it with \`coordination_release({lease_id})\` when that test work is complete.
+- Project selection creates a blank isolated browser context. After acquiring the lease, navigate to a route covered by that lease with \`browser_navigate\` (or \`browser_refresh\` when the base route is covered) before using other browser tools.
+- Treat \`coordination_conflict\` as a busy project resource: do not continue browser actions under a different or assumed lease. Retry after the owner releases it, or choose a different configured scope/project. If the lease result has \`project_wide: true\`, the project is conservatively serialized because its workflow/screen mapping is missing or incomplete.
+- Check \`parallel_scopes\` in \`coordination_list\`. When it is \`false\`, this server uses a shared browser context and every lease is project-wide, even when scope rules exist.
+- Avoid the automatic project-wide fallback by acquiring the intended workflow/scope before the first browser call. Workflow leases permit the matching workflow and read-only inspection of its mapped screens; exploratory scopes permit browser work only on their configured screens and known YAML elements/actions.
 - Before browser navigation, read relevant existing UMB memory/context/search tools (\`memory_context\`, \`memory_search\`, \`memory_get_node\`)
   using app/project/environment and feature/AC terms. Treat results as potentially stale and validate against the live app; never mix project or environment context.
 - Use only configured browser and assertion/report tools actually available: e.g. \`browser_navigate\`, \`browser_snapshot\`, \`browser_find\`,
