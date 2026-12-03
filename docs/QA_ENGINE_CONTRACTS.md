@@ -47,12 +47,56 @@ The local issue resource preserves normalized ADF text plus link, mention, media
 
 The shared v1 `JiraPort` still returns only `Requirement[]`; issue metadata and comment pages are not part of that port. They remain adapter-local until a future shared-contract version defines how the engine consumes them. The QA-04 implementation does not add MCP tools or change the QA-01 v1 schemas.
 
+## QA-09 linked context adapter
+
+`src/qa/linked-context.ts` adds a plan-aware, read-only adapter for explicitly linked Jira issues and configured Confluence pages. A policy layer supplies one mandatory Jira issue, an allowlisted graph of optional links, approved Jira projects and Confluence spaces, allowed origins, immutable `SourceRef` metadata, trust classifications, and depth, item, and byte limits.
+
+The adapter calls only the exact `readIssue` and `readPage` methods supplied through dependency injection. It does not search, discover links, write to Jira or Confluence, or follow a URL merely because it appears in source content. Unapproved origins, projects, spaces, and untrusted links are recorded as bounded failures before a provider call. The mandatory issue is fetched independently of optional linked-source failures.
+
+Returned excerpts preserve the link type, source revision through `source_ref`, trust classification, traversal depth, and UTF-8 byte count. The result also reports permission denial, missing sources, stale provider revisions, cycle detection, deduplication, and configured limit stops without exposing provider exceptions.
+
+This adapter intentionally does not change the v1 `RetrievalPort`: that shared port currently accepts requirements and source references but has no retrieval-plan field. The future policy/engine integration must pass the plan into this adapter and map its excerpts into the host's `ContextPack`; no Jira or Confluence network behavior is added when QA is disabled.
+
 ## Local UMB retrieval
 
 `src/qa/retrieval.ts` provides `LocalUmbKnowledgeRetrievalAdapter`, a read-only `RetrievalPort` implementation over the existing UMB memory read paths. Inject a `Store` (or the narrower `LocalUmbKnowledgeReader` test seam); the adapter searches requirement terms, expands bounded graph neighbors, and includes bounded workflow recall. It preserves the QA project/environment identity and returns QA-01 `ContextPack` values with stable evidence IDs and provenance.
 
 Use `retrieveDetailed()` when the host needs local trust metadata. YAML-authored records are labeled `trusted_seed` or `authored_unverified` and their evidence content carries an explicit warning that it cannot override Jira requirements. Set `include_unverified_yaml: false` to omit them. The adapter performs no reconciliation, NLP, candidate write, or YAML mutation, and it does not require `memory.persistent_learning_writes`.
 
+## Semantic retrieval ports
+
+QA-12 adds optional `embedding` and `reranking` ports to `QaEngineProviders`. `EmbeddingPort` accepts a project/environment identity, a model revision, and a bounded batch of texts. `RerankingPort` accepts the same identity and revision plus a query and candidate records. Both return `QaPortResult<T>` and must preserve the supplied project/environment identity.
+
+`EvidenceChunk` has optional `mandatory` and `ranking_score` fields. `ContextPack.retrieval` is also optional, so existing QA v1 payloads remain valid. When present, retrieval metadata identifies the `lexical` or `semantic` strategy, the model revision used, and a bounded fallback reason. Semantic ranking may reorder evidence, but it must never remove a candidate marked mandatory.
+
+The semantic retrieval adapter first obtains the deterministic baseline through `RetrievalPort`. It then uses the injected reranker when available, or embeddings and cosine similarity otherwise. It returns the unchanged baseline with a recorded fallback reason when semantic processing is disabled, exceeds input limits, times out, returns malformed data, or reports a provider failure. Stable baseline rank and evidence ID tie-breaks keep results deterministic.
+
+## Configurable HTTP providers
+
+The HTTP factories in `src/qa/http-semantic-adapters.ts` accept an endpoint, an optional credential, an injected `fetch`, a timeout, and a response-size limit. Hosts should supply these values through dependency injection; this ticket does not add MCP exposure or wire semantic providers into the UMB runtime.
+
+Embedding endpoints receive a JSON body shaped like:
+
+```json
+{"project":{"project_id":"storefront","environment_id":"staging"},"model_revision":"bge-small:v1","texts":["first text","second text"]}
+```
+
+They return `{ "model_revision": "bge-small:v1", "vectors": [[0.1, 0.2], [0.3, 0.4]] }`. Reranking endpoints receive the same project and revision fields plus `query` and bounded `candidates`; each candidate includes `candidate_id`, `content`, `baseline_rank`, and optional `mandatory`. They return `{ "model_revision": "bge-reranker:v1", "scores": [{ "candidate_id": "evidence-1", "score": 0.9 }] }` with one score for every candidate.
+
+Endpoints must use HTTPS, or HTTP on a loopback host for a local model server. Credentials are sent only through an injected bearer token and are never stored in configuration files or error messages. Model weights are not bundled in this repository; operators are responsible for the hardware, runtime, and license terms of a local BGE-compatible service or remote model endpoint. Keep source-data consent and endpoint policy checks at the host configuration boundary.
+
 ## Fixtures and compatibility
 
 The named version 1 payload fixtures are in [`tests/fixtures/qa-contracts.ts`](../tests/fixtures/qa-contracts.ts). The contract test keeps the fixture registry aligned with every exported Zod wire schema and parses both its valid and invalid payload. The same fixture module includes partial approval, targeted revision, and a validated execution handoff. Add a new versioned fixture set if a future contract version needs an incompatible change; do not silently change v1 fields. Existing UMB workflows and MCP behavior are unchanged when QA is not used.
+
+## Local persistence (QA-03)
+
+The existing project SQLite database adds a version 19 QA namespace. QA rows are keyed by project and QA environment and do not reference learned graph nodes, YAML ownership, or browser evidence rows. The additive migration creates only empty QA tables when QA is disabled; existing UMB tools and MCP behavior do not change.
+
+The Store.qa repository is the internal persistence boundary. It validates writes and reads against the v1 contracts, stores run and source revisions, SHA-256 evidence hashes, bounded ContextPack snapshots, token counts, coverage, immutable scenario revisions, append-only review decisions, execution manifests and result references. ContextPack evidence text stays in the local database for restart and cache reuse; it is not returned by the persistence run summary or exposed through the default MCP result contract. Retention policy is supplied by the caller so configuration and workflow integration remain separate.
+
+Stage cache keys include the stage input and its source revisions and content hashes. Repeating a completed write for the same key reuses the stored record. A changed source revision or hash marks dependent checkpoints stale for that run; old immutable snapshots remain available until retention removes the eligible QA run.
+
+Generation ownership uses a persisted lease. On restart, an interrupted generation releases its owner while keeping committed stage checkpoints available for resumption. An execution attempt found active during recovery becomes blocked and interrupted. It cannot be claimed again until an explicit reconciliation records whether retry is safe or the result is already terminal. Recovery never replays browser side effects automatically.
+
+Retention removes only expired terminal QA runs with no active generation owner and no unreconciled interrupted execution. It cascades through QA-owned rows and removes orphaned QA stage cache entries; it does not delete or mutate existing browser evidence or learned memory. Existing database upgrades continue to use Store.open() and its validated migration backup behavior. A failed version 19 migration rolls back its QA tables and marker together.
