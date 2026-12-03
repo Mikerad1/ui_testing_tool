@@ -92,6 +92,18 @@ They return `{ "model_revision": "bge-small:v1", "vectors": [[0.1, 0.2], [0.3, 0
 
 Endpoints must use HTTPS, or HTTP on a loopback host for a local model server. Credentials are sent only through an injected bearer token and are never stored in configuration files or error messages. Model weights are not bundled in this repository; operators are responsible for the hardware, runtime, and license terms of a local BGE-compatible service or remote model endpoint. Keep source-data consent and endpoint policy checks at the host configuration boundary.
 
+## Jev-compatible decision gates (QA-13)
+
+`src/qa/decision-gates.ts` defines an adapter-local decision interface for linked-context relevance, test-type applicability, and additional-evidence requirements. It deliberately does not extend QA-01 `DecisionPort`: that port represents human review and execution authorization. Model decisions cannot authorize execution or writes.
+
+The decision values are `YES`, `NO`, and `UNSURE`. A bounded confidence threshold is supplied by the host with a conservative default. A result at or below the threshold, `UNSURE`, missing mandatory evidence, malformed output, timeout, or provider failure takes the conservative path. Mandatory explicit Jira requirements and associated merged pull-request metadata are always preserved. When test-type applicability is uncertain, all bounded caller-supplied candidate types remain applicable; only a valid confident `NO` may narrow that list.
+
+`src/qa/http-jev-adapter.ts` uses the standard Jev/Ollaya System One wire format: `POST /v1/systemone` (or the compatible `/v1/decisions` alias) with `model`, `state`, and typed `choice` questions. The adapter injects `fetch`, validates HTTPS or loopback HTTP endpoints, bounds request and response sizes, applies a timeout, validates the response schema, and returns sanitized typed failures. The host supplies the model revision and credential; no credential or private source content is stored in this repository.
+
+Each gate result includes an adapter-local audit record with provider, model, model revision, effective threshold, request ID when supplied, input fingerprint, question IDs, timestamp, and fallback reasons. These records are returned with the result and are not persisted by QA-13; adding durable storage would require a future shared persistence contract.
+
+The HTTP adapter should be tested with injected local fakes and, when available, a contract test against a supported CPU-local Jev-compatible service such as Ollaya/Laya. These tests validate the wire contract and failure handling; they do not establish model accuracy or benchmark claims.
+
 ## Azure DevOps pull requests (QA-05)
 
 The `AzureDevOpsPullRequestAdapter` is an opt-in, read-only provider under `src/qa/providers/azure-devops.ts`. Its configuration comes from the project's `qa` section: QA must be enabled, `azure_devops` must be allowlisted, and the Jira project key must map to one or more Azure DevOps projects and repositories. Configure the provider endpoint as the organization URL (for example, `https://dev.azure.com/example-org`) and keep any PAT in the configured `credential_env`; the adapter sends it only as a server-side Basic authorization header. No token is included in adapter results or provider errors.
