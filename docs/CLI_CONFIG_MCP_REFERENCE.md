@@ -64,6 +64,46 @@ Commands taking the project lock fail while another lock-taking UMB process owns
 | `memory.persistent_learning_writes` | Defaults to `false` (omitted means false). Explicitly set `true` to opt this project into the normal persistent LearningWriter path for MCP proposal writes and YAML reconciliation, including applicable serve/startup/reload/watch flows. Writes are processed as supplied and require healthy spaCy readiness. This is a per-project opt-in, not a global default. It does not enable bulk backfill, which remains separately disabled/operator-gated. |
 | `knowledge.path` | Defaults to `./umb-knowledge`; `init` writes this value. Contains knowledge YAML only, not config YAML. |
 | `security.high_risk` | Optional list (max 100) of strict approval rules. Each has an action (`click`, `fill`, `press`, `select`, `type`, `keyboard`, `upload`, or `any`), exact role/test-id target, trusted description, and optional exact origin. Matching actions require a current revision and local interactive approval; non-TTY use denies. |
+| `qa` | Optional project-scoped QA configuration. Omitted or `enabled: false` leaves QA integrations disabled. See [QA configuration](#qa-configuration). |
+
+#### QA configuration
+
+The optional strict `qa` section is project-scoped and keeps `version: 1`. `enabled` defaults to `false`. Enabling it requires configured read-only source providers, an explicit provider allowlist, and project/repository mappings. Supported provider IDs are `jira`, `azure_devops`, and `github`; ticket-driven QA requires Jira. Each mapping associates a Jira project key with one or more Azure DevOps or GitHub repositories. Provider endpoints must use HTTPS; model and execution endpoints may use HTTPS or HTTP on loopback only. Endpoints cannot include user information, query strings, fragments, or unsafe path segments.
+
+Use environment-variable names in `credential_env`; never put credential values in YAML. Project config loading uses the adjacent project `.env` for a single-project server. Instance mode uses only the shared manifest `.env`; project-local `.env` files are ignored. Host-provided values take precedence in both modes. Use provider credentials with read-only permissions. Configuration diagnostics do not print resolved environment values.
+
+Remote model endpoints require `external_data_policy.allow_source_data: true` before QA ticket, diff, or project evidence can be sent. Omit that policy to reject a remote model configuration. Local model servers can use loopback HTTP without external-data permission. The setting is explicit user consent; it does not verify a provider's contractual retention terms.
+
+`limits` defaults to 4 active runs, a 120,000 ms per-run deadline, result pages capped at 20 items and 65,536 serialized bytes. Bounds are 1–64 active runs, 1,000–900,000 ms per-run, 1–100 result items, and 1,024–262,144 result bytes. `retention_days` defaults to 30 and accepts 1–3650 days.
+
+Execution environments are optional, so generation-only configuration does not need one. Each permitted environment must declare an ID, HTTPS or loopback HTTP `base_url`, a `local`, `test`, or `staging` classification, and `safe_test_data: true`. Production classifications and production-like IDs are rejected. `permittedQaExecutionEnvironment` fails closed if QA is disabled or the requested environment is not configured. This ticket adds config and a policy helper only; it does not add QA adapters, MCP tools, persistence, or execution.
+
+```yaml
+qa:
+  enabled: true
+  sources:
+    allowed_providers: [jira, github]
+    providers:
+      - {id: jira, endpoint: https://jira.example.test, credential_env: QA_JIRA_TOKEN}
+      - {id: github, endpoint: https://api.github.com, credential_env: QA_GITHUB_TOKEN}
+    project_repository_mappings:
+      - project_id: QA
+        repositories:
+          - {provider: github, project_id: example-org, repository: example-repo}
+  limits:
+    max_active_runs: 4
+    per_run_deadline_ms: 120000
+    max_result_page_size: 20
+    max_result_page_bytes: 65536
+  retention_days: 30
+  model:
+    endpoint: https://model.example.test/v1
+    credential_env: QA_MODEL_TOKEN
+    external_data_policy: {allow_source_data: true}
+  execution:
+    environments:
+      - {id: staging, base_url: https://staging.example.test, classification: staging, safe_test_data: true}
+```
 
 `umb doctor` validates config and project paths, checks token availability and loopback binding, validates knowledge, checks an existing database read-only (it does not migrate it), probes the port, and tries to launch the selected browser headlessly. It does not navigate to the configured web app. A fresh database may be reported as not initialized until a write-capable UMB startup creates it.
 
