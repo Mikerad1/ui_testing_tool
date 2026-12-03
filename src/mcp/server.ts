@@ -26,11 +26,11 @@ export function originAllowed(origin: string | undefined, tokenMode: boolean, po
   } catch { return false; }
 }
 
-type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; closed: boolean };
+export type ServeProject={config:Config;store:Store;projectRoot:string;knowledgeRoot:string;learningWriter?:LearningWriter;createBrowser:()=>BrowserController};
+type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_MEMORY_SEARCH_CALL_RESULT_BYTES=48*1024;
-function sanitizeErrorMessage(message:string){return message.replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi,token=>{const suffix=token.match(/[),.;]+$/)?.[0]??'',candidate=suffix?token.slice(0,-suffix.length):token;try{const url=new URL(candidate);url.username='';url.password='';url.search='';url.hash='';return `${url.origin}${url.pathname}${suffix}`;}catch{return candidate.replace(/^([a-z][a-z\d+.-]*:\/\/)[^/@\s]+@/i,'$1').replace(/[?#].*$/,'')+suffix;}}).slice(0,500);}
 
 export function memorySearchCallToolResult(envelope:Record<string,any>,pageSize:number){
   const wrap=(structuredContent:Record<string,any>)=>({structuredContent,content:[{type:'text' as const,text:JSON.stringify(structuredContent)}]});
@@ -48,25 +48,32 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number};
 export async function serve(config: Config, store: Store, browser: BrowserController, options: ServeOptions = {}) {
+  const sharedBrowser=browser;
   const token = !options.stdio && config.server.auth.mode === 'token' ? process.env[config.server.auth.token_env] : undefined;
   if (!options.stdio && config.server.auth.mode === 'token' && !token) throw Error(`Set ${config.server.auth.token_env} before starting server`);
   if (!options.stdio && !['127.0.0.1', '::1', 'localhost'].includes(config.server.host)) throw Error('Only loopback server binding is permitted');
   if (!options.stdio && config.server.auth.mode === 'none') console.warn('WARNING: MCP HTTP authentication disabled');
   const sessions = new Map<string, Session>();
-  const knowledgeRoot=options.knowledgeRoot??path.resolve(config.knowledge.path);
+  const multiProject=Boolean(options.projects?.length);
+  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
+  const projectById=new Map(projects.map(project=>[project.config.project.id,project]));
+  const maxBrowserContexts=options.maxBrowserContexts??8;
+  if(!Number.isInteger(maxBrowserContexts)||maxBrowserContexts<1||maxBrowserContexts>64)throw Error('maxBrowserContexts must be an integer from 1 to 64');
+  let activeBrowserContexts=0;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 1) throw Error('idleTimeoutMs must be a positive finite number');
   let closing = false, pendingInitializers = 0, initializationDrain: (() => void) | undefined, activePosts=0,postDrain:(()=>void)|undefined,activeToolCalls=0,toolDrain:(()=>void)|undefined;
   let browserQueue: Promise<void> = Promise.resolve();
-  let applicationReady = options.applicationReady ?? true;
-  const assertApplicationReady = () => { if (!applicationReady) throw Error('Application is not ready. Start the configured application, then retry browser_refresh.'); };
-  const browserStatus = async () => ({ ...await browser.status(), application_ready: applicationReady });
-  const runBrowser = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = browserQueue.then(fn, fn);
-    browserQueue = next.then(() => undefined, () => undefined);
-    return next;
+  const runBrowserGlobal=<T>(fn:()=>Promise<T>):Promise<T>=>{const next=browserQueue.then(fn,fn);browserQueue=next.then(()=>undefined,()=>undefined);return next;};
+  const enqueueSession=<T>(session:Session,fn:()=>Promise<T>|T):Promise<T>=>{const next=session.queue.then(fn,fn);session.queue=next.then(()=>undefined,()=>undefined);return next;};
+  const releaseSession=async(session:Session,closeTransport:boolean)=>{
+    if(session.cleanup)return session.cleanup;
+    if(session.closed)return;
+    session.closed=true;if(session.timer)clearTimeout(session.timer);sessions.delete(session.id);
+    session.cleanup=(async()=>{await session.queue;if(closeTransport)try{await session.transport.close();}catch{}try{await session.server.close();}finally{if(session.ownsBrowser&&session.sessionBrowser){await session.sessionBrowser.close().catch(()=>{});session.sessionBrowser=undefined;activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}}})();
+    return session.cleanup;
   };
   const armIdle = (session: Session) => {
     if (session.timer) clearTimeout(session.timer);
@@ -74,16 +81,37 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     session.timer.unref();
   };
   const closeSession = async (session: Session) => {
+    if (multiProject) return releaseSession(session,true);
     if (session.closed) return;
-    session.closed = true;
-    if (session.timer) clearTimeout(session.timer);
+    session.closed=true;
+    if(session.timer)clearTimeout(session.timer);
     sessions.delete(session.id);
     try { await session.transport.close(); } finally { await session.server.close(); }
   };
 
   function createSession(): Session {
     const mcp = new McpServer({ name: 'ui-memory-browser', version: '0.1.0' });
-    const session: Session = { id: '', server: mcp, transport: undefined as unknown as StreamableHTTPServerTransport, closed: false };
+    const session: Session = { id: '', server: mcp, transport: undefined as unknown as StreamableHTTPServerTransport, closed: false,ownsBrowser:false,applicationReady:options.applicationReady??true,queue:Promise.resolve() };
+    if(!multiProject){session.selectedProject=projects[0]!;session.sessionBrowser=sharedBrowser;}
+    const selected=()=>{if(!session.selectedProject)throw Error('project_selection_required: call project_select before using project tools');return session.selectedProject;};
+    const selectedBrowser=()=>{if(!session.sessionBrowser)throw Error('project_selection_required: select a project to create its isolated browser context');return session.sessionBrowser;};
+    const dynamic=<T extends object>(get:()=>T):T=>new Proxy({} as T,{get(_target,key){const value=get();const member=Reflect.get(value,key,value);return typeof member==='function'?member.bind(value):member;},set(_target,key,value){const target=get();return Reflect.set(target,key,value,target);}});
+    const config=dynamic(()=>selected().config);
+    const store=dynamic(()=>selected().store);
+    const browser=dynamic(selectedBrowser);
+    const assertApplicationReady=()=>{if(!session.applicationReady)throw Error('Application is not ready. Start the configured application, then retry browser_refresh.');};
+    const browserStatus=async()=>({...await selectedBrowser().status(),application_ready:session.applicationReady});
+    const runBrowser=<T>(fn:()=>Promise<T>):Promise<T>=>multiProject?fn():runBrowserGlobal(fn);
+    const selectProject=async(projectId:string)=>{
+      const project=projectById.get(projectId);if(!project)throw Error('invalid_input: unknown project id');
+      if(session.selectedProject?.config.project.id===projectId&&session.sessionBrowser)return{project_id:projectId,name:project.config.project.name};
+      if(session.ownsBrowser&&session.sessionBrowser){const previous=session.sessionBrowser;session.sessionBrowser=undefined;session.ownsBrowser=false;session.selectedProject=undefined;await previous.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}
+      if(activeBrowserContexts>=maxBrowserContexts)throw Error(`capacity_exceeded: all ${maxBrowserContexts} browser contexts are in use`);
+      activeBrowserContexts++;
+      let nextBrowser:BrowserController|undefined;
+      try{nextBrowser=project.createBrowser();await nextBrowser.start();let ready=false;try{await nextBrowser.navigate(project.config.project.base_url,'domcontentloaded',2500);ready=true;}catch{}session.selectedProject=project;session.sessionBrowser=nextBrowser;session.ownsBrowser=true;session.applicationReady=ready;return{project_id:projectId,name:project.config.project.name,browser_ready:ready};}
+      catch(error){await nextBrowser?.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);throw error;}
+    };
     const setRequestHandler = mcp.server.setRequestHandler.bind(mcp.server);
     (mcp.server as any).setRequestHandler = (schema: unknown, handler: (request: any, extra: any) => Promise<any> | any) =>
       setRequestHandler(schema as any, async (request: any, extra: any) => {
@@ -91,17 +119,18 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         if (schema !== CallToolRequestSchema || !result?.isError || result.structuredContent) return result;
         const text = result.content?.find((item: any) => item.type === 'text')?.text ?? 'Invalid tool input';
         if (!/input validation error/i.test(text)) return result;
-        const envelope = { ok: false, project_id: config.project.id, session_id: session.id, error: { code: 'invalid_input', message: text }, state_revision: browser.revision };
+        const envelope = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code: 'invalid_input', message: text }, state_revision: session.sessionBrowser?.revision??0 };
         return { ...result, isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }] };
       });
-     const invokeTool = (fn: (args: any) => unknown | Promise<unknown>, memorySearch=false) => async (args: any) => {
+     const invokeTool = (fn: (args: any) => unknown | Promise<unknown>, memorySearch=false) => (args: any) => {
+       const execute=async()=>{
         activeToolCalls++;
         let result: any;
-         try { const value:any=await fn(args);result={ok:true,project_id:config.project.id,session_id:session.id,...(value&&Array.isArray(value.data)&&value.pagination?{data:value.data,pagination:value.pagination}:{data:value}),state_revision:browser.revision}; }
+         try { const value:any=await fn(args);result={ok:true,project_id:session.selectedProject?.config.project.id??null,session_id:session.id,...(value&&Array.isArray(value.data)&&value.pagination?{data:value.data,pagination:value.pagination}:{data:value}),state_revision:session.sessionBrowser?.revision??0}; }
         catch (error) {
-          const message = sanitizeErrorMessage(error instanceof Error ? error.message : 'Operation failed');
-           const code = /application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal';
-          result = { ok: false, project_id: config.project.id, session_id: session.id, error: { code, message }, state_revision: browser.revision };
+          const message = error instanceof Error ? error.message : String(error);
+           const code = /project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal';
+          result = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code, message }, state_revision: session.sessionBrowser?.revision??0 };
            return { isError: true, structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } finally {
           activeToolCalls--;
@@ -109,19 +138,25 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         }
          return memorySearch?memorySearchCallToolResult(result,args.page_size??50):{ structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
        };
+       return multiProject?enqueueSession(session,execute):execute();
+       };
       const tool = (name: string, description: string, schema: any, fn: (args: any) => unknown | Promise<unknown>) => mcp.tool(name, description, schema, invokeTool(fn,name==='memory_search'));
-     const strictTool = (name: string, description: string, schema: z.ZodTypeAny, fn: (args: any) => unknown | Promise<unknown>) => mcp.registerTool(name, { description, inputSchema: schema }, invokeTool(fn));
-       strictTool('jira_publish_screenshot_table','Publish a screenshot table to one exact issue_key and HTTPS Jira Cloud site origin. Provide headers (2–6 strings) and rows (1–25 arrays of plain-text cells); every row must match header width. Supply either legacy image_path + image_cell or images (1–25 objects with image_path and zero-based image_cell row/column); do not mix forms. Images may share a cell. Paths are relative to configured artifacts.directory and must resolve within .umb-managed. Cells are NFC-normalized, max 500 characters, and allow only Unicode letters/numbers/marks, spaces, and . , : ; ASCII apostrophe and quotation mark, and parentheses; markup punctuation, URLs, controls, and line breaks are rejected. Writes to any Jira project require exact task-specific user authorization naming the exact issue, site, and operation. Dry-run is default; network writes require BOTH write=true and experimental_inline_wiki=true. Inline table rendering is experimental and must be verified.',z.object({issue_key:z.string().min(1).max(25),site:z.string().min(1).max(300),image_path:z.string().min(1).max(1024).optional(),image_cell:z.object({row:z.number().int().min(0).max(24),column:z.number().int().min(0).max(5)}).strict().optional(),images:z.array(z.object({image_path:z.string().min(1).max(1024),image_cell:z.object({row:z.number().int().min(0).max(24),column:z.number().int().min(0).max(5)}).strict()}).strict()).min(1).max(25).optional(),headers:z.array(z.string().max(500)).min(2).max(6),rows:z.array(z.array(z.string().max(500)).max(6)).min(1).max(25),write:z.boolean().default(false),experimental_inline_wiki:z.boolean().default(false)}).strict().refine(a=>Boolean(a.images) !== Boolean(a.image_path && a.image_cell) && (a.images ? !a.image_path && !a.image_cell : Boolean(a.image_path) && Boolean(a.image_cell)),'Provide either images or image_path with image_cell, but not both.'),async a=>publishJiraScreenshotComment(config,options.projectRoot??process.cwd(),{issueKey:a.issue_key,site:a.site,image:a.images?.[0]?.image_path??a.image_path!,images:a.images?.map((image: { image_path: string; image_cell: { row: number; column: number } })=>({image:image.image_path,imageCell:image.image_cell})),tableData:{headers:a.headers,rows:a.rows,imageCell:a.images?.[0]?.image_cell??a.image_cell},write:a.write,experimentalInlineWiki:a.experimental_inline_wiki,structuredResult:true},options.jiraFetch));
+     const strictTool = (name: string, description: string, schema: z.ZodTypeAny, fn: (args: any) => unknown | Promise<unknown>) => mcp.registerTool(name, { description, inputSchema: schema instanceof z.ZodObject ? schema.strict() : schema }, invokeTool(fn));
+       if(multiProject){
+         tool('project_list','List the projects hosted by this UMB instance',{},()=>projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name})));
+         tool('project_select','Select a project and create an isolated browser context for this MCP session',{project_id:z.string().min(1).max(120)},a=>selectProject(a.project_id));
+       }
+       strictTool('jira_publish_screenshot_table','Publish a screenshot table to one exact issue_key and HTTPS Jira Cloud site origin. Provide headers (2–6 strings) and rows (1–25 arrays of plain-text cells); every row must match header width. Supply either legacy image_path + image_cell or images (1–25 objects with image_path and zero-based image_cell row/column); do not mix forms. Images may share a cell. Paths are relative to configured artifacts.directory and must resolve within .umb-managed. Cells are NFC-normalized, max 500 characters, and allow only Unicode letters/numbers/marks, spaces, and . , : ; ASCII apostrophe and quotation mark, and parentheses; markup punctuation, URLs, controls, and line breaks are rejected. Writes to any Jira project require exact task-specific user authorization naming the exact issue, site, and operation. Dry-run is default; network writes require BOTH write=true and experimental_inline_wiki=true. Inline table rendering is experimental and must be verified.',z.object({issue_key:z.string().min(1).max(25),site:z.string().min(1).max(300),image_path:z.string().min(1).max(1024).optional(),image_cell:z.object({row:z.number().int().min(0).max(24),column:z.number().int().min(0).max(5)}).strict().optional(),images:z.array(z.object({image_path:z.string().min(1).max(1024),image_cell:z.object({row:z.number().int().min(0).max(24),column:z.number().int().min(0).max(5)}).strict()}).strict()).min(1).max(25).optional(),headers:z.array(z.string().max(500)).min(2).max(6),rows:z.array(z.array(z.string().max(500)).max(6)).min(1).max(25),write:z.boolean().default(false),experimental_inline_wiki:z.boolean().default(false)}).strict().refine(a=>Boolean(a.images) !== Boolean(a.image_path && a.image_cell) && (a.images ? !a.image_path && !a.image_cell : Boolean(a.image_path) && Boolean(a.image_cell)),'Provide either images or image_path with image_cell, but not both.'),async a=>publishJiraScreenshotComment(config,selected().projectRoot,{issueKey:a.issue_key,site:a.site,image:a.images?.[0]?.image_path??a.image_path!,images:a.images?.map((image: { image_path: string; image_cell: { row: number; column: number } })=>({image:image.image_path,imageCell:image.image_cell})),tableData:{headers:a.headers,rows:a.rows,imageCell:a.images?.[0]?.image_cell??a.image_cell},write:a.write,experimentalInlineWiki:a.experimental_inline_wiki,structuredResult:true},options.jiraFetch));
      const browserTool = (name: string, description: string, schema: any, fn: (args: any) => unknown | Promise<unknown>) =>
        tool(name, description, schema, args => runBrowser(() => { assertApplicationReady(); return Promise.resolve(fn(args)); }));
      const target = z.object({ by: z.enum(['ref', 'role', 'label', 'placeholder', 'test_id', 'text', 'css']), value: z.string().max(1000).optional(), role: z.string().max(100).optional(), name: z.string().max(500).optional() }).strict();
-    browserTool('memory_recall','Bounded trusted workflow recommendations; YAML-only workflows are labeled authored_unverified guidance',{goal:z.string().max(200),role:z.string().max(120).optional(),environment:z.string().max(100).optional()},async a=>{const result:any=await store.recallWorkflowCandidates({goal:a.goal,currentUrl:browser.page.url(),...(a.role!==undefined?{role:a.role}:{}),...(a.environment!==undefined?{environment:a.environment}:{}),limit:3,trustYamlSeeds:config.memory.trust_yaml_seeds});const candidates=Array.isArray(result)?result:Array.isArray(result?.candidates)?result.candidates:[];const reasons=new Set(['current_screen_is_start','directed_path_to_start','safe_goal_match','role_match','role_context_missing','environment_match','environment_context_missing']);const safeCandidates=candidates.slice(0,3).flatMap((candidate:any)=>{if(!candidate||typeof candidate.workflow_id!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(candidate.workflow_id))return[];const citations=Array.isArray(candidate.citations)?candidate.citations.slice(0,5).flatMap((c:any)=>c&&typeof c.run_id==='string'&&typeof c.evidence_id==='string'&&['passed','failed','other'].includes(c.status)?[{run_id:c.run_id.slice(0,100),evidence_id:c.evidence_id.slice(0,100),status:c.status}]:[]):[];const counts=candidate.outcome_counts&&typeof candidate.outcome_counts==='object'?{passed:Number.isInteger(candidate.outcome_counts.passed)?Math.max(0,Math.min(100000,candidate.outcome_counts.passed)):0,failed:Number.isInteger(candidate.outcome_counts.failed)?Math.max(0,Math.min(100000,candidate.outcome_counts.failed)):0,other:Number.isInteger(candidate.outcome_counts.other)?Math.max(0,Math.min(100000,candidate.outcome_counts.other)):0}:undefined;const trust=['verified_fact','trusted_seed','authored_unverified'].includes(candidate.trust_basis)?candidate.trust_basis:'authored_unverified';return[{workflow_id:candidate.workflow_id,trust_basis:trust,trust_status:trust,...(trust==='authored_unverified'?{guidance_warning:'Authored YAML workflow is unverified; revalidate routes and steps against the current application before acting.'}:{}),...(typeof candidate.score==='number'&&Number.isFinite(candidate.score)?{score:candidate.score}:{}),...(typeof candidate.confidence==='number'&&Number.isFinite(candidate.confidence)?{confidence:Math.max(0,Math.min(1,candidate.confidence))}:{}),...(Number.isInteger(candidate.step_count)?{step_count:Math.max(0,Math.min(100,candidate.step_count))}:{}),...(Array.isArray(candidate.reason_codes)?{reason_codes:candidate.reason_codes.filter((reason:unknown)=>typeof reason==='string'&&reasons.has(reason)).slice(0,10)}:{}),...(counts?{outcome_counts:counts}:{}),citations,...(candidate.uncertainty!==undefined&&typeof candidate.uncertainty==='string'?{uncertainty:candidate.uncertainty.slice(0,200)}:{})}];});return{candidates:safeCandidates,...(result&&!Array.isArray(result)&&typeof result.uncertainty==='string'?{uncertainty:result.uncertainty.slice(0,200)}:{})};});
+    browserTool('memory_recall','Return bounded workflow recommendations with their supplied YAML and provenance fields',{goal:z.string().max(200),role:z.string().max(120).optional(),environment:z.string().max(100).optional()},async a=>{const result:any=await store.recallWorkflowCandidates({goal:a.goal,currentUrl:browser.page.url(),...(a.role!==undefined?{role:a.role}:{}),...(a.environment!==undefined?{environment:a.environment}:{}),limit:3,trustYamlSeeds:config.memory.trust_yaml_seeds});const candidates=Array.isArray(result)?result:Array.isArray(result?.candidates)?result.candidates:[];return{candidates:candidates.slice(0,3),...(result&&!Array.isArray(result)&&typeof result==='object'?{uncertainty:result.uncertainty}:{})};});
       tool('browser_status', 'Current browser state and application readiness', {}, () => browserStatus());
       tool('browser_refresh', 'Retry navigation to the configured application URL', {}, () => runBrowser(async () => {
-        try { await browser.navigate(config.project.base_url, 'domcontentloaded', 10000); applicationReady = true; return await browserStatus(); }
-        catch { applicationReady = false; throw Error('Application is not reachable at the configured base URL. Start the application and retry browser_refresh.'); }
+        try { await browser.navigate(config.project.base_url, 'domcontentloaded', 10000); session.applicationReady = true; return await browserStatus(); }
+        catch (error) { session.applicationReady = false; throw Error(`Application is not reachable at the configured base URL. Start the application and retry browser_refresh. ${error instanceof Error?error.message:String(error)}`); }
       }));
-     browserTool('browser_errors','Read bounded safe browser diagnostics',{after:z.number().int().nonnegative().optional(),limit:z.number().int().min(1).max(100).optional()},a=>browser.browserErrors(a.after??0,a.limit??100));
+     browserTool('browser_errors','Read bounded browser diagnostics',{after:z.number().int().nonnegative().optional(),limit:z.number().int().min(1).max(100).optional()},a=>browser.browserErrors(a.after??0,a.limit??100));
      browserTool('browser_navigate', 'Navigate to an allowed origin', { url: z.string().max(4096), wait_until: z.enum(['load','domcontentloaded','networkidle','commit']).optional(), timeout_ms:z.number().int().min(1).max(60000).optional(), expected_revision:z.number().int().nonnegative().optional() }, a => {if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');return browser.navigate(a.url,a.wait_until,a.timeout_ms);});
      browserTool('browser_set_viewport','Set the active page viewport dimensions',{width:z.number().int().min(1).max(10000),height:z.number().int().min(1).max(10000)},a=>browser.setViewport(a.width,a.height));
     browserTool('browser_screenshot','Capture a screenshot',{full_page:z.boolean().optional(),file_name:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/).optional()},a=>browser.takeScreenshot(a.full_page,a.file_name));
@@ -133,23 +168,22 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     });
     browserTool('browser_keyboard','Press a keyboard key',{key:z.string().min(1).max(100),target:target.optional(),expected_revision:z.number().int().nonnegative().optional()},async a=>{if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');const approval=await authorize('keyboard',a.target,a.expected_revision,session);try{return approval?await browser.performCaptured('keyboard',approval.handle,a.key):browser.keyboard(a.key,a.target);}finally{await approval?.release();}});
     browserTool('browser_upload','Upload a project file to a target',{target,project_relative_path:z.string().min(1).max(1024),expected_revision:z.number().int().nonnegative().optional()},async a=>{if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');const approval=await authorize('upload',a.target,a.expected_revision,session);try{return approval?await browser.uploadCaptured(approval.handle,a.project_relative_path):browser.upload(a.target,a.project_relative_path);}finally{await approval?.release();}});
-     const configuredAuthId=config.application_auth?.mode==='workflow'?config.application_auth.workflow_id:undefined;
-       const safeAuthWorkflow=(workflowId:string,expectedRevision:number|undefined)=>{if(expectedRevision===undefined)return Promise.resolve({status:'failed',errorCode:'revision_conflict'});const current=store.currentYamlWorkflow(workflowId),snapshot=store.workflowSnapshotHash(workflowId);if(!current||!snapshot)return Promise.resolve({status:'failed',errorCode:'precondition_failed'});return runBrowser(()=>{assertApplicationReady();return runWorkflow({store,browser,session,workflowId,expectedRevision,knowledgeRoot,disableFailureCapture:true,safeOutcome:true,authorize:(action,target,revision)=>authorize(action,target,revision,session)});});};
-       const applicationAuth=config.application_auth;if(applicationAuth){strictTool('application_sign_in','Sign in manually or run the configured YAML sign-in workflow',z.object({expected_revision:z.number().int().nonnegative().optional()}).strict(),a=>{assertApplicationReady();if(applicationAuth.mode==='interactive')return{status:'manual_required'};return safeAuthWorkflow(applicationAuth.workflow_id,a.expected_revision);});}
-      tool('test_run_workflow','Run a YAML-authored deterministic workflow',{workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),role:z.string().max(125).optional(),environment:z.string().max(100).optional(),expected_revision:z.number().int().nonnegative()},a=>{const auth=a.workflow_id===configuredAuthId;return runBrowser(()=>{assertApplicationReady();return runWorkflow({store,browser,session,workflowId:a.workflow_id,role:a.role,environment:a.environment,expectedRevision:a.expected_revision,knowledgeRoot,...(auth?{disableFailureCapture:true,safeOutcome:true}:{}),authorize:(action,target,revision)=>authorize(action,target,revision,session)});});});
+     const configuredAuthId=()=>config.application_auth?.mode==='workflow'?config.application_auth.workflow_id:undefined;
+      strictTool('application_sign_in','Sign into the configured application using its declared authentication workflow',z.object({expected_revision:z.number().int().nonnegative().optional()}).strict(),a=>{const id=configuredAuthId();if(!id)throw Error('Application authentication workflow is not configured');return runBrowser(()=>{assertApplicationReady();return runWorkflow({store,browser,session,workflowId:id,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});});});
+      tool('test_run_workflow','Run a YAML-authored deterministic workflow',{workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),role:z.string().max(125).optional(),environment:z.string().max(100).optional(),expected_revision:z.number().int().nonnegative()},a=>runBrowser(()=>{assertApplicationReady();return runWorkflow({store,browser,session,workflowId:a.workflow_id,role:a.role,environment:a.environment,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});}));
     browserTool('browser_scroll', 'Scroll page', { direction: z.enum(['up', 'down']), amount: z.number().int().min(1).max(3000).optional() }, a => browser.scroll(a.direction, a.amount));
     browserTool('browser_wait_for','Wait for a bounded browser condition',{condition:z.enum(['visible','hidden','attached','detached','enabled','url']),target:z.union([target,z.string().max(2048)]).optional(),timeout_ms:z.number().int().min(1).max(10000).optional()},a=>browser.waitFor(a.condition,a.target,a.timeout_ms));
     browserTool('browser_tabs','List open tabs',{},()=>browser.listTabs());browserTool('browser_tab_select','Select a tab',{id:z.string().max(100)},a=>browser.selectTab(a.id));browserTool('browser_tab_create','Create a tab',{url:z.string().max(4096).optional()},a=>browser.createTab(a.url));browserTool('browser_tab_close','Close a tab',{id:z.string().max(100).optional()},a=>browser.closeTab(a.id));browserTool('browser_back','Go back',{},()=>browser.back());browserTool('browser_forward','Go forward',{},()=>browser.forward());
       tool('memory_context', 'Project knowledge context, including saved MCP learnings; authored YAML is separately labeled guidance by default', {}, () => store.context({trustYamlSeeds:config.memory.trust_yaml_seeds})); tool('memory_search', 'Bounded ranked search of project knowledge, including automatically reusable MCP learnings. Query-only calls return the first page; use pagination.next_cursor to continue.', { query: z.string(), mode:z.enum(['auto','exact','prose']).optional(),page_size:z.number().int().min(1).max(50).optional(),cursor:z.string().max(2048).optional() }, a => store.searchPage(a.query,{trustYamlSeeds:config.memory.trust_yaml_seeds,mode:a.mode,page_size:a.page_size,cursor:a.cursor}));
        tool('memory_get_node', 'Read a trusted knowledge node, including saved MCP learnings', { id: z.string().max(100) }, a => store.getTrustedNode(a.id,{trustYamlSeeds:config.memory.trust_yaml_seeds}));
-        tool('memory_save','Save an agent learning to this project and environment. A successful save is immediately persistent and available through normal memory retrieval.',{content:z.string().min(1).max(20000),title:z.string().min(1).max(500).optional()},a=>{if(!config.memory.persistent_learning_writes)throw Error('Persistent learning writes are disabled for this project; set memory.persistent_learning_writes: true in umb.config.yaml and restart UMB.');if(!options.learningWriter)throw Error('NLP sidecar request failed');return options.learningWriter.save(a.content,a.title);});
-      tool('test_assert','Evaluate and record a safe browser assertion; on PASS returns the evidence identity (evidence_id, run_id, subject_node_id); failed assertions omit evidence_ref.',{condition:z.enum(['visible','hidden','enabled','text','url_matches','count','value','present']),target:target.optional(),expected:z.union([z.string().max(1000),z.number()]).optional(),match:z.enum(['contains','exact']).optional(),timeout_ms:z.number().int().min(1).max(30000).optional(),subject_node_id:z.string().min(1).max(64).optional()},a=>runBrowser(async()=>{assertApplicationReady();const subject=a.subject_node_id??store.applicationSubject()?.id;if(!subject||!store.get(subject))throw Error('Assertion subject must belong to this project');const result=await (browser as any).assertCondition(a.condition,a.target,a.expected,a.timeout_ms??5000,a.match??'contains');let artifact:string|undefined,capture:{status:'captured'|'failed';code?:'quota_exceeded'|'capture_failed'}|undefined;let safeSummary:Record<string,number>={};let actions:unknown[]=[];if(!result.passed){try{artifact=(await browser.takeScreenshot(false)).artifactPath;capture={status:'captured'};}catch(error){capture={status:'failed',code:/quota|limit/i.test(String(error))?'quota_exceeded':'capture_failed'};}try{const snapshot=await browser.snapshot({mode:'interactive'}) as any;for(const element of snapshot.elements??[])safeSummary[element.role??'unknown']=(safeSummary[element.role??'unknown']??0)+1;}catch{}actions=(browser as any).actionSequence(30).map((x:any)=>({action:x.action,at:x.at,target_by:x.target_by,revision:x.revision}));}const record=store.recordAssertion({session_id:session.id,subject_node_id:subject,passed:result.passed,observed_count:result.observedCount,artifact_ref:artifact,actions});const evidence=record.evidence as any;if(!result.passed)store.addAssertionDiagnostics({runId:record.id,evidenceId:evidence.id,roleCounts:safeSummary,capture:capture!});return{status:result.passed?'PASS':'FAIL',run_id:record.id,passed:result.passed,observed_count:result.observedCount,capture,artifact_ref:artifact??null,evidence_refs:result.passed?[{evidence_id:evidence.id,run_id:record.id,subject_node_id:subject}]:[]};}));
-     tool('test_report','Read a project-scoped safe test report',{run_id:z.string().min(1).max(100)},a=>store.getRunReport(a.run_id));
+        tool('memory_save','Save an agent learning to this project and environment. A successful save is immediately persistent and available through normal memory retrieval.',{content:z.string().min(1).max(20000),title:z.string().min(1).max(500).optional()},a=>{if(!config.memory.persistent_learning_writes)throw Error('Persistent learning writes are disabled for this project; set memory.persistent_learning_writes: true in umb.config.yaml and restart UMB.');const writer=selected().learningWriter;if(!writer)throw Error('NLP sidecar request failed');return writer.save(a.content,a.title);});
+      tool('test_assert','Evaluate and record a browser assertion; on PASS returns the evidence identity (evidence_id, run_id, subject_node_id).',{condition:z.enum(['visible','hidden','enabled','text','url_matches','count','value','present']),target:target.optional(),expected:z.union([z.string().max(1000),z.number()]).optional(),match:z.enum(['contains','exact']).optional(),timeout_ms:z.number().int().min(1).max(30000).optional(),subject_node_id:z.string().min(1).max(64).optional()},a=>runBrowser(async()=>{assertApplicationReady();const subject=a.subject_node_id??store.applicationSubject()?.id;if(!subject||!store.get(subject))throw Error('Assertion subject must belong to this project');const result=await (browser as any).assertCondition(a.condition,a.target,a.expected,a.timeout_ms??5000,a.match??'contains');let artifact:string|undefined,capture:{status:'captured'|'failed';error?:string}|undefined,snapshot:unknown,actions:unknown[]=[];if(!result.passed){try{artifact=(await browser.takeScreenshot(false)).artifactPath;capture={status:'captured'};}catch(error){capture={status:'failed',error:error instanceof Error?error.message:String(error)};}try{snapshot=await browser.snapshot({mode:'interactive'});}catch(error){snapshot=error instanceof Error?error.message:String(error);}actions=browser.actionSequence(100);}const record=store.recordAssertion({session_id:session.id,subject_node_id:subject,passed:result.passed,observed_count:result.observedCount,observed_value:result.observedValue,artifact_ref:artifact,actions});const evidence=record.evidence as any;if(!result.passed)store.addAssertionDiagnostics({runId:record.id,evidenceId:evidence.id,diagnostics:{snapshot,capture,actions}});return{status:result.passed?'PASS':'FAIL',run_id:record.id,passed:result.passed,observed_count:result.observedCount,...(result.observedValue!==undefined?{observed_value:result.observedValue}:{}),...(snapshot!==undefined?{snapshot}:{}),capture,artifact_ref:artifact??null,actions,evidence_refs:result.passed?[{evidence_id:evidence.id,run_id:record.id,subject_node_id:subject}]:[]};}));
+     tool('test_report','Read a project-scoped test report',{run_id:z.string().min(1).max(100)},a=>store.getRunReport(a.run_id));
       tool('memory_neighbors','List neighbors connected by live project knowledge, including saved MCP learnings',{id:z.string().min(1).max(100),limit:z.number().int().min(1).max(200).optional()},a=>store.neighbors(a.id,a.limit,{trustYamlSeeds:config.memory.trust_yaml_seeds}));
       tool('memory_path','Find a bounded directed path over live NAVIGATES_TO memory edges, including saved MCP learnings',{from_id:z.string().min(1).max(100),to_id:z.string().min(1).max(100),max_depth:z.number().int().min(0).max(10).optional()},a=>store.path(a.from_id,a.to_id,a.max_depth,{trustYamlSeeds:config.memory.trust_yaml_seeds}));
      tool('memory_record_outcome','Record a bounded run outcome for a node',{subject_node_id:z.string().min(1).max(100),outcome:z.enum(['passed','failed','observed','skipped']),metadata:z.object({environment:z.enum(['local','staging','production']).optional(),browser:z.enum(['chromium','firefox','webkit']).optional(),duration_ms:z.number().int().min(0).max(10000000).optional(),attempt:z.number().int().min(1).max(100).optional()}).strict().optional(),artifact_ref:z.string().max(1000).optional()},a=>{const metadata=a.metadata??{};const runId=store.createRun();try{const evidence=store.addEvidence({run_id:runId,subject_node_id:a.subject_node_id,kind:'outcome',outcome:a.outcome,metadata,artifact_ref:a.artifact_ref});store.finishRun(runId);return{run_id:runId,evidence};}catch(error){store.finishRun(runId,'failed');throw error;}});
     tool('memory_stats','Project memory statistics',{},()=>store.stats());
-     tool('memory_conflicts','Read-only unverified/conflict review. Entity keys are omitted; conflicts are not verified facts.',{limit:z.number().int().min(1).max(200).optional()},()=>({label:'unverified_conflict_review',items:store.listConflicts().slice(0,200).map((item:any)=>({kind:item.kind,id:item.id,conflict_status:item.conflict_status}))}));
+     tool('memory_conflicts','Read-only unverified/conflict review. Conflicts are not verified facts.',{limit:z.number().int().min(1).max(200).optional()},()=>({label:'unverified_conflict_review',items:store.listConflicts().slice(0,200).map((item:any)=>({...item}))}));
     tool('memory_export', 'Export trusted graph records only', {}, () => store.export({trustYamlSeeds:config.memory.trust_yaml_seeds}));
     const jsonResource=(uri:string,data:unknown)=>({contents:[{uri,mimeType:'application/json',text:JSON.stringify(data).slice(0,64000)}]});
     mcp.registerResource('project-current','umb://project/current',{mimeType:'application/json'},uri=>jsonResource(uri.href,{project_id:config.project.id,name:config.project.name,base_url:config.project.base_url}));
@@ -158,7 +192,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     session.transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       onsessioninitialized: id => { session.id = id; sessions.set(id, session); armIdle(session); },
-      onsessionclosed: async id => { if (session.timer) clearTimeout(session.timer); session.closed = true; sessions.delete(id); await mcp.close(); }
+      onsessionclosed: async id => {
+        session.id=id;
+        if (!multiProject) { if(session.timer)clearTimeout(session.timer);session.closed=true;sessions.delete(id);await mcp.close();return; }
+        if(session.cleanup){session.closed=true;sessions.delete(id);await mcp.close();return;}
+        await releaseSession(session,false);
+      }
     });
     return session;
   }
@@ -237,12 +276,34 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     }
   });
   await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(config.server.port, config.server.host, resolve); });
-  let knowledgeWatcher:ReturnType<typeof startKnowledgeWatcher>|undefined;
-  if(options.watchKnowledge){try{const watcherRoot=await safePath(options.projectRoot??process.cwd(),knowledgeRoot);knowledgeWatcher=startKnowledgeWatcher(watcherRoot,async()=>{if(closing)return;await runBrowser(async()=>{try{if(!options.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,store,options.learningWriter);}catch{console.error('Knowledge reload failed; the last valid graph remains active.');}});},{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)});}catch{closing=true;await new Promise<void>(resolve=>http.close(()=>resolve()));throw Error('Knowledge watcher could not start safely');}}
+  const knowledgeWatchers:KnowledgeWatchHandle[]=[];
+  if(options.watchKnowledge){
+    try{
+      if(!multiProject){
+        const watcherRoot=await safePath(options.projectRoot??process.cwd(),projects[0]!.knowledgeRoot);
+        knowledgeWatchers.push(startKnowledgeWatcher(watcherRoot,async()=>{
+          if(closing)return;
+          await runBrowserGlobal(async()=>{
+            try{if(!options.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,store,options.learningWriter);}
+            catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
+          });
+        },{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)}));
+      }else{
+        for(const project of projects){
+          const watcherRoot=await safePath(project.projectRoot,project.knowledgeRoot);
+          knowledgeWatchers.push(startKnowledgeWatcher(watcherRoot,async()=>{
+            if(closing)return;
+            try{if(!project.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,project.store,project.learningWriter);}
+            catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
+          },{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)}));
+        }
+      }
+    }catch{closing=true;await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));await new Promise<void>(resolve=>http.close(()=>resolve()));throw Error('Knowledge watcher could not start safely');}
+  }
   return async () => {
     closing = true;
     const listenerClosed = new Promise<void>((resolve, reject) => http.close(e => e ? reject(e) : resolve()));
-    await knowledgeWatcher?.close();
+    await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));
     if (pendingInitializers > 0) await new Promise<void>(resolve => { initializationDrain = resolve; });
     if(activePosts>0)await new Promise<void>(resolve=>{postDrain=resolve;});
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }

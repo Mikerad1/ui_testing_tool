@@ -1,7 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { NLP_ENTITY_LABELS, NLP_GENERIC_ERROR, NLP_MAX_TEXT_BYTES, NLP_PROTOCOL_VERSION, NLP_RELATION_TYPES, type NlpEntity, type NlpRelation, type NlpResponse } from './nlp-protocol.js';
-import type { MemoryRedactor } from './redactor.js';
 import type { CandidateObservationInput, Store, VerificationApproval } from './store.js';
 import { assertMcpGraphNodeType, assertMcpRelationType, storeLearningCommit } from './store-internal.js';
 import { hasNlpMetadata, withNlpMetadata, type YamlRecordFingerprint, type YamlReconciliationPlan } from './learning-types.js';
@@ -22,35 +21,11 @@ export type ValidatedYamlDocument={value:unknown;text:string;fingerprint:YamlRec
 export type EvidenceReference = { evidence_id:string; run_id:string; subject_node_id:string };
 type ProposedNode = { observation_id:string; type: string; stable_key: string; display_name: string; attributes?: Record<string, unknown>; evidence_refs: EvidenceReference[] };
 type ProposedEdge = { observation_id:string; from_id: string; to_id: string; relation: string; attributes?: Record<string, unknown>; evidence_refs: EvidenceReference[] };
-/** Safe deterministic validation failure for an individual legacy record. */
-export class BackfillRejectedError extends Error { constructor(){super(NLP_GENERIC_ERROR);this.name='BackfillRejectedError';} }
+/** Deterministic validation failure for an individual legacy record. */
+export class InputPreparationError extends Error { constructor(){super(NLP_GENERIC_ERROR);this.name='InputPreparationError';} }
 const NLP_ANALYZER_VERSION='umb-candidate-analyzer-v1';
 const CANDIDATE_GRAPH_TYPE:Record<typeof NLP_ENTITY_LABELS[number],string>={PAGE:'screen',ACTION:'action',FIELD:'ui_element',RULE:'validation_rule',LOCATOR:'locator',TEST:'test',AC:'acceptance_criterion'};
 const CANDIDATE_SIGNATURES:Record<typeof NLP_RELATION_TYPES[number],ReadonlyArray<readonly [string,string]>>={HAS_ACTION:[['screen','action']],NAVIGATES_TO:[['action','screen'],['screen','screen']],HAS_VALIDATION:[['ui_element','validation_rule']],BELONGS_TO:[['locator','screen']],COVERS:[['test','acceptance_criterion']]};
-
-const EXACT_KEYS = new Set([
-  'id', 'type', 'kind', 'stable_key', 'canonical_key', 'from', 'to', 'from_id', 'to_id', 'relation',
-  'screen', 'element', 'screen_id', 'element_id', 'workflow_id', 'step_id', 'start_screen', 'end_screen',
-  'route', 'path', 'url', 'base_url', 'source', 'source_path', 'target', 'locator',
-]);
-
-function identityProjection(value: unknown): string {
-  const found: Array<[string, unknown]> = [];
-  const visit = (current: unknown, path: string[]) => {
-    if (Array.isArray(current)) {
-      current.forEach((entry, index) => visit(entry, [...path, String(index)]));
-      return;
-    }
-    if (!current || typeof current !== 'object') return;
-    for (const [key, child] of Object.entries(current)) {
-      const childPath = [...path, key];
-      if (EXACT_KEYS.has(key.toLowerCase())) found.push([childPath.join('/'), child]);
-      visit(child, childPath);
-    }
-  };
-  visit(value, []);
-  return JSON.stringify(found);
-}
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(NLP_GENERIC_ERROR);
@@ -66,7 +41,6 @@ export class LearningWriter {
   constructor(
     private readonly store: Store,
     private readonly nlp: NlpProcessor | undefined,
-    private readonly redactor: MemoryRedactor | undefined,
     private readonly writesEnabled = true,
     private readonly analysisOnly = false,
     private readonly backfillEnabled = false,
@@ -76,7 +50,7 @@ export class LearningWriter {
     if (!this.writesEnabled && !this.analysisOnly) throw new Error(NLP_GENERIC_ERROR);
     if (this.closed) throw new Error(NLP_GENERIC_ERROR);
     if (this.ready) return;
-    if (!this.nlp || !this.redactor) throw new Error(NLP_GENERIC_ERROR);
+    if (!this.nlp) throw new Error(NLP_GENERIC_ERROR);
     try {
       const response = await this.nlp.health();
       this.validateHealthResponse(response);
@@ -105,13 +79,12 @@ export class LearningWriter {
     return { value: prepared.value, normalized: prepared.normalized };
   }
 
-  async validateYamlDocument(value:unknown,context:YamlPreparationContext,validateRedacted:(value:unknown)=>unknown):Promise<ValidatedYamlDocument>{
-    const redacted=await this.prepareForAnalysis(value),validated=validateRedacted(redacted.value);
-    if(identityProjection(redacted.value)!==identityProjection(validated))throw new Error(NLP_GENERIC_ERROR);
+  async validateYamlDocument(value:unknown,context:YamlPreparationContext,validateDocument:(value:unknown)=>unknown):Promise<ValidatedYamlDocument>{
+    const validated=validateDocument(value);
     const text=JSON.stringify(validated);
     if(typeof text!=='string'||Buffer.byteLength(text,'utf8')>NLP_MAX_TEXT_BYTES)throw new Error(NLP_GENERIC_ERROR);
-    const redactedHash=hashJson(validated),preparationKey=this.yamlPreparationKey(context.projectionVersion);
-    const fingerprint:YamlRecordFingerprint={document_kind:context.documentKind,document_id:context.documentId,source_path:context.sourcePath,raw_hash:context.rawHash,redacted_hash:redactedHash,preparation_key:preparationKey};
+    const contentHash=hashJson(validated),preparationKey=this.yamlPreparationKey(context.projectionVersion);
+    const fingerprint:YamlRecordFingerprint={document_kind:context.documentKind,document_id:context.documentId,source_path:context.sourcePath,raw_hash:context.rawHash,content_hash:contentHash,preparation_key:preparationKey};
     return{value:validated,text,fingerprint};
   }
 
@@ -123,7 +96,7 @@ export class LearningWriter {
     const sourceKey=`${prepared.fingerprint.document_kind}:${prepared.fingerprint.document_id}`;
     // Legacy YAML fingerprints predate candidate observations. Reuse normalization only
     // when the exact observation for this scoped source revision and NLP profile exists.
-    if(cached!==null&&this.store.hasYamlCandidateObservation({source_key:sourceKey,source_revision_hash:prepared.fingerprint.redacted_hash,pipeline_fingerprint:pipelineFingerprint}))
+    if(cached!==null&&this.store.hasYamlCandidateObservation({source_key:sourceKey,source_revision_hash:prepared.fingerprint.content_hash,pipeline_fingerprint:pipelineFingerprint}))
       return{value:prepared.value,normalized:cached,fingerprint:prepared.fingerprint};
     const analysis=await this.analyze(prepared.text);
     const revisionHash=hashJson(JSON.parse(prepared.text));
@@ -133,8 +106,8 @@ export class LearningWriter {
     const relations=this.candidateRelations(prepared.text,extractionReady?analysis.relations:[],entities);
     const observation:CandidateObservationInput={source_kind:'yaml_document',source_key:sourceKey,source_revision_hash:revisionHash,pipeline_fingerprint:pipelineFingerprint,
       nlp_protocol_version:NLP_PROTOCOL_VERSION,python_version:health.python,spacy_version:health.spacy,model_name:health.model,model_version:health.model_version,
-      rules_version:health.rules,patterns_schema_version:health.patterns_schema_version,patterns_digest:health.patterns_digest,redaction_policy_fingerprint:this.redactor!.policyFingerprint,
-      extraction_ready:extractionReady,redacted_source_text:prepared.text,entities,relations,links:[],status:'proposed'};
+      rules_version:health.rules,patterns_schema_version:health.patterns_schema_version,patterns_digest:health.patterns_digest,
+      extraction_ready:extractionReady,source_text:prepared.text,entities,relations,links:[],status:'proposed'};
     return{value:prepared.value,normalized:analysis.normalized,fingerprint:prepared.fingerprint,analysis,observation};
   }
 
@@ -164,7 +137,7 @@ export class LearningWriter {
     }
   }
 
-  /** Save an agent-authored reusable note through the same redaction/NLP write boundary. */
+  /** Save an agent-authored reusable note through the NLP write boundary. */
   async save(content:string,title?:string){
     if(typeof content!=='string'||!content.trim()||Buffer.byteLength(content,'utf8')>NLP_MAX_TEXT_BYTES)throw new Error('Learning write failed safely');
     if(title!==undefined&&(typeof title!=='string'||!title.trim()||Buffer.byteLength(title,'utf8')>500))throw new Error('Learning write failed safely');
@@ -218,17 +191,17 @@ export class LearningWriter {
   async reprocessBackfillNode(jobId:string,record:BackfillNodeRecord):Promise<boolean>{
     this.assertBackfillEnabled();
     const prepared=await this.prepareAnalyzed({type:record.type,stable_key:record.stable_key,display_name:record.display_name,attributes:withoutNlpMetadata(record.attributes)}),safe=asRecord(prepared.value),attributes=asRecord(safe.attributes);
-    const redactedHash=hashBackfillNode({type:safe.type as string,stable_key:safe.stable_key as string,display_name:safe.display_name as string,attributes});
-    const observation=this.backfillObservation('backfill_node',`node:${record.id}`,redactedHash,prepared);
-    try{return storeLearningCommit.backfillNode(this.store,{jobId,id:record.id,payloadHash:record.payloadHash,redactedHash,type:safe.type as string,stable_key:safe.stable_key as string,display_name:safe.display_name as string,attributes:withNlpMetadata(attributes,prepared.normalized),observation});}catch{throw new Error('Memory backfill failed safely');}
+    const contentHash=hashBackfillNode({type:safe.type as string,stable_key:safe.stable_key as string,display_name:safe.display_name as string,attributes});
+    const observation=this.backfillObservation('backfill_node',`node:${record.id}`,contentHash,prepared);
+    try{return storeLearningCommit.backfillNode(this.store,{jobId,id:record.id,payloadHash:record.payloadHash,contentHash:contentHash,type:safe.type as string,stable_key:safe.stable_key as string,display_name:safe.display_name as string,attributes:withNlpMetadata(attributes,prepared.normalized),observation});}catch{throw new Error('Memory backfill failed safely');}
   }
 
   async reprocessBackfillEdge(jobId:string,record:BackfillEdgeRecord):Promise<boolean>{
     this.assertBackfillEnabled();
     const prepared=await this.prepareAnalyzed({from_id:record.from_id,to_id:record.to_id,relation:record.relation,attributes:withoutNlpMetadata(record.attributes)}),safe=asRecord(prepared.value),attributes=asRecord(safe.attributes);
-    const redactedHash=hashBackfillEdge({from_id:safe.from_id as string,to_id:safe.to_id as string,relation:safe.relation as string,attributes});
-    const observation=this.backfillObservation('backfill_edge',`edge:${record.id}`,redactedHash,prepared);
-    try{return storeLearningCommit.backfillEdge(this.store,{jobId,id:record.id,payloadHash:record.payloadHash,redactedHash,from_id:safe.from_id as string,to_id:safe.to_id as string,relation:safe.relation as string,attributes:withNlpMetadata(attributes,prepared.normalized),observation});}catch{throw new Error('Memory backfill failed safely');}
+    const contentHash=hashBackfillEdge({from_id:safe.from_id as string,to_id:safe.to_id as string,relation:safe.relation as string,attributes});
+    const observation=this.backfillObservation('backfill_edge',`edge:${record.id}`,contentHash,prepared);
+    try{return storeLearningCommit.backfillEdge(this.store,{jobId,id:record.id,payloadHash:record.payloadHash,contentHash:contentHash,from_id:safe.from_id as string,to_id:safe.to_id as string,relation:safe.relation as string,attributes:withNlpMetadata(attributes,prepared.normalized),observation});}catch{throw new Error('Memory backfill failed safely');}
   }
 
   async previewBackfillNode(record:BackfillNodeRecord):Promise<string>{
@@ -262,13 +235,11 @@ export class LearningWriter {
   private async prepareForAnalysis(value:unknown):Promise<{value:unknown;text:string}>{
     await this.ensureReady();
     try {
-      const safe = this.redactor!.redactValue(value);
-      if (identityProjection(value) !== identityProjection(safe)) throw new Error(NLP_GENERIC_ERROR);
-      const text = stableJson(safe);
+      const text = stableJson(value);
       if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > NLP_MAX_TEXT_BYTES) throw new Error(NLP_GENERIC_ERROR);
-      return{value:safe,text};
+      return{value,text};
     } catch {
-      throw new BackfillRejectedError();
+      throw new InputPreparationError();
     }
   }
 
@@ -303,14 +274,14 @@ export class LearningWriter {
   private validRuleId(value:unknown):value is string{return typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(value);}
 
   private async prepare(value:unknown):Promise<PreparedDocument>{
-    const redacted=await this.prepareForAnalysis(value);
-    const analysis=await this.analyze(redacted.text);
-    return{value:redacted.value,normalized:analysis.normalized};
+    const prepared=await this.prepareForAnalysis(value);
+    const analysis=await this.analyze(prepared.text);
+    return{value:prepared.value,normalized:analysis.normalized};
   }
 
   private async prepareAnalyzed(value:unknown){
-    const redacted=await this.prepareForAnalysis(value),analysis=await this.analyze(redacted.text);
-    return{...redacted,analysis,normalized:analysis.normalized};
+    const prepared=await this.prepareForAnalysis(value),analysis=await this.analyze(prepared.text);
+    return{...prepared,analysis,normalized:analysis.normalized};
   }
 
   private observationId(value:string):string{
@@ -323,8 +294,8 @@ export class LearningWriter {
     const health=this.healthResponse!.health,extractionReady=health.patterns_ready&&health.pattern_count>0,entities=this.candidateEntities(observationId,prepared.text,extractionReady?prepared.analysis.entities:[]),relations=this.candidateRelations(prepared.text,extractionReady?prepared.analysis.relations:[],entities);
     return{source_kind:sourceKind,source_key:observationId,source_revision_hash:hashJson(JSON.parse(prepared.text)),pipeline_fingerprint:this.fingerprintFromHealth(health),nlp_protocol_version:NLP_PROTOCOL_VERSION,
       python_version:health.python,spacy_version:health.spacy,model_name:health.model,model_version:health.model_version,rules_version:health.rules,patterns_schema_version:health.patterns_schema_version,
-      patterns_digest:health.patterns_digest,redaction_policy_fingerprint:this.redactor!.policyFingerprint,extraction_ready:extractionReady,
-      redacted_source_text:prepared.text,entities,relations,links:[],status:'proposed' as const};
+      patterns_digest:health.patterns_digest,extraction_ready:extractionReady,
+      source_text:prepared.text,entities,relations,links:[],status:'proposed' as const};
   }
 
   private backfillObservation(sourceKind:'backfill_node'|'backfill_edge',sourceKey:string,revisionHash:string,prepared:{text:string;analysis:AnalyzeResponse}):CandidateObservationInput{
@@ -332,12 +303,12 @@ export class LearningWriter {
     const extractionReady=health.patterns_ready&&health.pattern_count>0,entities=this.candidateEntities(candidateKey,prepared.text,extractionReady?prepared.analysis.entities:[]),relations=this.candidateRelations(prepared.text,extractionReady?prepared.analysis.relations:[],entities);
     return{source_kind:sourceKind,source_key:sourceKey,source_revision_hash:revisionHash,pipeline_fingerprint:pipelineFingerprint,nlp_protocol_version:NLP_PROTOCOL_VERSION,
       python_version:health.python,spacy_version:health.spacy,model_name:health.model,model_version:health.model_version,rules_version:health.rules,patterns_schema_version:health.patterns_schema_version,
-      patterns_digest:health.patterns_digest,redaction_policy_fingerprint:this.redactor!.policyFingerprint,extraction_ready:extractionReady,
-      redacted_source_text:prepared.text,entities,relations,links:[],status:'proposed'};
+      patterns_digest:health.patterns_digest,extraction_ready:extractionReady,
+      source_text:prepared.text,entities,relations,links:[],status:'proposed'};
   }
 
   private fingerprintFromHealth(health:HealthResponse['health']):string{
-    return createHash('sha256').update(stableJson({protocol:NLP_PROTOCOL_VERSION,healthProtocol:health.protocol,python:health.python,spacy:health.spacy,model:health.model,modelVersion:health.model_version,rules:health.rules,patternsSchemaVersion:health.patterns_schema_version,patternsDigest:health.patterns_digest,redaction:this.redactor!.policyFingerprint,analyzer:NLP_ANALYZER_VERSION})).digest('hex');
+    return createHash('sha256').update(stableJson({protocol:NLP_PROTOCOL_VERSION,healthProtocol:health.protocol,python:health.python,spacy:health.spacy,model:health.model,modelVersion:health.model_version,rules:health.rules,patternsSchemaVersion:health.patterns_schema_version,patternsDigest:health.patterns_digest,analyzer:NLP_ANALYZER_VERSION})).digest('hex');
   }
 
   private candidateEntities(observationId:string,text:string,entities:NlpEntity[]){
@@ -362,6 +333,6 @@ export class LearningWriter {
   private yamlPreparationKey(projectionVersion:string):string{
     if(!/^[a-z0-9._-]{1,80}$/i.test(projectionVersion)||!this.healthResponse)throw new Error(NLP_GENERIC_ERROR);
     const health=this.healthResponse.health;
-    return createHash('sha256').update(JSON.stringify({projectionVersion,protocol:NLP_PROTOCOL_VERSION,healthProtocol:health.protocol,python:health.python,spacy:health.spacy,model:health.model,modelVersion:health.model_version,rules:health.rules,patternsSchemaVersion:health.patterns_schema_version,patternsDigest:health.patterns_digest,analyzer:NLP_ANALYZER_VERSION,redaction:this.redactor!.policyFingerprint})).digest('hex');
+    return createHash('sha256').update(JSON.stringify({projectionVersion,protocol:NLP_PROTOCOL_VERSION,healthProtocol:health.protocol,python:health.python,spacy:health.spacy,model:health.model,modelVersion:health.model_version,rules:health.rules,patternsSchemaVersion:health.patterns_schema_version,patternsDigest:health.patterns_digest,analyzer:NLP_ANALYZER_VERSION})).digest('hex');
   }
 }

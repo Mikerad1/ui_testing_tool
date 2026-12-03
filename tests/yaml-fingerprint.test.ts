@@ -19,10 +19,10 @@ test('validated YAML record fingerprints skip only NLP and retain full reconcili
     assert.equal((store.listCandidateObservations({source_kind:'yaml_document'} ) as any[]).length,2,'normalization cache hits retain the committed candidate observations');
     const homeId=(store.getByTypeKey('screen','home') as any).id,elementId=(store.getByTypeKey('ui_element','screen:home/submit') as any).id;
     assert.equal((store.listEdges(homeId) as any[]).some(edge=>edge.relation_type==='CONTAINS'&&edge.to_node_id===elementId),true);
-    const fingerprints=()=>store.db.prepare('SELECT document_kind,document_id,source_path,raw_hash,redacted_hash,preparation_key FROM yaml_record_fingerprints WHERE project_id=? AND environment=? ORDER BY document_kind,document_id').all(store.projectId,store.memoryEnvironment);
+    const fingerprints=()=>store.db.prepare('SELECT document_kind,document_id,source_path,raw_hash,content_hash,preparation_key FROM yaml_record_fingerprints WHERE project_id=? AND environment=? ORDER BY document_kind,document_id').all(store.projectId,store.memoryEnvironment);
     const firstFingerprints=fingerprints();assert.equal(firstFingerprints.length,2);
 
-    await reconcile(knowledge,store,writer);assert.equal(inputs.length,2,'identical validated and redacted records reuse NLP normalization');
+    await reconcile(knowledge,store,writer);assert.equal(inputs.length,2,'identical validated records reuse NLP normalization');
     await writeFile(settings,screen('settings','Settings changed'));
     await reconcile(knowledge,store,writer);assert.equal(inputs.length,3,'only the changed top-level record is reprocessed');
     assert.equal((store.getByTypeKey('screen','settings') as any).display_name,'Settings changed');
@@ -47,15 +47,16 @@ test('validated YAML record fingerprints skip only NLP and retain full reconcili
   }finally{store.close();await rm(root,{recursive:true,force:true});}
 });
 
-test('YAML fingerprints invalidate for redaction policy and NLP profile changes',async()=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),'umb-yaml-policy-')),knowledge=path.join(root,'knowledge');await mkdir(knowledge);
-  await writeFile(path.join(knowledge,'home.yaml'),screen('home','Sensitive label'));
-  const store=new Store(path.join(root,'memory.sqlite'),'yaml-policy');
+test('YAML content fingerprints invalidate for source edits and NLP profile changes',async()=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'umb-yaml-content-')),knowledge=path.join(root,'knowledge');await mkdir(knowledge);
+  await writeFile(path.join(knowledge,'home.yaml'),screen('home','Original label'));
+  const store=new Store(path.join(root,'memory.sqlite'),'yaml-content');
   try{
     const baseline:string[]=[],baselineWriter=testLearningWriter(store,{inputs:baseline});await reconcile(knowledge,store,baselineWriter);assert.equal(baseline.length,1);
-    const unchanged:string[]=[],unchangedWriter=testLearningWriter(store,{inputs:unchanged});await reconcile(knowledge,store,unchangedWriter);assert.equal(unchanged.length,0,'same pipeline profile reuses the safe prepared record');
-    const repeated:string[]=[],redactedWriter=testLearningWriter(store,{inputs:repeated,sensitivePaths:['/name']});await reconcile(knowledge,store,redactedWriter);assert.equal(repeated.length,1,'redaction-policy change invalidates prepared data');
-    assert.equal((store.getByTypeKey('screen','home') as any).display_name,'[REDACTED]');
+    const unchanged:string[]=[],unchangedWriter=testLearningWriter(store,{inputs:unchanged});await reconcile(knowledge,store,unchangedWriter);assert.equal(unchanged.length,0,'same source and NLP profile reuse cached normalization');
+    await writeFile(path.join(knowledge,'home.yaml'),screen('home','Changed label'));
+    const repeated:string[]=[],changedSource=testLearningWriter(store,{inputs:repeated});await reconcile(knowledge,store,changedSource);assert.equal(repeated.length,1,'source content changes invalidate prepared data');
+    assert.equal((store.getByTypeKey('screen','home') as any).display_name,'Changed label');
     const rulesChanged:string[]=[],newRules=testLearningWriter(store,{inputs:rulesChanged,rules:'rules-v2'});await reconcile(knowledge,store,newRules);assert.equal(rulesChanged.length,1,'NLP rules change invalidates prepared data');
     const protocolChanged:string[]=[],newProtocol=testLearningWriter(store,{inputs:protocolChanged,protocol:3});await reconcile(knowledge,store,newProtocol);assert.equal(protocolChanged.length,1,'NLP protocol change invalidates prepared data');
     const modelChanged:string[]=[],newModel=testLearningWriter(store,{inputs:modelChanged,model:'different-model'});await reconcile(knowledge,store,newModel);assert.equal(modelChanged.length,1,'NLP model change invalidates prepared data');
@@ -64,13 +65,12 @@ test('YAML fingerprints invalidate for redaction policy and NLP profile changes'
     assert.notEqual(await newModelVersion.pipelineFingerprint(),baselineProfile,'exact model version participates in the NLP profile fingerprint');
     await reconcile(knowledge,store,newModelVersion);assert.equal(modelVersionChanged.length,1,'model-version change invalidates cached YAML normalization');
     const projectionChanged:string[]=[],projectionWriter=testLearningWriter(store,{inputs:projectionChanged,model:'different-model',modelVersion:'3.8.1'});
-    const projectionInput=await projectionWriter.validateYamlDocument({schema_version:1,kind:'screen',id:'home',name:'[REDACTED]'}, {sourcePath:'home.yaml',documentKind:'screen',documentId:'home',rawHash:(store.db.prepare("SELECT raw_hash FROM yaml_record_fingerprints WHERE project_id=? AND environment=? AND document_kind='screen' AND document_id='home'").get(store.projectId,store.memoryEnvironment) as any).raw_hash,projectionVersion:'yaml-projection-v2'},value=>value);
+    await projectionWriter.pipelineFingerprint();const projectionInput=await projectionWriter.validateYamlDocument({schema_version:1,kind:'screen',id:'home',name:'Changed label'}, {sourcePath:'home.yaml',documentKind:'screen',documentId:'home',rawHash:(store.db.prepare("SELECT raw_hash FROM yaml_record_fingerprints WHERE project_id=? AND environment=? AND document_kind='screen' AND document_id='home'").get(store.projectId,store.memoryEnvironment) as any).raw_hash,projectionVersion:'yaml-projection-v2'},value=>value);
     await projectionWriter.normalizeYamlDocument(projectionInput);
     assert.equal(projectionChanged.length,1,'YAML projection version is part of the preparation key');
   }finally{store.close();await rm(root,{recursive:true,force:true});}
 });
-
-test('all redacted records and cross-document references validate before any YAML cache lookup',async()=>{
+test('all source records and cross-document references validate before any YAML cache lookup',async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'umb-yaml-preflight-')),knowledge=path.join(root,'knowledge');await mkdir(knowledge);const home=path.join(knowledge,'home.yaml');
   await writeFile(home,screen('home','Home'));
   const store=new Store(path.join(root,'memory.sqlite'),'yaml-preflight'),inputs:string[]=[],writer=testLearningWriter(store,{inputs});
@@ -84,27 +84,14 @@ test('all redacted records and cross-document references validate before any YAM
     assert.equal(inputs.length,1,'invalid cross-document references cannot trigger NLP analysis');
 
     await rm(path.join(knowledge,'application.yaml'));
-    await writeFile(path.join(knowledge,'sensitive.yaml'),'schema_version: 1\nkind: screen\nid: sensitive\nname: Sensitive\nelements: [{id: submit, description: Send form, locator: {by: test_id, value: submit}, sensitive: true}]\n');
-    const redactingWriter=testLearningWriter(store,{sensitivePaths:['/elements/0/sensitive']}),lookup=store.getYamlRecordNormalization.bind(store);let attemptedLookups=0;
+    await writeFile(path.join(knowledge,'invalid.yaml'),'schema_version: 1\nkind: screen\nid: invalid\nname: Invalid\nunknown: true\n');
+    const lookup=store.getYamlRecordNormalization.bind(store);let attemptedLookups=0;
     store.getYamlRecordNormalization=(fingerprint)=>{attemptedLookups++;return lookup(fingerprint);};
-    await assert.rejects(()=>reconcile(knowledge,store,redactingWriter),/Redacted knowledge document failed validation/);
-    assert.equal(attemptedLookups,0,'every document must pass redacted schema validation before cache reads begin');
+    await assert.rejects(()=>reconcile(knowledge,store,writer),/Knowledge document failed validation/);
+    assert.equal(attemptedLookups,0,'every document must pass strict schema validation before cache reads begin');
   }finally{store.close();await rm(root,{recursive:true,force:true});}
 });
 
-test('effective configured secret rotation changes the redaction fingerprint without storing secret values',async()=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),'umb-yaml-secret-policy-')),knowledge=path.join(root,'knowledge');await mkdir(knowledge);
-  await writeFile(path.join(knowledge,'home.yaml'),screen('home','Ordinary label'));
-  const store=new Store(path.join(root,'memory.sqlite'),'yaml-secret-policy');
-  try{
-    const first:string[]=[],firstWriter=testLearningWriter(store,{inputs:first,sensitiveValuesEnv:['MEMORY_SECRET'],env:{MEMORY_SECRET:'first-private-value'}});
-    await reconcile(knowledge,store,firstWriter);assert.equal(first.length,1);
-    const afterRotation:string[]=[],rotatedWriter=testLearningWriter(store,{inputs:afterRotation,sensitiveValuesEnv:['MEMORY_SECRET'],env:{MEMORY_SECRET:'second-private-value'}});
-    await reconcile(knowledge,store,rotatedWriter);assert.equal(afterRotation.length,1,'changing the effective redaction value invalidates a cached NLP result');
-    const persisted=JSON.stringify(store.db.prepare('SELECT * FROM yaml_record_fingerprints WHERE project_id=?').all('yaml-secret-policy'));
-    assert(!persisted.includes('first-private-value'));assert(!persisted.includes('second-private-value'));
-  }finally{store.close();await rm(root,{recursive:true,force:true});}
-});
 
 test('YAML preparation fingerprints and cached normalization are isolated by environment',async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'umb-yaml-env-')),knowledge=path.join(root,'knowledge'),filename=path.join(root,'memory.sqlite');await mkdir(knowledge);await writeFile(path.join(knowledge,'home.yaml'),screen('home','Home'));

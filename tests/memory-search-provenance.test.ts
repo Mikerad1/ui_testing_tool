@@ -25,12 +25,12 @@ test('search emits same-scope verified provenance with safe metadata only',async
     assert.equal(result.data.length,1);assert.equal(hit.provenance.status,'provenance_only');
     assert.deepEqual(hit.provenance.evidence.map((ref:any)=>ref.evidence_id),[proof.evidenceId]);
     const ref=hit.provenance.evidence[0];assert.equal(ref.run_id,proof.runId);assert.equal(ref.subject_node_id,proof.nodeId);
-    assert.equal(ref.run_status,'passed');assert.equal(ref.observed_count,7);assert.equal(ref.action_count,1);
-    const wire=JSON.stringify(hit);assert.equal(wire.includes('PRIVATE_ARTIFACT_REF'),false);assert.equal(wire.includes('PRIVATE_ACTION_TEXT'),false);assert.equal(wire.includes('metadata_json'),false);
+    assert.equal(ref.run_status,'passed');assert.equal(ref.metadata.observed_count,7);assert.equal(ref.metadata.actions.length,1);
+    const wire=JSON.stringify(hit);assert.equal(wire.includes('PRIVATE_ARTIFACT_REF'),true);assert.equal(wire.includes('PRIVATE_ACTION_TEXT'),true);assert.equal(wire.includes('metadata_json'),false);
     const external=new Database(path.join(root,'memory.sqlite'));
     const failedId='failed-proposal-evidence';external.prepare("INSERT INTO evidence(id,project_id,run_id,subject_node_id,kind,outcome,metadata_json,artifact_ref,created_at) VALUES(?,?,?,?,'assertion','failed','{}','proposal-secret','2020-01-01T00:00:00.000Z')").run(failedId,store.projectId,proof.runId,proof.nodeId);
     const observation='a'.repeat(64),hash='b'.repeat(64),now=new Date().toISOString();
-    external.prepare(`INSERT INTO memory_candidate_observations(id,project_id,environment,source_kind,source_key,source_revision_hash,pipeline_fingerprint,nlp_protocol_version,python_version,spacy_version,model_name,model_version,rules_version,patterns_schema_version,patterns_digest,redaction_policy_fingerprint,extraction_ready,redacted_source_text,entities_json,relations_json,links_json,status,supersedes_observation_id,created_at,updated_at) VALUES(?,?,?,'mcp_node','candidate',?,?,1,'','','','','',0,?,?,0,NULL,'[]','[]','[]','proposed',NULL,?,?)`).run(observation,store.projectId,store.memoryEnvironment,hash,'c'.repeat(64),'d'.repeat(64),'e'.repeat(64),now,now);
+    external.prepare(`INSERT INTO memory_candidate_observations(id,project_id,environment,source_kind,source_key,source_revision_hash,pipeline_fingerprint,nlp_protocol_version,python_version,spacy_version,model_name,model_version,rules_version,patterns_schema_version,patterns_digest,extraction_ready,source_text,entities_json,relations_json,links_json,status,supersedes_observation_id,created_at,updated_at) VALUES(?,?,?,'mcp_node','candidate',?,?,1,'','','','','',0,?,0,NULL,'[]','[]','[]','proposed',NULL,?,?)`).run(observation,store.projectId,store.memoryEnvironment,hash,'c'.repeat(64),'d'.repeat(64),now,now);
     external.prepare('INSERT INTO memory_candidate_evidence_refs(project_id,environment,observation_id,evidence_id,run_id,subject_node_id,created_at) VALUES(?,?,?,?,?,?,?)').run(store.projectId,store.memoryEnvironment,observation,failedId,proof.runId,proof.nodeId,now);external.close();
     const afterProposal=store.searchPage('provenance verified-safe',{mode:'prose'}).data[0] as any;
     assert.deepEqual(afterProposal.provenance.evidence.map((item:any)=>item.evidence_id),[proof.evidenceId],'candidate proposal references do not become search provenance');
@@ -66,7 +66,7 @@ test('YAML search provenance uses only the current source revision hash',async()
     storeLearningCommit.reconciliation(store,{sources:[{path:source,hash}],entities:[{type:'screen',key:'yaml-screen',name:'Current YAML provenance',attrs:withNlpMetadata({id:'yaml-screen',elements:[]},'ignored'),hash,source}],edges:[]} as any);
     const result=store.searchPage('yaml provenance',{mode:'prose',trustYamlSeeds:true}),hit=result.data.find((row:any)=>row.stable_key==='yaml-screen') as any;
     assert.equal(hit.provenance.source_kind,'yaml_document');assert.equal(hit.provenance.source_revision_hash,hash);assert.equal(hit.provenance.status,'source_provenance_only');
-    assert.equal(JSON.stringify(hit).includes(source),false);
+    assert.equal(JSON.stringify(hit).includes(source),true);
   }finally{store?.close();await rm(root,{recursive:true,force:true});}
 });
 

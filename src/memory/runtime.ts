@@ -4,7 +4,6 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
 import { NlpClient } from './nlp-client.js';
-import { createMemoryRedactor, type MemoryRedactor } from './redactor.js';
 import { LearningWriter, type NlpProcessor } from './learning-writer.js';
 import type { Store } from './store.js';
 
@@ -54,26 +53,23 @@ export function resolveNlpRuntime(config: Config, moduleUrl = import.meta.url, v
 function createWriter(
   store: Store,
   config: Config,
-  options: { env?: NodeJS.ProcessEnv; nlp?: NlpProcessor; patternsFile?: string; analysisOnly?: boolean } = {},
+  options: { nlp?: NlpProcessor; patternsFile?: string; analysisOnly?: boolean } = {},
 ): LearningWriter {
   const writesEnabled = persistentLearningWritesEnabled(config);
-  let redactor: MemoryRedactor | undefined;
-  try { redactor = createMemoryRedactor(config.memory, options.env ?? process.env); } catch { redactor = undefined; }
-
   let nlp = (writesEnabled || options.analysisOnly) ? options.nlp : undefined;
   if ((writesEnabled || options.analysisOnly) && !nlp) {
     const runtime = resolveNlpRuntime(config, import.meta.url, options.patternsFile);
     if (runtime) try { nlp = new NlpClient(runtime); } catch { nlp = undefined; }
   }
-  return new LearningWriter(store, nlp, redactor, writesEnabled, Boolean(options.analysisOnly), MEMORY_BACKFILL_ENABLED);
+  return new LearningWriter(store, nlp, writesEnabled, Boolean(options.analysisOnly), MEMORY_BACKFILL_ENABLED);
 }
 
-export function createLearningWriter(store:Store,config:Config,options:{env?:NodeJS.ProcessEnv;nlp?:NlpProcessor;patternsFile?:string}={}):LearningWriter{
+export function createLearningWriter(store:Store,config:Config,options:{nlp?:NlpProcessor;patternsFile?:string}={}):LearningWriter{
   return createWriter(store,config,options);
 }
 
 /** No-Store analysis surface used only by read-only maintenance previews. */
-export async function createMemoryPreviewAnalyzer(config:Config,projectRoot:string,options:{env?:NodeJS.ProcessEnv;nlp?:NlpProcessor}={}){
+export async function createMemoryPreviewAnalyzer(config:Config,projectRoot:string,options:{nlp?:NlpProcessor}={}){
   const patternsFile=config.memory.patterns_file?await resolveConfiguredPatternsFile(projectRoot,config.memory.patterns_file):undefined;
   const writer=createWriter(undefined as unknown as Store,config,{...options,patternsFile,analysisOnly:true});
   return Object.freeze({

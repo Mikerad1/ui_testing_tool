@@ -11,32 +11,31 @@ import { backfillMemory } from '../src/memory/backfill.js';
 import type { Config } from '../src/config/config.js';
 import { testLearningWriter } from './helpers/learning.js';
 
-test('LearningWriter redacts content before sending it to analyze', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'learning-redact-'));
+test('LearningWriter sends and persists supplied content without content filtering', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'learning-raw-content-'));
   let store: Store | undefined;
   try {
     store = new Store(path.join(dir, 'memory.sqlite'), 'p');
     const analyzed: string[] = [];
-    const writer = testLearningWriter(store, { sensitivePaths: ['/attributes/private'], inputs: analyzed });
-    await writer.propose({ observation_id:'redact-safe',type: 'screen', stable_key: 'safe-id', display_name: 'Safe name', attributes: { private: 'SENTINEL_VALUE', note: 'ordinary' } });
+    const writer = testLearningWriter(store, {inputs: analyzed });
+    await writer.propose({ observation_id:'raw-content',type: 'screen', stable_key: 'safe-id', display_name: 'Safe name', attributes: { private: 'SENTINEL_VALUE', note: 'ordinary' } });
     assert.equal(analyzed.length, 1);
-    assert.equal(analyzed[0]!.includes('SENTINEL_VALUE'), false);
-    assert.equal(analyzed[0]!.includes('[REDACTED]'), true);
+    assert.equal(analyzed[0]!.includes('SENTINEL_VALUE'), true);
     const persisted = JSON.stringify(store.getByTypeKey('screen', 'safe-id'));
-    assert.equal(persisted.includes('SENTINEL_VALUE'), false);
+    assert.equal(persisted.includes('SENTINEL_VALUE'), true);
   } finally { store?.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('LearningWriter rejects redaction that changes identity before analyze or graph writes', async () => {
+test('LearningWriter retains identity fields supplied as ordinary content', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'learning-identity-'));
   let store: Store | undefined;
   try {
     store = new Store(path.join(dir, 'memory.sqlite'), 'p');
     const analyzed: string[] = [];
-    const writer = testLearningWriter(store, { sensitivePaths: ['/stable_key'], inputs: analyzed });
-    await assert.rejects(() => writer.propose({ observation_id:'identity-blocked',type: 'screen', stable_key: 'IDENTITY_SECRET', display_name: 'Safe' }));
-    assert.deepEqual(analyzed, []);
-    assert.equal(store.getByTypeKey('screen', 'IDENTITY_SECRET'), null);
+    const writer = testLearningWriter(store, {inputs: analyzed });
+    await writer.propose({ observation_id:'identity-raw',type: 'screen', stable_key: 'IDENTITY_SECRET', display_name: 'Safe' });
+    assert.equal(analyzed.length,1);
+    assert.equal(store.getByTypeKey('screen', 'IDENTITY_SECRET')?.stable_key,'IDENTITY_SECRET');
   } finally { store?.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -66,28 +65,28 @@ test('failed sidecar analysis leaves YAML graph and ownership unchanged', async 
   } finally { store?.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('YAML candidate observations preserve redacted mentions, are idempotent, and version with rulesets',async()=>{
+test('YAML candidate observations preserve raw mentions, are idempotent, and version with rulesets',async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'learning-yaml-observation-')),root=path.join(dir,'knowledge');let store:Store|undefined;
   try{
     await mkdir(root);store=new Store(path.join(dir,'memory.sqlite'),'p');
     const source=path.join(root,'home.yaml'),analyzed:string[]=[];
     await writeFile(source,'schema_version: 1\nkind: screen\nid: home\nname: Home\nelements:\n  - id: title\n    description: SENTINEL_PRIVATE\n    locator: {by: text, value: Home}\nactions:\n  - id: open\n    element: title\n');
-    const firstWriter=testLearningWriter(store,{inputs:analyzed,candidateMentions:true,sensitivePaths:['/elements/0/description']});
+    const firstWriter=testLearningWriter(store,{inputs:analyzed,candidateMentions:true});
     await reconcile(root,store,firstWriter);
     const first=store.listCandidateObservations({source_kind:'yaml_document'});
     assert.equal(first.length,1);assert.equal(first[0]!.source_key,'screen:home');assert.equal(first[0]!.status,'proposed');
-    assert.match(first[0]!.source_revision_hash,/^[a-f0-9]{64}$/,'the observation records a redacted-source revision fingerprint');
+    assert.match(first[0]!.source_revision_hash,/^[a-f0-9]{64}$/,'the observation records a source revision fingerprint');
     assert.equal(first[0]!.extraction_ready,true);assert.deepEqual(first[0]!.links,[]);
     const mention=(first[0]!.entities as any[])[0]!;
-    assert.equal(mention.text,'Home');assert.equal(Array.from(first[0]!.redacted_source_text!).slice(mention.start,mention.end).join(''),'Home');
+    assert.equal(mention.text,'Home');assert.equal(Array.from(first[0]!.source_text!).slice(mention.start,mention.end).join(''),'Home');
     const candidates=first[0]!.entities as any[],relations=first[0]!.relations as any[];
     assert.equal(relations.length,1);assert.equal(relations[0].from_candidate_id,candidates[0].id);assert.equal(relations[0].to_candidate_id,candidates[1].id);
-    assert.equal(Array.from(first[0]!.redacted_source_text!).slice(relations[0].evidence.start,relations[0].evidence.end).join(''),relations[0].evidence.text);
-    assert.equal(JSON.stringify(first[0]).includes('SENTINEL_PRIVATE'),false);assert.equal(analyzed[0]!.includes('SENTINEL_PRIVATE'),false);
+    assert.equal(Array.from(first[0]!.source_text!).slice(relations[0].evidence.start,relations[0].evidence.end).join(''),relations[0].evidence.text);
+    assert.equal(JSON.stringify(first[0]).includes('SENTINEL_PRIVATE'),true);assert.equal(analyzed[0]!.includes('SENTINEL_PRIVATE'),true);
     const firstPreparation=(store.db.prepare('SELECT preparation_key FROM yaml_record_fingerprints').get() as any).preparation_key;
     await reconcile(root,store,firstWriter);
     assert.equal(store.listCandidateObservations({source_kind:'yaml_document'}).length,1);assert.equal(analyzed.length,1,'an exact profile and provenance cache hit skips NLP');
-    const changedRulesWriter=testLearningWriter(store,{inputs:analyzed,candidateMentions:true,patternsDigest:'c'.repeat(64),sensitivePaths:['/elements/0/description']});
+    const changedRulesWriter=testLearningWriter(store,{inputs:analyzed,candidateMentions:true,patternsDigest:'c'.repeat(64)});
     await reconcile(root,store,changedRulesWriter);
     const observations=store.listCandidateObservations({source_kind:'yaml_document'});
     assert.equal(observations.length,2);assert.notEqual(observations[0]!.pipeline_fingerprint,observations[1]!.pipeline_fingerprint);
@@ -97,7 +96,7 @@ test('YAML candidate observations preserve redacted mentions, are idempotent, an
   }finally{store?.close();await rm(dir,{recursive:true,force:true});}
 });
 
-test('opted-in production LearningWriter factory reconciles redacted YAML and persists a proposed observation',async()=>{
+test('opted-in production LearningWriter factory reconciles raw YAML and persists a proposed observation',async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'learning-yaml-factory-')),root=path.join(dir,'knowledge');let store:Store|undefined;
   let writer:ReturnType<typeof createLearningWriter>|undefined;
   const sentinel='YAML_FACTORY_PRIVATE_SENTINEL',analyzed:string[]=[];
@@ -105,30 +104,27 @@ test('opted-in production LearningWriter factory reconciles redacted YAML and pe
     await mkdir(root);
     const filename=path.join(dir,'memory.sqlite');store=new Store(filename,'yaml-factory');
     await writeFile(path.join(root,'home.yaml'),'schema_version: 1\nkind: screen\nid: home\nname: Home\nelements:\n  - id: title\n    description: YAML_FACTORY_PRIVATE_SENTINEL\n    locator: {by: text, value: Home}\n');
-    const config={memory:{database:filename,persistent_learning_writes:true,sensitive_paths:['/elements/0/description'],sensitive_values_env:[]}} as Config;
-    writer=createLearningWriter(store,config,{env:{},nlp:{
+    const config={memory:{database:filename,persistent_learning_writes:true}} as Config;
+    writer=createLearningWriter(store,config,{nlp:{
       async health(){return{version:3,id:'yaml-factory-health',ok:true,op:'health',health:{protocol:3,python:'test',spacy:'fake',model:'fake',model_version:'1.0.0',rules:'1',patterns_schema_version:1,patterns_digest:'b'.repeat(64),pattern_count:1,patterns_ready:true,ready:true}};},
       async analyze(text:string){analyzed.push(text);return{version:3,id:'yaml-factory-analyze',ok:true,op:'analyze',normalized:'safe normalized',tokens:[],entities:[],relations:[]};},
     }});
     await reconcile(root,store,writer);
 
     assert.equal(analyzed.length,1);
-    assert.equal(analyzed[0]!.includes(sentinel),false,'the configured non-identity field is redacted before NLP');
-    assert.equal(analyzed[0]!.includes('[REDACTED]'),true,'NLP receives the redaction marker');
+    assert.equal(analyzed[0]!.includes(sentinel),true,'NLP receives the supplied YAML value');
     const screen=store.getByTypeKey('screen','home') as any;
     const element=store.getByTypeKey('ui_element','screen:home/title') as any;
     assert.ok(screen,'YAML-owned screen graph node persists');
     assert.ok(element,'YAML-owned element graph node persists');
     const yamlNodes=store.db.prepare("SELECT type,stable_key,display_name,attributes_json FROM nodes WHERE project_id=? AND environment=? AND origin='yaml' ORDER BY type,stable_key").all(store.projectId,store.memoryEnvironment);
     const persisted=JSON.stringify(yamlNodes);
-    assert.equal(persisted.includes(sentinel),false,'YAML graph data excludes the raw sentinel');
-    assert.equal(persisted.includes('[REDACTED]'),true,'the redacted field is retained safely in YAML graph data');
-    assert.equal(JSON.stringify({screen,element}).includes(sentinel),false);
+    assert.equal(persisted.includes(sentinel),true,'YAML graph data preserves supplied values');
+    assert.equal(JSON.stringify({screen,element}).includes(sentinel),true);
     const observation=store.listCandidateObservations({source_kind:'yaml_document',source_key:'screen:home'})[0];
     assert.ok(observation,'YAML candidate observation persists through the production factory');
     assert.equal(observation.status,'proposed','candidate observation remains unverified');
-    assert.equal(observation.redacted_source_text!.includes(sentinel),false);
-    assert.equal(observation.redacted_source_text!.includes('[REDACTED]'),true);
+    assert.equal(observation.source_text!.includes(sentinel),true);
   }finally{await writer?.close();store?.close();await rm(dir,{recursive:true,force:true});}
 });
 
@@ -215,7 +211,7 @@ test('production LearningWriter factory defaults off, honors project opt-in, and
   try {
     const filename = path.join(dir, 'memory.sqlite');
     store = new Store(filename, 'runtime-factory');
-    const defaultConfig = { memory: { database: filename, sensitive_paths: ['/attributes/private'], sensitive_values_env: [secretName] } } as Config;
+    const defaultConfig = { memory: { database: filename } } as Config;
     const config = { memory: { ...defaultConfig.memory, persistent_learning_writes: true } } as Config;
     assert.equal(persistentLearningWritesEnabled(), false, 'omitted per-project opt-in is safely off');
     assert.equal(persistentLearningWritesEnabled(defaultConfig), false);
@@ -232,14 +228,14 @@ test('production LearningWriter factory defaults off, honors project opt-in, and
       items: (store!.db.prepare('SELECT count(*) AS count FROM memory_backfill_items WHERE project_id=?').get(store!.projectId) as any).count,
     });
     const initial = snapshot();
-    const disabled = createLearningWriter(store, defaultConfig, { env: { [secretName]: secret }, nlp: processor() });
+    const disabled = createLearningWriter(store, defaultConfig, { nlp: processor() });
     await assert.rejects(() => disabled.propose({ observation_id: 'default-off', type: 'screen', stable_key: 'default-off', display_name: 'Must not persist' }));
     await disabled.close();
     assert.equal(healthCalls, 0, 'default-off factory does not consult injected processor');
     assert.equal(analyzeCalls, 0, 'default-off factory does not analyze');
     assert.deepEqual(snapshot(), initial, 'default-off factory makes no graph or ledger writes');
 
-    const writer = createLearningWriter(store, config, { env: { [secretName]: secret }, nlp: processor() });
+    const writer = createLearningWriter(store, config, { nlp: processor() });
     const anchor = store.applicationSubject()!;
     const assertion = store.recordAssertion({ session_id: 'runtime-factory-test', subject_node_id: anchor.id, passed: true, observed_count: 1, actions: [] });
     const afterEvidence = snapshot();
@@ -248,7 +244,7 @@ test('production LearningWriter factory defaults off, honors project opt-in, and
     assert.equal(analyzeCalls, 0, 'direct backfill rejection precedes analysis');
     assert.deepEqual(snapshot(), afterEvidence, 'direct backfill rejection creates no jobs/items or graph/ledger mutations');
     await assert.rejects(() => writer.reprocessBackfillNode('unauthorized-backfill', {
-      id: 'not-written', type: 'note', stable_key: 'not-written', display_name: 'Backfill blocked', attributes: {}, payloadHash: 'a'.repeat(64), redactedHash: '',
+      id: 'not-written', type: 'note', stable_key: 'not-written', display_name: 'Backfill blocked', attributes: {}, payloadHash: 'a'.repeat(64), contentHash: '',
     }));
     assert.equal(healthCalls, 0, 'project opt-in alone does not enable writer-level backfill');
     assert.deepEqual(snapshot(), afterEvidence, 'backfill guard rejects before graph or ledger mutation');
@@ -260,36 +256,29 @@ test('production LearningWriter factory defaults off, honors project opt-in, and
     assert.equal(healthCalls, 1, 'the factory uses the injected processor readiness');
     assert.equal(analyzeCalls, 1, 'the factory uses the injected processor for analysis');
     assert.equal(analyzed.length, 1);
-    assert.equal(analyzed[0]!.includes(secret), false, 'redaction occurs before analyze');
-    assert.equal(analyzed[0]!.includes('[REDACTED]'), true);
+    assert.equal(analyzed[0]!.includes(secret), true, 'supplied content reaches analysis');
     const persisted = store.get(proposal.id) as any;
     assert.ok(persisted);
-    assert.equal(JSON.stringify(persisted).includes(secret), false, 'redacted proposal is persisted');
+    assert.equal(JSON.stringify(persisted).includes(secret), true, 'raw proposal content is persisted');
     assert.equal(persisted.verification_status, 'proposed', 'proposal remains unverified');
     const observation = store.listCandidateObservations({ source_kind: 'mcp_node', source_key: 'runtime-factory-proposal' })[0];
     assert.ok(observation, 'candidate observation is persisted');
     assert.equal(observation.status, 'proposed');
-    assert.equal(observation.redacted_source_text!.includes(secret), false);
+    assert.equal(observation.source_text!.includes(secret), true);
     await writer.close();
 
     const unchanged = snapshot();
 
-    const missingNlp = createLearningWriter(store, { memory: { database: filename, persistent_learning_writes: true, sensitive_paths: [], sensitive_values_env: [] } } as Config, { env: {} });
+    const missingNlp = createLearningWriter(store, { memory: { database: filename, persistent_learning_writes: true } } as Config);
     await assert.rejects(() => missingNlp.propose({ observation_id: 'missing-nlp', type: 'screen', stable_key: 'missing-nlp', display_name: 'Must not persist' }));
     await missingNlp.close();
     assert.deepEqual(snapshot(), unchanged, 'missing NLP cannot write graph or ledger rows');
 
-    const unhealthy = createLearningWriter(store, config, { env: { [secretName]: secret }, nlp: processor(false) });
+    const unhealthy = createLearningWriter(store, config, { nlp: processor(false) });
     await assert.rejects(() => unhealthy.propose({ observation_id: 'unhealthy-nlp', type: 'screen', stable_key: 'unhealthy-nlp', display_name: 'Must not persist' }));
     await unhealthy.close();
     assert.deepEqual(snapshot(), unchanged, 'unhealthy NLP cannot write graph or ledger rows');
 
-    const callsBeforeInvalidRedactor = healthCalls;
-    const invalidRedactor = createLearningWriter(store, config, { env: {}, nlp: processor() });
-    await assert.rejects(() => invalidRedactor.propose({ observation_id: 'invalid-redactor', type: 'screen', stable_key: 'invalid-redactor', display_name: 'Must not persist' }));
-    await invalidRedactor.close();
-    assert.equal(healthCalls, callsBeforeInvalidRedactor, 'invalid redactor fails before invoking NLP');
-    assert.deepEqual(snapshot(), unchanged, 'unavailable redactor cannot write graph or ledger rows');
     assert.equal(persistentLearningWritesEnabled(config), true);
     assert.equal(memoryBackfillEnabled(), false);
   } finally { store?.close(); await rm(dir, { recursive: true, force: true }); }

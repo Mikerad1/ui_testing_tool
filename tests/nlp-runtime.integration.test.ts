@@ -4,14 +4,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { NlpClient } from '../src/memory/nlp-client.js';
-import { createMemoryRedactor } from '../src/memory/redactor.js';
 import { Store } from '../src/memory/store.js';
 import { createLearningWriter, memoryBackfillEnabled, persistentLearningWritesEnabled } from '../src/memory/runtime.js';
 import type { Config } from '../src/config/config.js';
 
 const sidecarExecutable = process.env.UMB_TEST_SIDECAR_EXECUTABLE;
 
-test('extracted sidecar integration: production writer factory redacts and persists a real NLP proposal', { skip: !sidecarExecutable }, async () => {
+test('extracted sidecar integration: production writer factory analyzes and persists supplied content', { skip: !sidecarExecutable }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-sidecar-integration-'));
   const secretName = 'UMB_C2_TEST_SECRET';
   const secret = `C2_SECRET_${Math.random().toString(36).slice(2)}`;
@@ -24,9 +23,8 @@ test('extracted sidecar integration: production writer factory redacts and persi
     assert.equal(memoryBackfillEnabled(), false, 'bulk backfill remains disabled');
     store = new Store(path.join(root, 'memory.sqlite'), 'sidecar-integration');
     client = new NlpClient({ executable: path.resolve(sidecarExecutable!), args: [] });
-    const config = { memory: { database: path.join(root, 'memory.sqlite'), persistent_learning_writes: true, sensitive_paths: [], sensitive_values_env: [secretName] } } as Config;
+    const config = { memory: { database: path.join(root, 'memory.sqlite'), persistent_learning_writes: true } } as Config;
     assert.equal(persistentLearningWritesEnabled(config), true, 'the project explicitly opts in');
-    const redactor = createMemoryRedactor(config.memory, process.env);
     const sentToSidecar: string[] = [];
     const realNlp = {
       health: () => client!.health(),
@@ -34,7 +32,7 @@ test('extracted sidecar integration: production writer factory redacts and persi
       shutdown: () => client!.shutdown(),
     };
     // Use the enabled production factory while injecting a proxy around the real pinned sidecar.
-    writer = createLearningWriter(store, config, { env: process.env, nlp: realNlp });
+    writer = createLearningWriter(store, config, { nlp: realNlp });
     const health = await client.health();
     assert.equal(health.health.ready, true);
     assert.equal(health.health.python, '3.13.16');
@@ -50,7 +48,7 @@ test('extracted sidecar integration: production writer factory redacts and persi
     assert.ok(inflected.normalized.includes('button'), 'normalization lemmatizes buttons');
     assert.ok(!inflected.normalized.includes('offers'));
     assert.ok(!inflected.normalized.includes('buttons'));
-    const extractionInput = redactor.redactText(`🌞 checkout page has submit button. ${secret}`);
+    const extractionInput = `🌞 checkout page has submit button. ${secret}`;
     const extraction = await client.analyze(extractionInput);
     assert.deepEqual(extraction.entities.map(entity => [entity.label, entity.text]), [
       ['PAGE', 'checkout page'], ['ACTION', 'submit button'],
@@ -62,7 +60,7 @@ test('extracted sidecar integration: production writer factory redacts and persi
     assert.deepEqual(extraction.relations.map(relation => relation.type), ['HAS_ACTION']);
     const evidence = extraction.relations[0]!.evidence;
     assert.equal(Array.from(extractionInput).slice(evidence.start, evidence.end).join(''), 'has');
-    assert.equal(JSON.stringify(extraction).includes(secret), false, 'raw sensitive sentinel is absent from protocol output');
+    assert.equal(JSON.stringify(extraction).includes(secret), true, 'analysis output retains supplied content');
     const subject = store.applicationSubject()!;
     const assertion = store.recordAssertion({ session_id: 'real-nlp-factory', subject_node_id: subject.id, passed: true, observed_count: 1, actions: [] });
     const proposal = await writer.propose({
@@ -70,18 +68,18 @@ test('extracted sidecar integration: production writer factory redacts and persi
       evidence_refs: [{ evidence_id: (assertion.evidence as any).id, run_id: assertion.id, subject_node_id: subject.id }],
     }) as { id: string };
     assert.equal(sentToSidecar.length, 1);
-    assert.equal(sentToSidecar[0]!.includes(secret), false, 'redaction sentinel never reaches sidecar input');
+    assert.equal(sentToSidecar[0]!.includes(secret), true, 'supplied content reaches sidecar input');
     const row = store.db.prepare('SELECT display_name, attributes_json FROM nodes WHERE id=?').get(proposal.id) as { display_name: string; attributes_json: string };
     assert.ok(row);
-    assert.equal(`${row.display_name}${row.attributes_json}`.includes(secret), false, 'sentinel is absent from persisted node data');
+    assert.equal(`${row.display_name}${row.attributes_json}`.includes(secret), true, 'supplied content is persisted');
     assert.equal((store.get(proposal.id) as any).verification_status, 'proposed', 'real-sidecar proposal remains unverified');
     const observation = store.listCandidateObservations({ source_kind: 'mcp_node', source_key: 'auto-proposal-0' })[0]!;
     assert.equal(observation.status, 'proposed');
-    assert.equal(observation.redacted_source_text!.includes(secret), false);
+    assert.equal(observation.source_text!.includes(secret), true);
     const attrs = JSON.parse(row.attributes_json) as Record<string, unknown>;
     const metadata = attrs.__umb_memory_nlp as { normalized: string };
     assert.ok(metadata && metadata.normalized.length > 0, 'NLP metadata was persisted');
-    assert.equal(metadata.normalized.includes(secret), false);
+    assert.equal(metadata.normalized.includes(secret), true);
     assert.equal(persistentLearningWritesEnabled(config), true);
     assert.equal(memoryBackfillEnabled(), false);
 
@@ -91,7 +89,7 @@ test('extracted sidecar integration: production writer factory redacts and persi
       edges: (store.db.prepare('SELECT count(*) AS count FROM edges WHERE project_id=?').get(store.projectId) as { count: number }).count,
       observations: store.listCandidateObservations().length,
     };
-    const failing = createLearningWriter(store, config, { env: process.env, nlp: {
+    const failing = createLearningWriter(store, config, { nlp: {
       health: async () => ({ version: 3, id: 'failed', ok: true, op: 'health', health: { protocol: 3, python: '3', spacy: '3', model: 'en_core_web_sm', model_version: '3.8.0', rules: '1', patterns_schema_version: 1, patterns_digest: 'b'.repeat(64), pattern_count: 1, patterns_ready: true, ready: false } }),
       analyze: async () => { throw new Error('not reached'); },
     } });
@@ -106,7 +104,7 @@ test('extracted sidecar integration: production writer factory redacts and persi
     const missingModelExecutable = process.env.UMB_TEST_MISSING_MODEL_EXECUTABLE;
     if (missingModelExecutable) {
       const missingClient = new NlpClient({ executable: path.resolve(missingModelExecutable), args: [] });
-      const missingWriter = createLearningWriter(store, config, { env: process.env, nlp: missingClient });
+      const missingWriter = createLearningWriter(store, config, { nlp: missingClient });
       const missingBefore = {
         nodes: (store.db.prepare('SELECT count(*) AS count FROM nodes WHERE project_id=?').get(store.projectId) as { count: number }).count,
         edges: (store.db.prepare('SELECT count(*) AS count FROM edges WHERE project_id=?').get(store.projectId) as { count: number }).count,

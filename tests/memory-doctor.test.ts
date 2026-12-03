@@ -143,7 +143,7 @@ test('empty rules distinguish healthy normalization from unavailable extraction'
   assert.match(patterns?.remediation ?? '', /Configure memory\.patterns_file with project rules/);
 });
 
-test('not-ready and unavailable sidecars fail with sanitized diagnostics and close clients', async () => {
+test('not-ready and unavailable sidecars fail with full diagnostics and close clients', async () => {
   const root = await tempDir();
   const notReadyHealth = { ...readyHealth, health: { ...readyHealth.health, spacy: 'unavailable', model_version: 'unavailable', ready: false } };
   const notReady = overrides(configFor(root), async () => notReadyHealth);
@@ -157,7 +157,7 @@ test('not-ready and unavailable sidecars fail with sanitized diagnostics and clo
   assert.equal(unavailableResult.checks.find(item => item.id === 'memory-doctor.nlp-rules-version')?.status, 'warning');
   assert.match(unavailableResult.checks.find(item => item.id === 'memory-doctor.pattern-loading')?.message ?? '', /sidecar health is unavailable/);
   assert.doesNotMatch(unavailableResult.checks.find(item => item.id === 'memory-doctor.pattern-loading')?.message ?? '', /no NLP runtime/);
-  assert.doesNotMatch(JSON.stringify(unavailableResult), /secret stderr\/request/);
+  assert.match(JSON.stringify(unavailableResult), /secret stderr\/request/);
   assert.equal(unavailable.wasClosed(), true);
 });
 

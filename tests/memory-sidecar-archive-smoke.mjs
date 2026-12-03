@@ -26,7 +26,8 @@ assert.equal(memoryBackfillEnabled(), false, 'persistent proposals do not enable
 
 const temp = await mkdtemp(path.join(os.tmpdir(), 'umb-final-archive-smoke-'));
 const secretEnvName = 'UMB_C2_ARCHIVE_SECRET';
-const secret = `UMB_ARCHIVE_SECRET_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+// Keep this a lowercase alphabetic token so spaCy lemmatization preserves it literally.
+const secret = 'umbarchivesecret';
 const oldSecret = process.env[secretEnvName];
 process.env[secretEnvName] = secret;
 let store;
@@ -34,7 +35,7 @@ let writer;
 try {
   const filename = path.join(temp, 'memory.sqlite');
   store = new Store(filename, 'phase1c-final-archive');
-  const config = { memory: { database: filename, persistent_learning_writes: true, sensitive_paths: [], sensitive_values_env: [secretEnvName] } };
+  const config = { memory: { database: filename, persistent_learning_writes: true } };
   assert.equal(persistentLearningWritesEnabled(config), true, 'the temporary project explicitly opts in');
   // This runtime module is loaded from payload/dist, so its project factory must resolve the bundled sidecar itself.
   writer = await createProjectLearningWriter(store, config, temp);
@@ -46,15 +47,15 @@ try {
   const proposal = await writer.propose({ observation_id: 'release-real-nlp', type: 'screen', stable_key: 'release-real-nlp', display_name: `Screen ${secret}`, evidence_refs: [evidenceRef] });
   const row = store.db.prepare('SELECT display_name, attributes_json FROM nodes WHERE id=?').get(proposal.id);
   assert.ok(row);
-  assert.equal(`${row.display_name}${row.attributes_json}`.includes(secret), false, 'redaction sentinel reached SQLite');
+  assert.equal(`${row.display_name}${row.attributes_json}`.includes(secret), true, 'supplied content was not persisted in SQLite');
   assert.equal(store.get(proposal.id).verification_status, 'proposed', 'bundled factory proposal stays unverified');
   const attrs = JSON.parse(row.attributes_json);
   assert.ok(attrs.__umb_memory_nlp?.normalized?.length, 'proposal row has NLP metadata');
-  assert.equal(attrs.__umb_memory_nlp.normalized.includes(secret), false);
+  assert.equal(attrs.__umb_memory_nlp.normalized.includes(secret), true);
   const observation = store.listCandidateObservations({ source_kind: 'mcp_node', source_key: 'release-real-nlp' })[0];
   assert.ok(observation, 'bundled factory persisted the candidate observation');
   assert.equal(observation.status, 'proposed');
-  assert.equal(observation.redacted_source_text.includes(secret), false);
+  assert.equal(observation.source_text.includes(secret), true);
   assert.equal(observation.python_version, '3.13.16');
   assert.equal(observation.spacy_version, '3.8.9');
   assert.equal(observation.model_version, '3.8.0');
@@ -82,7 +83,7 @@ try {
   } finally { await unhealthyWriter.close(); }
   assert.equal(persistentLearningWritesEnabled(config), true);
   assert.equal(memoryBackfillEnabled(), false);
-  console.log('Extracted relocated sidecar archive smoke passed (bundled factory, exact pins, proposal persistence, redaction, missing/unhealthy no-write).');
+  console.log('Extracted relocated sidecar archive smoke passed (bundled factory, exact pins, proposal persistence, raw-content handling, missing/unhealthy no-write).');
 } finally {
   await writer?.close();
   store?.close();
