@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer,type Server} from 'node:http';
 import {once} from 'node:events';
-import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -11,6 +11,8 @@ import {Store} from '../src/memory/store.js';
 import {BrowserController} from '../src/browser/controller.js';
 import {serve,type ServeProject} from '../src/mcp/server.js';
 import type {Config} from '../src/config/config.js';
+import {reconcile} from '../src/knowledge/reconcile.js';
+import {testWriter} from './helpers/learning.js';
 
 async function listen(server:Server){server.listen(0,'127.0.0.1');await once(server,'listening');return(server.address() as any).port as number;}
 async function close(server:Server){if(server.listening)await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
@@ -22,8 +24,13 @@ test('multi-project MCP sessions select projects, isolate browser state, enforce
  let stop:(()=>Promise<void>)|undefined;const clients:Array<{client:Client;transport:StreamableHTTPClientTransport;sessionId?:string}>=[];let storeA:Store|undefined,storeB:Store|undefined;let tokenEnv=`UMB_MULTI_TEST_TOKEN_${process.pid}_${Date.now()}`;const priorToken=process.env[tokenEnv];const mcpProbe=createServer();let appAPort=0,appBPort=0,mcpPort=0;
  try{
   appAPort=await listen(appA);appBPort=await listen(appB);mcpPort=await listen(mcpProbe);await close(mcpProbe);process.env[tokenEnv]=`multi-${Date.now()}`;
-  const configA=fixtureConfig('project-a',projectA,appAPort,mcpPort,tokenEnv),configB=fixtureConfig('project-b',projectB,appBPort,mcpPort,tokenEnv);
+  const configA=fixtureConfig('project-a',projectA,appAPort,mcpPort,tokenEnv),configB=fixtureConfig('project-b',projectB,appBPort,mcpPort,tokenEnv);configA.coordination={path:'coordination.yaml'};
   await mkdir(path.dirname(configA.memory.database),{recursive:true});await mkdir(path.dirname(configB.memory.database),{recursive:true});storeA=new Store(configA.memory.database,'project-a');storeB=new Store(configB.memory.database,'project-b');
+  await writeFile(path.join(projectA,'coordination.yaml'),`version: 1\nresources: [home-data, details-data]\nscreens:\n  home: {uses: [{resource: home-data, mode: exclusive}]}\n  details: {uses: [{resource: details-data, mode: exclusive}]}\nscopes:\n  home-work: {screens: [home]}\n  details-work: {screens: [details]}\n`);
+  await writeFile(path.join(projectA,'knowledge','application.yaml'),`schema_version: 1\nkind: application\nid: app\nname: Project A\nbase_url: http://127.0.0.1:${appAPort}\nroute_patterns: [{screen: home, path: /}, {screen: details, path: /details}]\n`);
+  await writeFile(path.join(projectA,'knowledge','home.yaml'),`schema_version: 1\nkind: screen\nid: home\nname: Home\nroute: /\nelements: [{id: value, locator: {by: css, value: '#value'}}]\n`);
+  await writeFile(path.join(projectA,'knowledge','details.yaml'),`schema_version: 1\nkind: screen\nid: details\nname: Details\nroute: /details\nelements: [{id: value, locator: {by: css, value: '#value'}}]\n`);
+  await reconcile(configA.knowledge.path,storeA,testWriter(storeA));
   const projects:ServeProject[]=[{config:configA,store:storeA,projectRoot:projectA,knowledgeRoot:path.join(projectA,'knowledge'),createBrowser:()=>new BrowserController(configA,projectA)},{config:configB,store:storeB,projectRoot:projectB,knowledgeRoot:path.join(projectB,'knowledge'),createBrowser:()=>new BrowserController(configB,projectB)}];
   stop=await serve(configA,storeA,new BrowserController(configA,projectA),{projects,maxBrowserContexts:2,idleTimeoutMs:30000});
   const base=`http://127.0.0.1:${mcpPort}/mcp`,connect=async(name:string)=>{let sessionId:string|undefined;const transport=new StreamableHTTPClientTransport(new URL(base),{requestInit:{headers:{authorization:`Bearer ${process.env[tokenEnv]}`}},fetch:async(input,init)=>{const response=await fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}});sessionId=response.headers.get('mcp-session-id')??sessionId;return response;}});const client=new Client({name,version:'1'});await client.connect(transport);const entry:{client:Client;transport:StreamableHTTPClientTransport;sessionId?:string}={client,transport,sessionId};clients.push(entry);return entry;};
@@ -31,14 +38,21 @@ test('multi-project MCP sessions select projects, isolate browser state, enforce
   const listed=await first.client.callTool({name:'project_list',arguments:{}}) as any;assert.deepEqual(listed.structuredContent.data.map((item:any)=>item.project_id),['project-a','project-b']);
   const unselected=await first.client.callTool({name:'memory_stats',arguments:{}}) as any;assert.equal(unselected.structuredContent.error.code,'project_selection_required');assert.equal(unselected.structuredContent.project_id,null);
   const firstSelected=await first.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(firstSelected.structuredContent.data.project_id,'project-a');
-  const secondSelected=await second.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(secondSelected.structuredContent.data.browser_ready,true);
+  const secondSelected=await second.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(firstSelected.structuredContent.data.browser_ready,false);assert.equal(secondSelected.structuredContent.data.browser_ready,false,'project selection creates a fresh, not-yet-navigated context');
   const denied=await third.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(denied.structuredContent.error.code,'capacity_exceeded');
+  const coordination=await first.client.callTool({name:'coordination_list',arguments:{}}) as any;assert.equal(coordination.structuredContent.data.parallel_scopes,true);assert.deepEqual(coordination.structuredContent.data.scopes.map((scope:any)=>scope.scope),['details-work','home-work']);
+  const homeLease=await first.client.callTool({name:'coordination_acquire',arguments:{scope:'home-work'}}) as any;assert.equal(homeLease.structuredContent.ok,true);assert.equal(homeLease.structuredContent.data.project_wide,false);
+  const detailsLease=await second.client.callTool({name:'coordination_acquire',arguments:{scope:'details-work'}}) as any;assert.equal(detailsLease.structuredContent.ok,true);assert.equal(detailsLease.structuredContent.data.project_wide,false,'disjoint scopes can hold leases concurrently');
+  const firstNav=await first.client.callTool({name:'browser_navigate',arguments:{url:configA.project.base_url,wait_until:'domcontentloaded'}}) as any;assert.equal(firstNav.structuredContent.ok,true);
+  const secondNav=await second.client.callTool({name:'browser_navigate',arguments:{url:`${configA.project.base_url}/details`,wait_until:'domcontentloaded'}}) as any;assert.equal(secondNav.structuredContent.ok,true);
   const fill=await first.client.callTool({name:'browser_fill',arguments:{target:{by:'css',value:'#value'},value:'agent-one-value'}}) as any;assert.equal(fill.structuredContent.ok,true);
   const isolated=await second.client.callTool({name:'test_assert',arguments:{condition:'value',target:{by:'css',value:'#value'},expected:''}}) as any;assert.equal(isolated.structuredContent.data.status,'PASS');assert.equal(isolated.structuredContent.project_id,'project-a');assert.equal(isolated.structuredContent.session_id,second.sessionId);
   const recorded=storeA.db.prepare('SELECT session_id FROM runs WHERE id=?').get(isolated.structuredContent.data.run_id) as {session_id:string};assert.equal(recorded.session_id,second.sessionId);
-  await second.transport.terminateSession();await second.client.close();const reselected=await third.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(reselected.structuredContent.ok,true,JSON.stringify(reselected.structuredContent));
-  const switched=await first.client.callTool({name:'project_select',arguments:{project_id:'project-b'}}) as any;assert.equal(switched.structuredContent.project_id,'project-b');const status=await first.client.callTool({name:'browser_status',arguments:{}}) as any;assert.equal(status.structuredContent.project_id,'project-b');assert.equal(status.structuredContent.data.title,'Project B');
-  const switchedBack=await first.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(switchedBack.structuredContent.project_id,'project-a');const freshContext=await first.client.callTool({name:'test_assert',arguments:{condition:'value',target:{by:'css',value:'#value'},expected:''}}) as any;assert.equal(freshContext.structuredContent.data.status,'PASS','switching away and back creates a fresh project browser context');
+  await second.transport.terminateSession();await second.client.close();const reselected=await third.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(reselected.structuredContent.ok,true,JSON.stringify(reselected.structuredContent));assert.equal(reselected.structuredContent.data.browser_ready,false);
+  const thirdLease=await third.client.callTool({name:'coordination_acquire',arguments:{scope:'details-work'}}) as any;assert.equal(thirdLease.structuredContent.ok,true,'session close releases its lease for another agent');await third.client.callTool({name:'browser_navigate',arguments:{url:`${configA.project.base_url}/details`,wait_until:'domcontentloaded'}});
+  const switched=await first.client.callTool({name:'project_select',arguments:{project_id:'project-b'}}) as any;assert.equal(switched.structuredContent.project_id,'project-b');const refreshB=await first.client.callTool({name:'browser_refresh',arguments:{}}) as any;assert.equal(refreshB.structuredContent.ok,true);const status=await first.client.callTool({name:'browser_status',arguments:{}}) as any;assert.equal(status.structuredContent.project_id,'project-b');assert.equal(status.structuredContent.data.title,'Project B');
+  const remaining=await third.client.callTool({name:'coordination_list',arguments:{}}) as any;assert(!remaining.structuredContent.data.active_leases.some((lease:any)=>lease.session_id===first.sessionId),'switching projects releases the previous project lease');
+  const switchedBack=await first.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(switchedBack.structuredContent.project_id,'project-a');const freshLease=await first.client.callTool({name:'coordination_acquire',arguments:{scope:'home-work'}}) as any;assert.equal(freshLease.structuredContent.ok,true);await first.client.callTool({name:'browser_navigate',arguments:{url:configA.project.base_url,wait_until:'domcontentloaded'}});const freshContext=await first.client.callTool({name:'test_assert',arguments:{condition:'value',target:{by:'css',value:'#value'},expected:''}}) as any;assert.equal(freshContext.structuredContent.data.status,'PASS','switching away and back creates a fresh project browser context');
  }finally{
   for(const {client,transport} of clients){await client.close().catch(()=>{});await transport.close().catch(()=>{});}if(stop)await stop();storeA?.close();storeB?.close();await close(appA);await close(appB);if(priorToken===undefined)delete process.env[tokenEnv];else process.env[tokenEnv]=priorToken;await rm(root,{recursive:true,force:true});
  }
