@@ -1,0 +1,188 @@
+import { isIP } from 'node:net';
+import { z } from 'zod';
+
+const envName = z.string().min(1).max(128).regex(/^[A-Z][A-Z0-9_]*$/);
+const identifier = z.string().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const providerId = z.enum(['jira', 'azure_devops', 'github']);
+const externalId = z.string().min(1).max(200).refine(value =>
+  value === value.trim()
+  && !/[\\\u0000-\u001f\u007f]/.test(value)
+  && !value.split('/').some(part => part === '.' || part === '..'),
+  'Expected a safe external project or repository identifier',
+);
+
+function isLoopback(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost') return true;
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) return Number(host.split('.')[0]) === 127;
+  return ipVersion === 6 && host === '::1';
+}
+
+function hasSafePath(value: string): boolean {
+  if (value.includes('\\') || /[\u0000-\u0020\u007f]/.test(value)) return false;
+  const authorityEnd = value.indexOf('://') + 3;
+  const pathStart = value.indexOf('/', authorityEnd);
+  if (pathStart < 0) return true;
+  const rawPath = value.slice(pathStart).split(/[?#]/, 1)[0] ?? '';
+  try {
+    return rawPath.split('/').every(segment => {
+      let decoded = segment;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const next = decodeURIComponent(decoded);
+        if (next === '.' || next === '..' || next.includes('/') || next.includes('\\')) return false;
+        if (next === decoded) return true;
+        decoded = next;
+      }
+      return !/%[0-9a-f]{2}/i.test(decoded);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function parseEndpoint(value: string): URL | undefined {
+  if (!hasSafePath(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) return undefined;
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined;
+    if (url.protocol === 'http:' && !isLoopback(url.hostname)) return undefined;
+    return url;
+  } catch {
+    return undefined;
+  }
+}
+
+const endpoint = z.string().min(1).max(2048).url().refine(value => Boolean(parseEndpoint(value)),
+  'Use an HTTPS endpoint, or HTTP on loopback for local services; credentials, query, fragment, and unsafe paths are not allowed',
+);
+const sourceEndpoint = z.string().min(1).max(2048).url().refine(value => {
+  const url = parseEndpoint(value);
+  return Boolean(url && url.protocol === 'https:');
+}, 'Source provider endpoints must use HTTPS without credentials, query, fragment, or unsafe paths');
+
+const providerConfig = z.object({
+  id: providerId,
+  endpoint: sourceEndpoint,
+  credential_env: envName.optional(),
+}).strict();
+
+const repositoryProviderId = z.enum(['azure_devops', 'github']);
+const repositoryMapping = z.object({
+  provider: repositoryProviderId,
+  project_id: externalId,
+  repository: externalId,
+}).strict();
+
+const projectRepositoryMapping = z.object({
+  project_id: externalId,
+  repositories: z.array(repositoryMapping).min(1).max(100),
+}).strict();
+
+const safeExecutionEnvironment = z.object({
+  id: identifier,
+  base_url: endpoint,
+  classification: z.enum(['local', 'test', 'staging']),
+  safe_test_data: z.literal(true),
+}).strict().superRefine((environment, ctx) => {
+  if (/^(prod|production|live)(?:[-_].*)?$/i.test(environment.id)) {
+    ctx.addIssue({ code: 'custom', path: ['id'], message: 'Production environments are not permitted for QA execution' });
+  }
+});
+
+const qaSchema = z.object({
+  enabled: z.boolean().default(false),
+  sources: z.object({
+    allowed_providers: z.array(providerId).min(1).max(3),
+    providers: z.array(providerConfig).min(1).max(3),
+    project_repository_mappings: z.array(projectRepositoryMapping).min(1).max(100),
+  }).strict().optional(),
+  limits: z.object({
+    max_active_runs: z.number().int().min(1).max(64).default(4),
+    per_run_deadline_ms: z.number().int().min(1000).max(900000).default(120000),
+    max_result_page_size: z.number().int().min(1).max(100).default(20),
+    max_result_page_bytes: z.number().int().min(1024).max(262144).default(65536),
+  }).strict().default({}),
+  retention_days: z.number().int().min(1).max(3650).default(30),
+  model: z.object({
+    endpoint,
+    credential_env: envName.optional(),
+    external_data_policy: z.object({ allow_source_data: z.literal(true) }).strict().optional(),
+  }).strict().optional(),
+  execution: z.object({
+    environments: z.array(safeExecutionEnvironment).max(20).default([]),
+  }).strict().default({}),
+}).strict().superRefine((qa, ctx) => {
+  const sources = qa.sources;
+  if (qa.enabled && !sources) {
+    ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Enabled QA requires explicit provider and project/repository allowlists' });
+  }
+  if (qa.enabled && sources && !sources.allowed_providers.includes('jira')) {
+    ctx.addIssue({ code: 'custom', path: ['sources', 'allowed_providers'], message: 'Ticket-driven QA requires the Jira provider to be allowlisted' });
+  }
+  if (sources) {
+    const allowed = new Set(sources.allowed_providers);
+    if (allowed.size !== sources.allowed_providers.length) {
+      ctx.addIssue({ code: 'custom', path: ['sources', 'allowed_providers'], message: 'Provider allowlist entries must be unique' });
+    }
+    const providers = new Set<string>();
+    for (const [index, provider] of sources.providers.entries()) {
+      if (!allowed.has(provider.id)) {
+        ctx.addIssue({ code: 'custom', path: ['sources', 'providers', index, 'id'], message: 'Provider configuration must be explicitly allowlisted' });
+      }
+      if (providers.has(provider.id)) {
+        ctx.addIssue({ code: 'custom', path: ['sources', 'providers', index, 'id'], message: 'Provider configurations must be unique' });
+      }
+      providers.add(provider.id);
+    }
+    for (const [index, provider] of sources.allowed_providers.entries()) {
+      if (!providers.has(provider)) {
+        ctx.addIssue({ code: 'custom', path: ['sources', 'allowed_providers', index], message: 'Every allowlisted provider must have an endpoint configuration' });
+      }
+    }
+    const mappings = new Set<string>();
+    for (const [index, mapping] of sources.project_repository_mappings.entries()) {
+      if (!allowed.has('jira') || !providers.has('jira')) {
+        ctx.addIssue({ code: 'custom', path: ['sources', 'project_repository_mappings', index], message: 'Project/repository mappings require a configured, allowlisted Jira provider' });
+      }
+      const key = mapping.project_id;
+      if (mappings.has(key)) {
+        ctx.addIssue({ code: 'custom', path: ['sources', 'project_repository_mappings', index], message: 'Provider project mappings must be unique' });
+      }
+      mappings.add(key);
+      const repositories = new Set<string>();
+      for (const [repositoryIndex, repository] of mapping.repositories.entries()) {
+        if (!allowed.has(repository.provider) || !providers.has(repository.provider)) {
+          ctx.addIssue({ code: 'custom', path: ['sources', 'project_repository_mappings', index, 'repositories', repositoryIndex, 'provider'], message: 'Repository provider must be configured and explicitly allowlisted' });
+        }
+        const repositoryKey = `${repository.provider}:${repository.project_id}:${repository.repository}`;
+        if (repositories.has(repositoryKey)) {
+          ctx.addIssue({ code: 'custom', path: ['sources', 'project_repository_mappings', index, 'repositories', repositoryIndex], message: 'Repository mappings must be unique within a project' });
+        }
+        repositories.add(repositoryKey);
+      }
+    }
+  }
+  if (qa.model) {
+    const modelEndpoint = parseEndpoint(qa.model.endpoint);
+    if (modelEndpoint && !isLoopback(modelEndpoint.hostname) && !qa.model.external_data_policy?.allow_source_data) {
+      ctx.addIssue({ code: 'custom', path: ['model', 'external_data_policy'], message: 'Remote models require explicit permission to send QA source data' });
+    }
+  }
+  const environmentIds = qa.execution.environments.map(environment => environment.id);
+  if (new Set(environmentIds).size !== environmentIds.length) {
+    ctx.addIssue({ code: 'custom', path: ['execution', 'environments'], message: 'Execution environment IDs must be unique' });
+  }
+});
+
+export type QaConfig = z.infer<typeof qaSchema>;
+export type QaExecutionEnvironment = QaConfig['execution']['environments'][number];
+export const qaConfigSchema = qaSchema;
+
+export function requireQaExecutionEnvironment(qa: QaConfig | undefined, environmentId: string): QaExecutionEnvironment {
+  if (!qa?.enabled) throw new Error('QA is not enabled for this project');
+  const environment = qa.execution.environments.find(candidate => candidate.id === environmentId);
+  if (!environment) throw new Error('QA execution environment is not configured and permitted');
+  return environment;
+}
