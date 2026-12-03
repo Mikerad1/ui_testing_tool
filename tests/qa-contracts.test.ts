@@ -1,0 +1,199 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ConfidenceSchema,
+  ContextPackSchema,
+  CoverageReportSchema,
+  DecisionSchema,
+  EvidenceChunkSchema,
+  ExecutionHandoffManifestSchema,
+  ExecutionReferenceSchema,
+  McpCancelRequestSchema,
+  McpCancelResponseSchema,
+  McpResultRequestSchema,
+  McpResultResponseSchema,
+  McpStartRequestSchema,
+  McpStartResponseSchema,
+  McpStatusRequestSchema,
+  McpStatusResponseSchema,
+  ProvenanceSchema,
+  QaContractValidationError,
+  QaExecutionStatusSchema,
+  QaFailureSchema,
+  QaGenerationStatusSchema,
+  QaProjectIdentitySchema,
+  QaRunLifecycleSchema,
+  QaRunRequestSchema,
+  QaRunResultSchema,
+  QaRunStatusSchema,
+  QaScenarioRevisionSchema,
+  QaSourceTypeSchema,
+  RequirementSchema,
+  ScenarioSchema,
+  SourceRefSchema,
+  validateExecutionHandoff,
+  validateReviewDecision,
+  type QaEngineProviders,
+  type QaPortResult,
+  type Scenario,
+} from '../src/qa/contracts/index.js';
+import {qaContractFixtureContext, qaContractFixtureExecutionHandoff, qaContractFixtureScenarios, qaContractFixtures} from './fixtures/qa-contracts.js';
+
+const schemaRegistry = {
+  QaProjectIdentitySchema, QaSourceTypeSchema, SourceRefSchema, ConfidenceSchema, ProvenanceSchema, EvidenceChunkSchema,
+  RequirementSchema, ContextPackSchema, QaScenarioRevisionSchema, DecisionSchema, ScenarioSchema,
+  CoverageReportSchema, QaFailureSchema, QaRunStatusSchema, QaGenerationStatusSchema,
+  QaExecutionStatusSchema, QaRunLifecycleSchema, QaRunRequestSchema, QaRunResultSchema,
+  ExecutionReferenceSchema, ExecutionHandoffManifestSchema, McpStartRequestSchema, McpStartResponseSchema,
+  McpStatusRequestSchema, McpStatusResponseSchema, McpResultRequestSchema, McpResultResponseSchema,
+  McpCancelRequestSchema, McpCancelResponseSchema,
+};
+
+test('published QA v1 fixtures exercise every exported wire schema',()=>{
+  assert.deepEqual(Object.keys(qaContractFixtures).sort(),Object.keys(schemaRegistry).sort(),'fixture coverage tracks the exported contract surface');
+  for(const [name,schema] of Object.entries(schemaRegistry) as [keyof typeof schemaRegistry,(typeof schemaRegistry)[keyof typeof schemaRegistry]][]){
+    const fixture=qaContractFixtures[name];
+    assert.equal(schema.safeParse(fixture.valid).success,true,`${name} valid fixture must parse`);
+    assert.equal(schema.safeParse(fixture.invalid).success,false,`${name} invalid fixture must be rejected`);
+  }
+});
+
+test('source refs preserve stable identity, immutable revision, and all four source categories',()=>{
+  for(const source_type of ['requirement','implementation','documentation','observed_evidence']){
+    assert.equal(SourceRefSchema.safeParse({source_id:'source-1',source_type,revision:'immutable:42'}).success,true);
+  }
+  for(const invalid of [
+    {source_id:'../../private',source_type:'implementation',revision:'rev-1'},
+    {source_id:'source-1',source_type:'implementation',revision:''},
+    {source_id:'source-1',source_type:'browser',revision:'rev-1'},
+  ]) assert.equal(SourceRefSchema.safeParse(invalid).success,false);
+  assert.equal(EvidenceChunkSchema.safeParse({...qaContractFixtures.EvidenceChunkSchema.valid,confidence:0}).success,true);
+  assert.equal(EvidenceChunkSchema.safeParse({...qaContractFixtures.EvidenceChunkSchema.valid,confidence:1}).success,true);
+});
+
+test('confidence, provenance, source roles, requirement criteria and coverage math reject invalid data',()=>{
+  assert.equal(ConfidenceSchema.safeParse(-0.01).success,false);
+  assert.equal(ConfidenceSchema.safeParse(1.01).success,false);
+  const evidence=qaContractFixtures.EvidenceChunkSchema.valid as any;
+  assert.equal(EvidenceChunkSchema.safeParse({...evidence,source_ref:{...evidence.source_ref,source_type:'documentation'}}).success,false);
+  const requirement=qaContractFixtures.RequirementSchema.valid as any;
+  assert.equal(RequirementSchema.safeParse({...requirement,source_refs:[]}).success,false);
+  assert.equal(CoverageReportSchema.safeParse({total_requirements:2,covered_requirement_ids:['r1'],uncovered_requirement_ids:['r1'],coverage_percent:50}).success,false);
+  assert.equal(CoverageReportSchema.safeParse({total_requirements:2,covered_requirement_ids:['r1'],uncovered_requirement_ids:[],coverage_percent:50}).success,false);
+});
+
+test('run lifecycle separates generation from execution and enforces legal transitions',()=>{
+  const allowed=[
+    ['generating','generating','not_started'],
+    ['awaiting_review','awaiting_review','not_started'],
+    ['revising','revising','not_started'],
+    ['rejected','rejected','not_started'],
+    ['approved_for_execution','approved_for_execution','not_started'],
+    ['executing','approved_for_execution','executing'],
+    ['completed','approved_for_execution','completed'],
+    ['partial','approved_for_execution','partial'],
+    ['blocked','approved_for_execution','blocked'],
+    ['cancelled','approved_for_execution','cancelled'],
+    ['blocked','blocked','not_started'],
+    ['cancelled','cancelled','not_started'],
+  ];
+  for(const [status,generation_status,execution_status] of allowed){
+    assert.equal(QaRunLifecycleSchema.safeParse({status,generation_status,execution_status}).success,true,`${status} is represented`);
+  }
+  assert.equal(QaRunLifecycleSchema.safeParse({status:'executing',generation_status:'awaiting_review',execution_status:'executing'}).success,false);
+  assert.equal(QaRunLifecycleSchema.safeParse({status:'completed',generation_status:'approved_for_execution',execution_status:'partial'}).success,false);
+  for(const status of ['awaiting_review','revising','rejected','approved_for_execution','executing','completed','partial','blocked','cancelled']){
+    assert.equal(QaRunStatusSchema.safeParse(status).success,true);
+  }
+  assert.equal(QaGenerationStatusSchema.safeParse('executing').success,false);
+  assert.equal(QaExecutionStatusSchema.safeParse('awaiting_review').success,false);
+});
+
+test('review validation accepts partial approval and targeted revision, and rejects stale, unknown, or foreign targets',()=>{
+  const context=qaContractFixtureContext;
+  const partial=validateReviewDecision(qaContractFixtureScenarios.partialApproval,context);
+  assert.equal(partial.decision,'approve_and_execute');
+  assert.deepEqual(partial.selected_scenario_ids,['scenario-search'],'approval may select a subset of generated scenarios');
+  const revision=validateReviewDecision(qaContractFixtureScenarios.targetedRevision,context);
+  assert.equal(revision.decision,'request_changes');
+  assert.deepEqual(revision.feedback.map(item=>item.scenario_id),['scenario-checkout']);
+  assert.equal(revision.host_authorization,undefined);
+
+  const stale={...qaContractFixtureScenarios.partialApproval,scenario_revisions:[{scenario_id:'scenario-search',revision:2,content_hash:'c'.repeat(64)},{scenario_id:'scenario-checkout',revision:1,content_hash:'b'.repeat(64)}]};
+  assert.throws(()=>validateReviewDecision(stale,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='stale_revision');
+  const staleUnselected={...qaContractFixtureScenarios.partialApproval,scenario_revisions:[{scenario_id:'scenario-search',revision:3,content_hash:'a'.repeat(64)},{scenario_id:'scenario-checkout',revision:2,content_hash:'c'.repeat(64)}]};
+  assert.throws(()=>validateReviewDecision(staleUnselected,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='stale_revision','the reviewed snapshot is checked even for scenarios outside a partial approval');
+  const unknown={...qaContractFixtureScenarios.partialApproval,scenario_revisions:[{scenario_id:'scenario-missing',revision:1,content_hash:'c'.repeat(64)}],selected_scenario_ids:['scenario-missing']};
+  assert.throws(()=>validateReviewDecision(unknown,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='invalid_scenario');
+  const foreign={...qaContractFixtureScenarios.partialApproval,project:{project_id:'storefront',environment_id:'production'}};
+  assert.throws(()=>validateReviewDecision(foreign,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='environment_mismatch');
+  assert.equal(DecisionSchema.safeParse({...qaContractFixtureScenarios.targetedRevision,feedback:[]}).success,false,'revision requests need targeted feedback');
+  assert.equal(DecisionSchema.safeParse({...qaContractFixtureScenarios.partialApproval,host_authorization:undefined}).success,false,'approval needs authenticated host authorization');
+});
+
+test('execution handoff checks approved IDs, immutable revisions, environment and validated existing references',()=>{
+  const context=qaContractFixtureContext;
+  const valid=validateExecutionHandoff(qaContractFixtureExecutionHandoff,context);
+  assert.equal(valid.target.environment_id,'staging');
+  assert.equal(valid.validated_references[0]?.kind,'evidence');
+
+  const stale={...qaContractFixtureExecutionHandoff,selected_scenario_revisions:[{scenario_id:'scenario-search',revision:2,content_hash:'c'.repeat(64)}],decision:{...qaContractFixtureScenarios.partialApproval,scenario_revisions:[{scenario_id:'scenario-search',revision:2,content_hash:'c'.repeat(64)}, {scenario_id:'scenario-checkout',revision:1,content_hash:'b'.repeat(64)}]}};
+  assert.throws(()=>validateExecutionHandoff(stale,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='stale_revision');
+  const unknown={...qaContractFixtureExecutionHandoff,selected_scenario_revisions:[{scenario_id:'scenario-unknown',revision:1,content_hash:'d'.repeat(64)}],decision:{...qaContractFixtureScenarios.partialApproval,scenario_revisions:[{scenario_id:'scenario-unknown',revision:1,content_hash:'d'.repeat(64)}],selected_scenario_ids:['scenario-unknown']}};
+  assert.throws(()=>validateExecutionHandoff(unknown,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='invalid_scenario');
+  const foreign={...qaContractFixtureExecutionHandoff,target:{project_id:'storefront',environment_id:'production'}};
+  assert.equal(ExecutionHandoffManifestSchema.safeParse(foreign).success,false);
+  const foreignReference={...qaContractFixtureExecutionHandoff,validated_references:[{...(qaContractFixtureExecutionHandoff.validated_references[0] as any),project:{project_id:'storefront',environment_id:'production'}}]};
+  assert.equal(ExecutionHandoffManifestSchema.safeParse(foreignReference).success,false);
+  const unknownReference={...qaContractFixtureExecutionHandoff,validated_references:[{...(qaContractFixtureExecutionHandoff.validated_references[0] as any),reference_id:'evidence-not-found'}]};
+  assert.throws(()=>validateExecutionHandoff(unknownReference,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='invalid_reference');
+  const mismatch={...qaContractFixtureExecutionHandoff,decision:{...qaContractFixtureScenarios.partialApproval,selected_scenario_ids:['scenario-checkout']}};
+  assert.equal(ExecutionHandoffManifestSchema.safeParse(mismatch).success,false);
+});
+
+test('MCP contracts carry project identity, lifecycle, idempotency, opaque cursors and bounded pages',()=>{
+  const start=McpStartRequestSchema.parse(qaContractFixtures.McpStartRequestSchema.valid);
+  assert.equal(start.request.project.environment_id,'staging');
+  assert.equal(McpStartResponseSchema.safeParse(qaContractFixtures.McpStartResponseSchema.valid).success,true);
+  const status=McpStatusRequestSchema.parse(qaContractFixtures.McpStatusRequestSchema.valid);
+  assert.equal(status.cursor,'cursor-opaque-1','cursors are opaque tokens, not parsed offsets');
+  assert.equal(McpStatusResponseSchema.safeParse(qaContractFixtures.McpStatusResponseSchema.valid).success,true);
+  assert.equal(McpResultRequestSchema.safeParse({contract_version:1,project:{project_id:'storefront',environment_id:'staging'},run_id:'qa-run-1'}).success,true);
+  assert.equal(McpResultRequestSchema.safeParse({contract_version:1,project:{project_id:'storefront',environment_id:'staging'},run_id:'qa-run-1',page_size:1000}).success,false);
+  assert.equal(McpResultResponseSchema.safeParse(qaContractFixtures.McpResultResponseSchema.valid).success,true);
+  assert.equal(McpCancelRequestSchema.safeParse(qaContractFixtures.McpCancelRequestSchema.valid).success,true);
+  assert.equal(McpCancelResponseSchema.safeParse(qaContractFixtures.McpCancelResponseSchema.valid).success,true);
+  const largeSummary={...qaContractFixtures.McpStatusResponseSchema.valid as any,summary:'s'.repeat(501)};
+  assert.equal(McpStatusResponseSchema.safeParse(largeSummary).success,false);
+});
+
+test('provider ports accept dependency-injected fake providers without network access',async()=>{
+  const requirement=RequirementSchema.parse(qaContractFixtures.RequirementSchema.valid);
+  const context=ContextPackSchema.parse(qaContractFixtures.ContextPackSchema.valid);
+  const scenario=ScenarioSchema.parse(qaContractFixtures.ScenarioSchema.valid) as Scenario;
+  const decision=DecisionSchema.parse(qaContractFixtures.DecisionSchema.valid);
+  const lifecycle=QaRunLifecycleSchema.parse(qaContractFixtures.QaRunLifecycleSchema.valid);
+  const request=QaRunRequestSchema.parse(qaContractFixtures.QaRunRequestSchema.valid);
+  const result=QaRunResultSchema.parse(qaContractFixtures.QaRunResultSchema.valid);
+  let calls=0;
+  const ok=<T>(value:T):QaPortResult<T>=>({ok:true,value});
+  const providers:QaEngineProviders={
+    jira:{getRequirements:async()=>{calls++;return ok([requirement]);}},
+    pull_request:{getSourceRefs:async()=>{calls++;return ok([]);}},
+    retrieval:{retrieve:async()=>{calls++;return ok(context);}},
+    decision:{review:async()=>{calls++;return ok(decision);}},
+    generation:{generate:async()=>{calls++;return ok({scenario_set_revision:'set:7',scenarios:[scenario],coverage:context.requirements.length?CoverageReportSchema.parse({total_requirements:2,covered_requirement_ids:['req-search'],uncovered_requirement_ids:['req-checkout'],coverage_percent:50}):CoverageReportSchema.parse({total_requirements:0,covered_requirement_ids:[],uncovered_requirement_ids:[],coverage_percent:0})});}},
+    execution:{execute:async()=>{calls++;return ok({status:'completed',summary:'Finished.',assertion_count:1,passed_assertion_count:1});},getStatus:async()=>{calls++;return ok(lifecycle);},cancel:async()=>{calls++;return ok(lifecycle);}},
+    reporting:{report:async()=>{calls++;return ok(null);}},
+  };
+  assert.deepEqual((await providers.jira.getRequirements({project:request.project,requirement_ids:request.requirement_ids})).ok,true);
+  assert.equal((await providers.pull_request.getSourceRefs({project:request.project,pull_request_id:'18'})).ok,true);
+  assert.equal((await providers.retrieval.retrieve({project:request.project,requirements:[requirement],source_refs:[]})).ok,true);
+  assert.equal((await providers.decision.review({project:request.project,generation_run_id:'qa-run-1',scenario_set_revision:'set:7',scenarios:[scenario]})).ok,true);
+  assert.equal((await providers.generation.generate({request,context})).ok,true);
+  assert.equal((await providers.execution.execute(qaContractFixtureExecutionHandoff as any)).ok,true);
+  assert.equal((await providers.execution.getStatus({project:request.project,run_id:'qa-run-1'})).ok,true);
+  assert.equal((await providers.execution.cancel({project:request.project,run_id:'qa-run-1',idempotency_key:'cancel-1'})).ok,true);
+  assert.equal((await providers.reporting.report({result:result as any})).ok,true);
+  assert.equal(calls,9);
+});
