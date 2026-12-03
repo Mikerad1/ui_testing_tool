@@ -220,8 +220,16 @@ test('surfaces timeouts, redirects, malformed JSON, and oversized response bodie
 
   const timeoutFetcher = (async (_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
     const signal = init?.signal as AbortSignal;
-    signal.addEventListener('abort', () => reject(new DOMException('sensitive timeout text', 'TimeoutError')), { once: true });
-    if (signal.aborted) reject(new DOMException('sensitive timeout text', 'TimeoutError'));
+    // AbortSignal.timeout() uses an unref'ed timer on Node 20. Keep the event
+    // loop alive like a real pending network request while the mock waits for
+    // the adapter's abort signal.
+    const keepAlive = setTimeout(() => undefined, 1_000);
+    const abort = () => {
+      clearTimeout(keepAlive);
+      reject(new DOMException('sensitive timeout text', 'TimeoutError'));
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
   })) as typeof fetch;
   await assert.rejects(makeAdapter(timeoutFetcher, { timeout_ms: 15 }).getIssueResource('QA-42'), (error: unknown) => {
     assert.ok(error instanceof JiraReadError);
