@@ -849,7 +849,14 @@ export interface PullRequestPort {
   getSourceRefs(input: { project: QaProjectIdentity; pull_request_id: string; revision?: string }): Promise<QaPortResult<SourceRef[]>>;
 }
 export interface RetrievalPort {
-  retrieve(input: { project: QaProjectIdentity; requirements: readonly Requirement[]; source_refs: readonly SourceRef[]; changed_symbols?: readonly string[] }): Promise<QaPortResult<ContextPack>>;
+  retrieve(input: {
+    project: QaProjectIdentity;
+    requirements: readonly Requirement[];
+    source_refs: readonly SourceRef[];
+    changed_symbols?: readonly string[];
+    /** Adapter-local policy output; providers that do not support linked context may ignore it. */
+    linked_context_plan?: unknown;
+  }): Promise<QaPortResult<ContextPack>>;
 }
 export interface EmbeddingPort {
   embed(input: EmbeddingRequest): Promise<QaPortResult<EmbeddingResult>>;

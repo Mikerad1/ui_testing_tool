@@ -23,6 +23,7 @@ import type {
   Scenario,
   SourceRef,
 } from '../src/qa/contracts/index.js';
+import type { LinkedContextRetrievalPlan } from '../src/qa/linked-context.js';
 import { qaContractFixtures } from './fixtures/qa-contracts.js';
 
 const project = qaContractFixtures.QaProjectIdentitySchema.valid as QaProjectIdentity;
@@ -183,6 +184,49 @@ test('QA-17 start is durable and asynchronously produces a reviewable draft', as
     const duplicate = harness.orchestrator.start(request('qa-17-start'));
     assert.equal(duplicate.created, false);
     assert.equal(harness.scheduler.tasks.length, 0);
+  } finally {
+    harness.store.close();
+    await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test('QA-17 forwards a policy-produced linked-context plan to the retrieval port', async () => {
+  const linkedPlan: LinkedContextRetrievalPlan = {
+    project,
+    mandatory_issue: {
+      source_id: 'QA-45',
+      provider: 'jira',
+      locator: 'QA-45',
+      origin: 'https://jira.example.test',
+      link_type: 'mandatory_issue',
+      source_ref: { source_id: 'QA-45', source_type: 'requirement', revision: 'jira:45', locator: 'QA-45' },
+      trust_classification: 'configured',
+      project_key: 'QA',
+    },
+    links: [],
+    allowed_origins: ['https://jira.example.test'],
+    approved_jira_projects: ['QA'],
+    approved_confluence_spaces: [],
+    limits: { max_depth: 2, max_items: 10, max_bytes: 10_000 },
+  };
+  let receivedPlan: unknown;
+  const retrieval: RetrievalPort = {
+    retrieve: async input => {
+      receivedPlan = input.linked_context_plan;
+      return success(makeContext(input.requirements, input.source_refs));
+    },
+  };
+  const collector = makeCollector(success({
+    requirement_sources: sources,
+    source_refs: sourceRefs,
+    linked_context_plan: linkedPlan,
+  }));
+  const harness = await makeHarness({ collector, retrieval });
+  try {
+    const started = harness.orchestrator.start(request('qa-17-linked-context-plan'));
+    await harness.scheduler.runNext();
+    assert.equal(receivedPlan, linkedPlan);
+    assert.equal(harness.orchestrator.status(project, started.run_id).lifecycle.status, 'awaiting_review');
   } finally {
     harness.store.close();
     await rm(harness.directory, { recursive: true, force: true });

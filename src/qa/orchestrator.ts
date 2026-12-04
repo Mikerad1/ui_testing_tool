@@ -37,6 +37,7 @@ import {
   type QaReportRunSnapshot,
 } from './persistence.js';
 import { extractRequirements, type RequirementTextSource } from './requirements.js';
+import type { LinkedContextRetrievalPlan } from './linked-context.js';
 
 export type QaOrchestrationStage = 'collection' | 'requirements' | 'context_pack' | 'generation' | 'validation';
 export type QaOrchestrationFailureCode =
@@ -76,6 +77,7 @@ export interface TicketCollectionPort {
     requirement_sources: readonly RequirementTextSource[];
     source_refs: readonly SourceRef[];
     changed_symbols?: readonly string[];
+    linked_context_plan?: LinkedContextRetrievalPlan;
   }>>;
 }
 
@@ -441,9 +443,16 @@ export class QaOrchestrator {
         requirements: extraction.value.requirements,
         source_refs: collection.value.source_refs,
         ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}),
+        ...(collection.value.linked_context_plan ? { linked_context_plan: collection.value.linked_context_plan } : {}),
       };
       const context = await this.#stage(project, runId, owner, deadline, 'context_pack', retrievalInput, async () => {
-        const response = await this.#retrieval.retrieve({ project, requirements: extraction.value.requirements, source_refs: collection.value.source_refs, ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}) });
+        const response = await this.#retrieval.retrieve({
+          project,
+          requirements: extraction.value.requirements,
+          source_refs: collection.value.source_refs,
+          ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}),
+          ...(collection.value.linked_context_plan ? { linked_context_plan: collection.value.linked_context_plan } : {}),
+        });
         if (!response.ok) return { ok: false as const, error: providerFailure('context_pack', response) };
         try {
           return { ok: true as const, value: ContextPackSchema.parse(response.value) as ContextPack };
