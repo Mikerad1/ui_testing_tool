@@ -71,6 +71,9 @@ export function qaFixtureOverrides(options: { bridge?: QaExecutionBridge } = {})
         const targeted = new Set(input.feedback.map(item => item.scenario_id));
         const scenarios = input.context.requirements.map((requirement, index) => {
           const generated = makeScenario(input.project, requirement.requirement_id, input.context.source_refs, index + 1);
+          generated.scenario_id = `scenario-${createHash('sha256').update(requirement.requirement_id).digest('hex').slice(0, 12)}`;
+          if (input.context.evidence.length > 0) generated.evidence_ids = input.context.evidence.map(item => item.evidence_id).slice(0, 100);
+          generated.steps = generated.steps.map((step, stepIndex) => ({ ...step, step_id: `${generated.scenario_id}-step-${stepIndex + 1}` }));
           const prior = input.prior_scenarios.find(item => item.scenario_id === generated.scenario_id);
           if (!prior || !targeted.has(generated.scenario_id)) return generated;
           return {
