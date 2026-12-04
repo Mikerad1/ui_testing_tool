@@ -39,6 +39,7 @@ import {
 } from './persistence.js';
 import { extractRequirements, type RequirementTextSource } from './requirements.js';
 import type { LinkedContextRetrievalPlan } from './linked-context.js';
+import { buildContextPacks, conservativeContextPackTokenCounter, type ContextPackBuildResult, type ContextPackBuilderLimits, type ContextPackTokenCounter } from './context-pack-builder.js';
 
 export type QaOrchestrationStage = 'collection' | 'requirements' | 'context_pack' | 'generation' | 'validation';
 export type QaOrchestrationFailureCode =
@@ -50,6 +51,7 @@ export type QaOrchestrationFailureCode =
   | 'retry_exhausted'
   | 'interrupted_execution'
   | 'provider_failure'
+  | 'capacity_exceeded'
   | 'invalid_output';
 
 export type QaOrchestrationFailure = {
@@ -68,7 +70,7 @@ export class QaOrchestrationError extends Error {
   }
 }
 
-export type QaStageResponse<T> = { ok: true; value: T } | { ok: false; error: QaOrchestrationFailure };
+export type QaStageResponse<T> = { ok: true; value: T; token_usage?: Readonly<Record<string, number>> } | { ok: false; error: QaOrchestrationFailure };
 
 export interface TicketCollectionPort {
   collect(input: {
@@ -88,6 +90,9 @@ export interface GenerationCoordinatorPort {
     project: QaProjectIdentity;
     request: QaRunRequest;
     context: ContextPack;
+    context_batches?: readonly ContextPack[];
+    generator_instructions?: string;
+    context_budget?: ContextPackBuildResult['budget'];
     prior_scenarios: readonly Scenario[];
     feedback: Decision['feedback'];
     idempotency_key: string;
@@ -95,6 +100,7 @@ export interface GenerationCoordinatorPort {
     scenario_set_revision: string;
     scenarios: Scenario[];
     coverage: CoverageReport;
+    token_usage?: Readonly<Record<string, number>>;
   }>>;
 }
 
@@ -115,6 +121,7 @@ export interface QaRunStore {
   readStageResult(project: QaProjectIdentity, runId: string, stage: string): QaStageResult | null;
   writeStageResult(input: QaStageWrite): QaStageResult;
   saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult;
+  saveContextPackBuild(project: QaProjectIdentity, runId: string, ownerId: string, build: ContextPackBuildResult, tokenUsage?: QaTokenUsage): QaStageResult;
   saveScenarioSet(input: {
     project: QaProjectIdentity;
     run_id: string;
@@ -147,6 +154,7 @@ export class QaPersistenceRunStore implements QaRunStore {
   readStageResult(project: QaProjectIdentity, runId: string, stage: string): QaStageResult | null { return this.persistence.readStageResult(project, runId, stage); }
   writeStageResult(input: QaStageWrite): QaStageResult { return this.persistence.writeStageResult(input); }
   saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPack(project, runId, ownerId, pack, tokenUsage); }
+  saveContextPackBuild(project: QaProjectIdentity, runId: string, ownerId: string, build: ContextPackBuildResult, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPackBuild(project, runId, ownerId, build, tokenUsage); }
   saveScenarioSet(input: Parameters<QaRunStore['saveScenarioSet']>[0]): QaScenarioSetResult { return this.persistence.saveScenarioSet(input); }
   recordDecision(project: QaProjectIdentity, runId: string, decision: Decision): QaDecisionResult { return this.persistence.recordDecision(project, runId, decision); }
   getLatestDecision(project: QaProjectIdentity, runId: string): Decision | null { return this.persistence.getLatestDecision(project, runId); }
@@ -172,9 +180,18 @@ export type QaOrchestratorOptions = {
   max_attempts?: number;
   total_deadline_ms?: number;
   stage_timeout_ms?: Partial<Record<QaOrchestrationStage, number>>;
+  context_pack_limits?: ContextPackBuilderLimits;
+  token_counter?: ContextPackTokenCounter;
 };
 
 type StageValue<T> = { ok: true; value: T; reused: boolean } | { ok: false; error: QaOrchestrationFailure };
+
+const DEFAULT_CONTEXT_LIMITS: ContextPackBuilderLimits = {
+  max_context_tokens: 16_384,
+  reserved_output_tokens: 2_000,
+  max_input_tokens_per_run: 16_384,
+};
+const DEFAULT_GENERATOR_INSTRUCTIONS = 'Generate reproducible BDD scenarios from explicit ticket requirements. Use implementation and knowledge evidence only as test-impact context; do not infer expected behavior from code. Preserve uncertainty as an unresolved question.';
 
 const DEFAULT_TIMEOUTS: Record<QaOrchestrationStage, number> = {
   collection: 60_000,
@@ -234,6 +251,20 @@ function sameCoverage(left: CoverageReport, right: CoverageReport): boolean {
     && sameIds(left.uncovered_requirement_ids, right.uncovered_requirement_ids);
 }
 
+function accumulateTokenUsage(...values: readonly (Readonly<Record<string, number>> | undefined)[]): Record<string, number> {
+  const totals: Record<string, number> = {};
+  for (const value of values) {
+    for (const [key, count] of Object.entries(value ?? {})) {
+      const total = (totals[key] ?? 0) + count;
+      if (!Number.isSafeInteger(count) || count < 0 || total > 1_000_000_000) {
+        throw new Error('Cumulative QA provider token usage exceeds the supported range.');
+      }
+      totals[key] = total;
+    }
+  }
+  return totals;
+}
+
 function localFailure(stage: QaOrchestrationStage, code: QaOrchestrationFailureCode, message: string, retryable = false, provider?: string, attempts?: number): QaOrchestrationFailure {
   return { code, stage, message: message.slice(0, 1000), retryable, ...(provider ? { provider } : {}), ...(attempts === undefined ? {} : { attempts }) };
 }
@@ -256,6 +287,8 @@ function toQaFailure(input: unknown): QaFailure {
   const failure = input as Partial<QaOrchestrationFailure> | null;
   const code = failure?.code === 'cancelled'
     ? 'cancelled'
+    : failure?.code === 'capacity_exceeded'
+      ? 'capacity_exceeded'
     : failure?.code === 'invalid_output'
       ? 'generation_failed'
       : failure?.code === 'interrupted_execution'
@@ -288,6 +321,8 @@ export class QaOrchestrator {
   readonly #maxAttempts: number;
   readonly #totalDeadlineMs: number;
   readonly #stageTimeouts: Record<QaOrchestrationStage, number>;
+  readonly #contextPackLimits: ContextPackBuilderLimits;
+  readonly #tokenCounter: ContextPackTokenCounter;
 
   constructor(options: QaOrchestratorOptions) {
     this.#store = options.store;
@@ -301,6 +336,8 @@ export class QaOrchestrator {
     this.#maxAttempts = options.max_attempts ?? 3;
     this.#totalDeadlineMs = options.total_deadline_ms ?? 15 * 60_000;
     this.#stageTimeouts = { ...DEFAULT_TIMEOUTS, ...options.stage_timeout_ms };
+    this.#contextPackLimits = options.context_pack_limits ?? DEFAULT_CONTEXT_LIMITS;
+    this.#tokenCounter = options.token_counter ?? conservativeContextPackTokenCounter;
     if (!Number.isInteger(this.#maxAttempts) || this.#maxAttempts < 1 || this.#maxAttempts > 10) throw new Error('QA orchestration max_attempts must be between 1 and 10');
     if (!Number.isInteger(this.#totalDeadlineMs) || this.#totalDeadlineMs < 1_000) throw new Error('QA orchestration total deadline is invalid');
   }
@@ -464,30 +501,75 @@ export class QaOrchestrator {
         });
         if (!response.ok) return { ok: false as const, error: providerFailure('context_pack', response) };
         try {
-          return { ok: true as const, value: ContextPackSchema.parse(response.value) as ContextPack };
+          const retrieved = ContextPackSchema.parse(response.value) as ContextPack;
+          const warningText = retrieved.warnings?.slice(0, 20).map(warning => `${warning.code}: ${warning.message.slice(0, 200)}`).join('\n') ?? '';
+          const instructions = [DEFAULT_GENERATOR_INSTRUCTIONS, warningText ? `Retrieval warnings:\n${warningText}` : ''].filter(Boolean).join('\n\n');
+          const built = buildContextPacks({
+            project,
+            instructions,
+            generation_request: initial.request,
+            context_metadata: {
+              ...(retrieved.retrieval ? { retrieval: retrieved.retrieval } : {}),
+              ...(retrieved.warnings?.length ? { warnings: retrieved.warnings } : {}),
+            },
+            requirements: extraction.value.requirements,
+            mandatory_evidence: retrieved.evidence.filter(item => item.mandatory === true),
+            optional_excerpts: retrieved.evidence.filter(item => item.mandatory !== true),
+            source_refs: retrieved.source_refs,
+            limits: this.#contextPackLimits,
+            token_counter: this.#tokenCounter,
+            created_at: retrieved.created_at,
+            mcp_response_budget: { max_response_bytes: 65_536 },
+          });
+          const value = built;
+          const token_usage = {
+            context_input_tokens: value.budget.aggregate_generator_input_tokens,
+            context_output_reserved_tokens: value.budget.per_batch.reduce((sum, item) => sum + item.reserved_output_tokens, 0),
+            context_batch_count: value.batches.length,
+            context_omitted_optional_count: value.omitted_optional_items.length,
+            context_truncated_optional_count: value.truncated_optional_items.length,
+            context_estimated: value.budget.aggregate_input_measurement_mode === 'estimate' ? 1 : 0,
+          };
+          return { ok: true as const, value, token_usage };
         } catch {
-          return { ok: false as const, error: localFailure('context_pack', 'invalid_output', 'Retrieval returned an invalid context pack.') };
+          return { ok: false as const, error: localFailure('context_pack', 'invalid_output', 'Retrieved evidence could not be assembled into valid bounded context batches.') };
         }
-      }, (value) => this.#store.saveContextPack(project, runId, owner, value));
+      }, (value, tokenUsage) => this.#store.saveContextPackBuild(project, runId, owner, value, tokenUsage));
       if (!context.ok) return this.#finishFailure(project, runId, owner, context.error);
+      if (context.value.status === 'blocked') return this.#finishFailure(project, runId, owner, localFailure('context_pack', 'capacity_exceeded', 'Mandatory QA context could not fit within the configured model and per-run token limits.'));
+      if (context.value.batches.length === 0) return this.#finishFailure(project, runId, owner, localFailure('context_pack', 'capacity_exceeded', 'No usable QA context batch was produced within the configured token limits.'));
       this.#progress(project, runId, owner, 'generation', 3, 5);
 
       const current = this.#store.getRun(project, runId);
       const priorDecision = this.#store.getLatestDecision(project, runId);
       const generationInput = {
-        context: context.value,
+        context: context.value.batches[0]!.context,
+        context_batches: context.value.batches.map(batch => batch.context),
+        generator_instructions: context.value.generator_instructions,
+        context_budget: context.value.budget,
         prior_scenarios: current.scenarios,
         feedback: priorDecision?.decision === 'request_changes' ? priorDecision.feedback : [],
         idempotency_key: `qa-generation:${runId}:${priorDecision?.decision_id ?? 'initial'}`,
       };
-      const generated = await this.#stage(project, runId, owner, deadline, 'generation', generationInput, async () => await this.#generation.generate({
-        project,
-        request: current.request,
-        context: context.value,
-        prior_scenarios: current.scenarios,
-        feedback: generationInput.feedback,
-        idempotency_key: generationInput.idempotency_key,
-      }));
+      const priorGenerationUsage = this.#store.readStageResult(project, runId, 'generation')?.token_usage;
+      const generated = await this.#stage(project, runId, owner, deadline, 'generation', generationInput, async () => {
+        const response = await this.#generation.generate({
+          project,
+          request: current.request,
+          context: context.value.batches[0]!.context,
+          context_batches: context.value.batches.map(batch => batch.context),
+          generator_instructions: context.value.generator_instructions,
+          context_budget: context.value.budget,
+          prior_scenarios: current.scenarios,
+          feedback: generationInput.feedback,
+          idempotency_key: generationInput.idempotency_key,
+        });
+        if (!response.ok) return response;
+        const previousUsage = priorGenerationUsage ?? {};
+        const currentUsage = response.token_usage ?? response.value.token_usage;
+        const token_usage = accumulateTokenUsage(previousUsage, currentUsage);
+        return { ...response, token_usage, value: { ...response.value, token_usage } };
+      });
       if (!generated.ok) return this.#finishFailure(project, runId, owner, generated.error);
       const checked = this.#validateGenerated(
         project,
@@ -526,22 +608,23 @@ export class QaOrchestrator {
     stage: QaOrchestrationStage,
     input: unknown,
     action: () => Promise<QaStageResponse<T>>,
-    persist?: (value: T) => QaStageResult,
+    persist?: (value: T, tokenUsage?: Readonly<Record<string, number>>) => QaStageResult,
   ): Promise<StageValue<T>> {
-    const write = persist ?? ((value: T) => this.#store.writeStageResult({
+    const write = persist ?? ((value: T, tokenUsage?: Readonly<Record<string, number>>) => this.#store.writeStageResult({
       project,
       run_id: runId,
       owner_id: owner,
       stage,
       input,
       payload: value,
+      ...(tokenUsage ? { token_usage: tokenUsage } : {}),
     }));
     const cached = this.#store.readStageResult(project, runId, stage);
     if (cached && cached.input_hash === hashStageInput(stage, input)) return { ok: true, value: cached.payload as T, reused: true };
     const response = await this.#invoke(stage, action, deadline);
     if (!response.ok) return response;
     try {
-      const stored = write(response.value);
+      const stored = write(response.value, response.token_usage);
       return { ok: true, value: stored.payload as T, reused: stored.reused };
     } catch (error) {
       return { ok: false, error: exceptionFailure(stage, error) };
@@ -589,11 +672,11 @@ export class QaOrchestrator {
   #validateGenerated(
     project: QaProjectIdentity,
     requirements: readonly Requirement[],
-    value: { scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport },
+    value: { scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport; token_usage?: Readonly<Record<string, number>> },
     priorRevision?: string,
     priorScenarios: readonly Scenario[] = [],
     feedback: Decision['feedback'] = [],
-  ): QaStageResponse<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }> {
+  ): QaStageResponse<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport; token_usage?: Readonly<Record<string, number>> }> {
     try {
       if (typeof value.scenario_set_revision !== 'string' || value.scenario_set_revision.length === 0 || value.scenario_set_revision.length > 256) return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned an invalid scenario set revision.') };
       if (priorRevision && value.scenario_set_revision === priorRevision) return { ok: false, error: localFailure('validation', 'invalid_output', 'Revision generation must publish a new scenario set revision.') };
@@ -629,7 +712,7 @@ export class QaOrchestrator {
           }
         }
       }
-      return { ok: true, value: { scenario_set_revision: value.scenario_set_revision, scenarios, coverage } };
+      return { ok: true, value: { scenario_set_revision: value.scenario_set_revision, scenarios, coverage, ...(value.token_usage ? { token_usage: value.token_usage } : {}) } };
     } catch {
       return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned scenarios that do not match QA contract v1.') };
     }

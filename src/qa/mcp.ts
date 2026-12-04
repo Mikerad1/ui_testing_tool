@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   McpQaCancelRequest,
   McpQaCancelResponse,
@@ -20,12 +21,14 @@ import type {
 import type { QaReportWriteAuthorization } from './jira-report-publisher.js';
 
 export type QaMcpHostAuthorization = {
-  /** Trusted-host assertion after explicit user instruction; it is not independently verified by UMB. */
+  /** Set only after the trusted host explicitly confirms the exact request scope. */
   review_authorized: boolean;
+  review_authorization_scope_hash?: string;
   /** Required for approve_and_execute and must be supplied only after explicit human approval. */
   execution_authorization?: NonNullable<Decision['host_authorization']>;
   /** Explicit user authorization for a bounded evidence excerpt read. */
   evidence_read_authorized: boolean;
+  evidence_read_scope_hash?: string;
   /** Fresh one-use authorization bound to an exact Jira report publication. */
   report_publication_authorization?: QaReportWriteAuthorization;
 };
@@ -35,10 +38,48 @@ export type QaMcpHostAuthorizationRequest = {
   session_id: string;
   run_id: string;
   action: 'review' | 'evidence_read' | 'publish_report';
+  review?: {
+    decision: 'approve_and_execute' | 'request_changes' | 'reject';
+    revision: string;
+    scenario_ids: readonly string[];
+    feedback_sha256: string;
+    feedback_count: number;
+    feedback_preview?: readonly string[];
+  };
+  evidence?: { cursor?: string; limit: number };
   issue_key?: string;
   site?: string;
   operation?: 'publish_qa_report';
 };
+
+export function qaMcpAuthorizationScopeHash(request: QaMcpHostAuthorizationRequest): string {
+  const scope = {
+    project: { project_id: request.project.project_id, environment_id: request.project.environment_id },
+    session_id: request.session_id,
+    run_id: request.run_id,
+    action: request.action,
+    ...(request.review ? { review: {
+      decision: request.review.decision,
+      revision: request.review.revision,
+      scenario_ids: [...request.review.scenario_ids],
+      feedback_sha256: request.review.feedback_sha256,
+      feedback_count: request.review.feedback_count,
+    } } : {}),
+    ...(request.evidence ? { evidence: { cursor: request.evidence.cursor ?? '', limit: request.evidence.limit } } : {}),
+    ...(request.issue_key ? { issue_key: request.issue_key } : {}),
+    ...(request.site ? { site: request.site } : {}),
+    ...(request.operation ? { operation: request.operation } : {}),
+  };
+  return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+}
+
+export function qaMcpFeedbackHash(feedback: readonly { scenario_id: string; requirement_id?: string; comment: string }[] | undefined): string {
+  return createHash('sha256').update(JSON.stringify((feedback ?? []).map(item => ({
+    scenario_id: item.scenario_id,
+    ...(item.requirement_id ? { requirement_id: item.requirement_id } : {}),
+    comment: item.comment,
+  })))).digest('hex');
+}
 
 export type QaMcpOperationContext = {
   session_id: string;

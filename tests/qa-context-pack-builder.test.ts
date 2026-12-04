@@ -54,7 +54,7 @@ function input(overrides: Partial<BuildContextPacksInput> = {}): BuildContextPac
 test('packs each requirement atomically and keeps QA-01 packs valid', () => {
   const result = buildContextPacks(input({
     requirements: [requirement('one', 'A'.repeat(700)), requirement('two', 'B'.repeat(700))],
-    limits: {max_context_tokens: 1_200, reserved_output_tokens: 100, max_input_tokens_per_run: 10_000},
+    limits: {max_context_tokens: 2_000, reserved_output_tokens: 100, max_input_tokens_per_run: 10_000},
   }));
 
   assert.equal(result.status, 'complete');
@@ -69,7 +69,7 @@ test('packs each requirement atomically and keeps QA-01 packs valid', () => {
 test('returns feasible partial batches and a blocked report for an irreducible mandatory requirement', () => {
   const result = buildContextPacks(input({
     requirements: [requirement('small-a'), requirement('too-large', 'X'.repeat(2_000)), requirement('small-b')],
-    limits: {max_context_tokens: 1_000, reserved_output_tokens: 100, max_input_tokens_per_run: 10_000},
+    limits: {max_context_tokens: 2_000, reserved_output_tokens: 100, max_input_tokens_per_run: 10_000},
   }));
 
   assert.equal(result.status, 'blocked');
@@ -89,7 +89,7 @@ test('deterministically prefixes an optional excerpt and omits duplicate content
   const result = buildContextPacks(input({
     mandatory_evidence: [mandatory],
     optional_excerpts: [duplicate, longOptional],
-    limits: {max_context_tokens: baselineInput + 1_000, reserved_output_tokens: 100, max_input_tokens_per_run: 10_000},
+    limits: {max_context_tokens: baselineInput + 2_000, reserved_output_tokens: 100, max_input_tokens_per_run: 10_000},
   }));
 
   assert.equal(result.status, 'complete');
@@ -113,6 +113,29 @@ test('uses one injected estimate counter and reports separate model and MCP budg
   assert.equal(result.budget.mcp_response.max_response_bytes, 4_096);
   assert.equal(result.budget.mcp_response.measured, false);
   assert.equal(result.budget.mcp_response.enforcement, 'transport_adapter');
+});
+
+test('measures the serialized per-batch generator request and complete context pack', () => {
+  const generationRequest = {
+    contract_version: 1 as const,
+    project,
+    requirement_ids: ['one', 'two'],
+    source_refs: [requirement('one').source_refs[0]!],
+    requested_by: 'builder-test',
+    requested_at: '2026-12-03T12:00:00.000Z',
+    idempotency_key: 'builder-exact-count',
+    limits: {max_scenarios: 20, max_evidence_chunks: 50},
+  };
+  const instructions = 'Generate QA scenarios from the supplied context.';
+  const result = buildContextPacks(input({generation_request: generationRequest, instructions}));
+  const batch = result.batches[0]!;
+  const measuredRequest = {
+    ...generationRequest,
+    requirement_ids: ['one'],
+    limits: {max_scenarios: 20, max_evidence_chunks: 0},
+  };
+  const serializedGeneratorInput = JSON.stringify({contract_version: 1, request: measuredRequest, context: batch.context, instructions});
+  assert.equal(batch.budget.generator_input_tokens, serializedGeneratorInput.length);
 });
 
 test('caps aggregate generator input across packs and blocks the next mandatory item', () => {

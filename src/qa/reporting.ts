@@ -17,6 +17,7 @@ import {
 } from './contracts/index.js';
 import { type QaExecutionAttemptSnapshot, type QaReportRunSnapshot } from './persistence.js';
 import { parseGherkin, renderScenario } from './validation.js';
+import { ContextPackBuildResultSchema, summarizeContextPackBuild } from './context-pack-builder.js';
 
 export type QaReportState = 'draft' | 'reviewed' | 'executed' | 'failed' | 'blocked' | 'cancelled';
 export type QaReportScenarioStatus = 'draft' | 'approved' | 'changes_requested' | 'rejected' | 'executing' | 'passed' | 'failed' | 'blocked' | 'not_run' | 'cancelled';
@@ -29,6 +30,7 @@ export type QaReportSupplement = {
   change_risks?: QaReportAvailability<QaReportRisk>;
   context_omissions?: QaReportAvailability<QaReportOmission>;
   unresolved_questions?: QaReportAvailability<QaReportQuestion>;
+  context_budget?: ReturnType<typeof summarizeContextPackBuild>;
 };
 
 export interface QaReportSupplementPort {
@@ -70,6 +72,7 @@ export type QaReportDocument = {
   };
   coverage: QaReportCoverage;
   token_usage: Readonly<Record<string, number>>;
+  context_budget?: ReturnType<typeof summarizeContextPackBuild>;
   scenarios: readonly QaReportScenario[];
   execution_attempts: readonly QaExecutionAttemptSnapshot[];
   change_risks: QaReportAvailability<QaReportRisk>;
@@ -112,6 +115,7 @@ export type QaReportResultView = {
   };
   token_usage: Readonly<Record<string, number>>;
   token_usage_truncated: boolean;
+  context_budget?: ReturnType<typeof summarizeContextPackBuild>;
   sections: {
     change_risks: QaReportResultSection<QaReportRisk>;
     context_omissions: QaReportResultSection<QaReportOmission>;
@@ -125,6 +129,7 @@ export type QaReportResultView = {
 
 export interface QaReportDataPort {
   getReportSnapshot(project: QaProjectIdentity, runId: string): QaReportRunSnapshot;
+  readStageResult?(project: QaProjectIdentity, runId: string, stage: string): { payload: unknown } | null;
 }
 
 export type QaReportLimits = { max_file_bytes?: number; max_total_bytes?: number; max_result_page_bytes?: number };
@@ -260,6 +265,7 @@ export function buildQaReportDocument(
     } : {}),
     coverage: { generated, approved_only: approvedCoverage, observed_pass: passingCoverage },
     token_usage: run.token_usage,
+    ...(supplement.context_budget ? { context_budget: supplement.context_budget } : {}),
     scenarios,
     execution_attempts: reportAttempts,
     change_risks: normalizeAvailability(supplement.change_risks, knownSecrets),
@@ -406,6 +412,7 @@ export class QaReportingService {
       },
       token_usage: boundedTokenUsage(doc.token_usage),
       token_usage_truncated: Object.keys(doc.token_usage).length > 50,
+      ...(doc.context_budget ? { context_budget: doc.context_budget } : {}),
       sections: {
         change_risks: truncateAvailability(doc.change_risks),
         context_omissions: truncateAvailability(doc.context_omissions),
@@ -451,6 +458,17 @@ export class QaReportingService {
       } catch {
         supplement = {};
       }
+    }
+    const contextStage = this.#data.readStageResult?.(project, runId, 'context_pack');
+    const contextBuild = ContextPackBuildResultSchema.safeParse(contextStage?.payload);
+    if (contextBuild.success) {
+      const contextBudget = summarizeContextPackBuild(contextBuild.data);
+      const contextOmissions = contextBudget.samples.map(sample => ({ item_id: sample.item_id, reason: `${sample.action}:${sample.reason}` }));
+      supplement = {
+        ...supplement,
+        context_budget: contextBudget,
+        ...(contextOmissions.length ? { context_omissions: { status: 'available', items: contextOmissions } } : {}),
+      };
     }
     return buildQaReportDocument(snapshot, supplement, this.#knownSecrets);
   }
@@ -649,6 +667,16 @@ function renderMarkdown(doc: QaReportDocument): string {
   }
   lines.push('## Change risks', '', availabilityMarkdown(doc.change_risks, item => `${item.category}: ${item.summary}`));
   lines.push('', '## Context omissions', '', availabilityMarkdown(doc.context_omissions, item => `${item.item_id}: ${item.reason}`));
+  if (doc.context_budget) {
+    lines.push('', '## Context budget', '',
+      `- **Status:** ${doc.context_budget.status}`,
+      `- **Batches:** ${doc.context_budget.batch_count}`,
+      `- **Input tokens:** ${doc.context_budget.aggregate_input_tokens} / ${doc.context_budget.max_input_tokens_per_run} (${doc.context_budget.input_measurement_mode})`,
+      `- **Reserved output tokens per batch:** ${doc.context_budget.reserved_output_tokens_per_batch}`,
+      `- **Omitted / truncated / blocked:** ${doc.context_budget.omitted_optional_count} / ${doc.context_budget.truncated_optional_count} / ${doc.context_budget.blocked_mandatory_count}`,
+      `- **Omission samples truncated:** ${doc.context_budget.samples_truncated ? 'yes' : 'no'}`,
+    );
+  }
   lines.push('', '## Unresolved questions', '', availabilityMarkdown(doc.unresolved_questions, item => `${item.question_id}: ${item.text}`));
   lines.push('', '## Execution history', '');
   if (doc.execution_attempts.length === 0) lines.push('No execution attempts are recorded.');
@@ -766,6 +794,7 @@ function boundResultView(view: QaReportResultView, maxBytes: number, offset: num
     else if (result.sections.unresolved_questions.status === 'available' && result.sections.unresolved_questions.items.length) result = { ...result, sections: { ...result.sections, unresolved_questions: { ...result.sections.unresolved_questions, items: result.sections.unresolved_questions.items.slice(0, -1), truncated: true } } };
     else if (result.sections.context_omissions.status === 'available' && result.sections.context_omissions.items.length) result = { ...result, sections: { ...result.sections, context_omissions: { ...result.sections.context_omissions, items: result.sections.context_omissions.items.slice(0, -1), truncated: true } } };
     else if (result.sections.change_risks.status === 'available' && result.sections.change_risks.items.length) result = { ...result, sections: { ...result.sections, change_risks: { ...result.sections.change_risks, items: result.sections.change_risks.items.slice(0, -1), truncated: true } } };
+    else if (result.context_budget?.samples.length) result = { ...result, context_budget: { ...result.context_budget, samples: result.context_budget.samples.slice(0, -1), samples_truncated: true } };
     else throw new QaReportError('capacity_exceeded', 'QA report result view exceeds the configured response byte limit.');
   }
   return result;

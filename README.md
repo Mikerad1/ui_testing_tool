@@ -233,7 +233,7 @@ umb agent doctor --runtime copilot
 
 Omitting `--skill` keeps managing the existing `umb-ui-testing` skill. Use `--skill umb-qa-workflow` with install/list/doctor/uninstall to select the QA workflow skill explicitly. Codex paths are `<project>/.agents/skills/<skill>/SKILL.md` and `~/.agents/skills/<skill>/SKILL.md`. Copilot CLI and VS Code Copilot share `<project>/.github/skills/<skill>/SKILL.md` and `~/.copilot/skills/<skill>/SKILL.md`. Install `umb-qa-workflow` separately from `umb-ui-testing`; the QA skill loads the existing UI testing skill only after a reviewed execution handoff.
 
-The installer only installs skill files; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up UMB MCP and any separate Jira MCP in the host yourself. For QA, configure the project's `qa` section, provider allowlist, repository mapping, safe test environment, and provider credentials as described in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md) and [CLI reference](docs/CLI_CONFIG_MCP_REFERENCE.md). `agent doctor` checks local installation/runtime diagnostics, not host recognition. For a real-host smoke, start a fresh Codex or Copilot session, explicitly invoke `umb-qa-workflow` with a synthetic ticket key, verify project selection and the bounded QA tool sequence, then verify that the already-installed `umb-ui-testing` instructions load after an approved claim. Copilot offers `/skills get umb-qa-workflow` and `/umb-qa-workflow`; Codex can explicitly reference the skill with `$umb-qa-workflow`. Fixture transcripts do not prove host recognition; report recognition only after observing it in each host.
+The installer only installs skill files; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up UMB MCP in the host yourself. The QA runtime reads ticket data through the project's configured read-only Jira provider; a separate Jira MCP is only needed for other Jira actions such as ordinary comments. For QA, configure the project's `qa` section, provider allowlist, repository mapping, safe test environment, and provider credentials as described in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md) and [CLI reference](docs/CLI_CONFIG_MCP_REFERENCE.md). `agent doctor` checks local installation/runtime diagnostics, not host recognition. For a real-host smoke, start a fresh Codex or Copilot session, explicitly invoke `umb-qa-workflow` with a synthetic ticket key, verify project selection and the bounded QA tool sequence, then verify that the already-installed `umb-ui-testing` instructions load after an approved claim. Copilot offers `/skills get umb-qa-workflow` and `/umb-qa-workflow`; Codex can explicitly reference the skill with `$umb-qa-workflow`. Fixture transcripts do not prove host recognition; report recognition only after observing it in each host.
 
 ## Memory, YAML seeds, and spaCy
 
@@ -243,9 +243,9 @@ Persistent graph memory is available for context/search/read and reuse across UM
 
 ## Optional Jira path — not authorized for writes
 
-For Jira-backed work, supply an explicit issue key and configure your Jira MCP independently; use it to read that issue's description/custom fields and, when authorized, for normal Jira comments. UMB has no issue discovery, no general UMB Jira client, and does not configure or replace your Jira MCP. The skill requires the exact supplied key and forbids searching/selecting issues.
+For QA, supply an explicit issue key and configure the project's read-only Jira provider; UMB reads only that issue's description and configured acceptance-criteria fields. The runtime does not search for or select Jira issues. Configure a separate Jira MCP if you need normal Jira comments or other Jira actions. The workflow skill requires the exact supplied key and forbids issue discovery/search/selection.
 
-UMB's only narrow Jira write surfaces are the experimental CLI screenshot-comment publisher and `jira_publish_screenshot_table` MCP tool. They are not general comment/reporting clients: the MCP tool publishes a bounded table with a managed screenshot; use your separately configured Jira MCP for ordinary comments. These publishers can target production projects, but every write still requires fresh, exact task authorization for the issue, site, and operation.
+UMB's Jira write surfaces are the experimental CLI screenshot-comment publisher, `jira_publish_screenshot_table` MCP tool, and the QA report publisher. The QA report publisher is separate from report retrieval and local export, dry-run by default, and requires fresh trusted-host authorization for the exact issue, site, and operation. These are narrow publishers rather than general Jira comment clients; use a separately configured Jira MCP for ordinary comments. Every write requires fresh, exact task authorization.
 
 #### Credentials and MCP-host setup
 
@@ -323,7 +323,7 @@ Keep credentials out of YAML, shell history, source control, and model-visible a
 - [QA Engine shared contracts (v1)](docs/QA_ENGINE_CONTRACTS.md) and [versioned fixtures](tests/fixtures/qa-contracts.ts)
 - [Release bundles and platform notes](#release-and-platform-notes)
 
-The operational reference documents implemented interfaces; the PRDs provide requirements and broader product context. The QA Engine contracts define reusable schemas and provider ports only; they are not yet exposed through UMB MCP tools.
+The operational reference documents implemented interfaces; the PRDs provide requirements and broader product context. The QA Engine contracts define the shared schemas and provider ports used by the QA-enabled HTTP and stdio runtime. See [QA Engine runtime integration](docs/QA_ENGINE_RUNTIME.md) for the current end-to-end flow and the remaining client-specific skill-recognition check.
 
 ## Release and platform notes
 

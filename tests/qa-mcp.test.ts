@@ -16,6 +16,7 @@ import type { Config } from '../src/config/config.js';
 import type { ExecutionReference, QaProjectIdentity, Scenario } from '../src/qa/contracts/index.js';
 import { FakeQaMcpWorkflowPort } from './fixtures/qa-mcp-workflow.js';
 import { qaContractFixtures } from './fixtures/qa-contracts.js';
+import { qaMcpAuthorizationScopeHash } from '../src/qa/mcp.js';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const qaToolNames=['qa_start','qa_status','qa_result','qa_cancel','qa_review','qa_execution_start','qa_execution_record'];
@@ -62,13 +63,22 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
   const projects:ServeProject[]=configs.map((config,index)=>({config,store:stores[index]!,projectRoot:root,knowledgeRoot:path.join(root,'knowledge'),createBrowser:browserStub}));
   const identities=projects.map(project=>({project_id:project.config.project.id,environment_id:project.store.memoryEnvironment}));
   const ports=new Map(identities.map(identity=>[identity.project_id,new FakeQaMcpWorkflowPort(identity,scenarioSet())]));
-  let evidenceAuthorized=false;let reviewAuthorized=true;let betaProviderAvailable=true;
+  let evidenceAuthorized=false;let reviewAuthorized=true;let tamperReviewScope=false;let betaProviderAvailable=true;
   let stop:(()=>Promise<void>)|undefined;
   let client:Client|undefined;let transport:StreamableHTTPClientTransport|undefined;
   const browser=browserStub();
   const base=`http://127.0.0.1:${mcpPort}/mcp`;
   try{
-    stop=await serve(configs[0]!,stores[0]!,browser,{projects,maxBrowserContexts:3,qaWorkflowProvider:project=>project.config.project.id==='qa-beta'&&!betaProviderAvailable?undefined:ports.get(project.config.project.id),qaHostAuthorization:async({action})=>({review_authorized:reviewAuthorized,evidence_read_authorized:action==='evidence_read'&&evidenceAuthorized,execution_authorization:{source:'authenticated_host',explicit_human_approval:true,authorization_id:'host-approval-1',authorized_at:'2026-12-03T12:10:00.000Z'}})});
+    stop=await serve(configs[0]!,stores[0]!,browser,{projects,maxBrowserContexts:3,qaWorkflowProvider:project=>project.config.project.id==='qa-beta'&&!betaProviderAvailable?undefined:ports.get(project.config.project.id),qaHostAuthorization:async request=>{
+      const scope_hash=qaMcpAuthorizationScopeHash(request);
+      return{
+        review_authorized:request.action==='review'&&reviewAuthorized,
+        ...(request.action==='review'?{review_authorization_scope_hash:tamperReviewScope?'0'.repeat(64):scope_hash}:{}),
+        evidence_read_authorized:request.action==='evidence_read'&&evidenceAuthorized,
+        ...(request.action==='evidence_read'?{evidence_read_scope_hash:scope_hash}:{}),
+        ...(request.action==='review'?{execution_authorization:{source:'authenticated_host' as const,explicit_human_approval:true as const,authorization_id:'host-approval-1',authorized_at:'2026-12-03T12:10:00.000Z',scope_hash}}:{}),
+      };
+    }});
     const unauthenticated=await fetch(base,{method:'POST',headers:{accept:'application/json, text/event-stream','content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'unauthenticated',version:'1'}}})});
     assert.equal(unauthenticated.status,401,'existing HTTP bearer auth protects the new tools');
     const clientTransport=new StreamableHTTPClientTransport(new URL(base),{
@@ -147,14 +157,20 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     await client.callTool({name:'project_select',arguments:{project_id:'qa-alpha'}});
 
     reviewAuthorized=false;
-    const missingReviewAuthorization=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'No trusted host authorization.'}],request_id:'review-no-auth'}}) as any;
+    const missingReviewAuthorization=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',scenario_ids:['scenario-search'],feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'No trusted host authorization.'}],request_id:'review-no-auth'}}) as any;
     assert.equal(errCode(missingReviewAuthorization),'unauthorized');
     reviewAuthorized=true;
-    const changeRequest=data(await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'Add a negative result assertion.'}],request_id:'review-changes'}}) as any);
+    const reviewsBeforeScopeMismatch=portA.calls.review;
+    tamperReviewScope=true;
+    const mismatchedScope=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'reject',scenario_ids:['scenario-search'],request_id:'review-wrong-scope'}}) as any;
+    assert.equal(errCode(mismatchedScope),'unauthorized','a host attestation for a different review scope cannot authorize this call');
+    assert.equal(portA.calls.review,reviewsBeforeScopeMismatch,'the workflow provider is not called with a mismatched authorization');
+    tamperReviewScope=false;
+    const changeRequest=data(await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',scenario_ids:['scenario-search'],feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'Add a negative result assertion.'}],request_id:'review-changes'}}) as any);
     assert.equal(changeRequest.lifecycle.status,'revising');
-    const duplicateChange=data(await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'Add a negative result assertion.'}],request_id:'review-changes'}}) as any);
+    const duplicateChange=data(await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',scenario_ids:['scenario-search'],feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'Add a negative result assertion.'}],request_id:'review-changes'}}) as any);
     assert.equal(duplicateChange.created,false);
-    const conflictingReview=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'Different review under same ID.'}],request_id:'review-changes'}}) as any;
+    const conflictingReview=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'request_changes',scenario_ids:['scenario-search'],feedback:[{scenario_id:'scenario-search',requirement_id:'req-search',comment:'Different review under same ID.'}],request_id:'review-changes'}}) as any;
     assert.equal(errCode(conflictingReview),'conflict');
     portA.finishGeneration(started.run_id);
     const staleApproval=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'approve_and_execute',scenario_ids:['scenario-search'],request_id:'approval-stale'}}) as any;
@@ -221,6 +237,8 @@ test('QA-18 tools work over stdio with the same schemas and no token or stdout d
     const started=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'stdio-request'}}) as any);
     assert.equal(started.created,true);assert.equal(started.project.project_id,'qa-stdio-project');
     const status=data(await client.callTool({name:'qa_status',arguments:{run_id:started.run_id}}) as any);assert.equal(status.lifecycle.status,'generating');
+    const unsupportedConsent=await client.callTool({name:'qa_review',arguments:{run_id:started.run_id,revision:'set:1',decision:'reject',scenario_ids:['scenario-search'],request_id:'stdio-review-without-elicitation'}}) as any;
+    assert.equal(errCode(unsupportedConsent),'unauthorized','the default server denies authorization when the stdio client cannot elicit consent');
     const invalid=await client.callTool({name:'qa_start',arguments:{issue_key:'not-valid'}}) as any;assert.equal(errCode(invalid),'invalid_request');
     const stdout=(transport as any)._process?.stdout;
     assert.ok(stdout,'stdio transport owns a child process');

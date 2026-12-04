@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Store } from '../src/memory/store.js';
 import { BrowserController } from '../src/browser/controller.js';
@@ -17,6 +18,8 @@ import { qaFixtureConfig, qaFixtureOverrides, QA_ENVIRONMENT } from './fixtures/
 const MERGE_SHA = 'a'.repeat(40);
 const SOURCE_SHA = 'b'.repeat(40);
 const BASE_SHA = 'c'.repeat(40);
+const SECOND_MERGE_SHA = 'd'.repeat(40);
+const SECOND_SOURCE_SHA = 'e'.repeat(40);
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1');
@@ -72,6 +75,15 @@ function providerFetch(state: { issueReads: string[]; adoReads: string[]; writes
     lastMergeTargetCommit: { commitId: BASE_SHA },
     commits: [],
   };
+  const secondPullRequest = {
+    ...pullRequest,
+    pullRequestId: 72,
+    title: 'DEMO-1: add checkout confirmation regression coverage',
+    description: 'Adds the exact Jira requirement DEMO-1 to another merged change.',
+    sourceRefName: 'refs/heads/DEMO-1-confirmation-regression',
+    lastMergeCommit: { commitId: SECOND_MERGE_SHA },
+    lastMergeSourceCommit: { commitId: SECOND_SOURCE_SHA },
+  };
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const url = new URL(href);
@@ -91,13 +103,15 @@ function providerFetch(state: { issueReads: string[]; adoReads: string[]; writes
     }
     if (url.hostname === 'dev.azure.com') {
       state.adoReads.push(pathname);
-      if (/\/pullrequests$/u.test(pathname)) return json({ value: [{ pullRequestId: 71, title: pullRequest.title }] });
-      if (/\/pullrequests\/71$/u.test(pathname)) return json(pullRequest);
+      if (/\/pullrequests$/u.test(pathname)) return json({ value: [{ pullRequestId: 71, title: pullRequest.title }, { pullRequestId: 72, title: secondPullRequest.title }] });
+      if (/\/pullrequests\/(71|72)$/u.test(pathname)) return json(pathname.endsWith('/72') ? secondPullRequest : pullRequest);
       if (pathname.endsWith(`/commits/${MERGE_SHA}`)) return json({ commitId: MERGE_SHA });
-      if (pathname.endsWith('/pullrequests/71/iterations')) return json({ value: [{ id: 1, commonRefCommit: { commitId: BASE_SHA } }] });
+      if (pathname.endsWith(`/commits/${SECOND_MERGE_SHA}`)) return json({ commitId: SECOND_MERGE_SHA });
+      if (/\/pullrequests\/(71|72)\/iterations$/u.test(pathname)) return json({ value: [{ id: 1, commonRefCommit: { commitId: BASE_SHA } }] });
       if (pathname.endsWith('/pullrequests/71/iterations/1/changes')) return json({ changeEntries: [{ changeType: 'add', item: { path: '/src/checkout.ts' } }] });
+      if (pathname.endsWith('/pullrequests/72/iterations/1/changes')) return json({ changeEntries: [{ changeType: 'edit', item: { path: '/src/confirmation.ts' } }] });
       if (pathname.endsWith('/items')) return json({ contentMetadata: { isBinary: false }, content: `if (checkoutValid) return 'Checkout complete';` });
-      if (pathname.endsWith('/pullrequests/71/threads')) return json({ value: [] });
+      if (/\/pullrequests\/(71|72)\/threads$/u.test(pathname)) return json({ value: [] });
       return json({ message: 'fixture Azure DevOps route not found' }, 404);
     }
     throw new Error(`Unexpected fixture request origin: ${url.origin}`);
@@ -134,7 +148,8 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
   const generation = qaFixtureOverrides().generation!;
   const environment = { ...process.env, JIRA_EMAIL: 'qa-fixture@example.test', QA_FIXTURE_JIRA_TOKEN: 'fixture-jira-token', QA_FIXTURE_ADO_TOKEN: 'fixture-ado-token' };
   let explicitExecutionApproval = false;
-  const authorizations: Array<{ action: string; issue_key?: string; site?: string; operation?: string }> = [];
+  let cancelNextElicitation = false;
+  const elicitationMessages: string[] = [];
   let stop: (() => Promise<void>) | undefined;
   let transport: StreamableHTTPClientTransport | undefined;
   let client: Client | undefined;
@@ -145,31 +160,22 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
       projectRoot: root,
       knowledgeRoot: config.knowledge.path,
       qaRuntimeOverrides: { fetch: providerFetch(state), environment, generation },
-      qaHostAuthorization: async request => {
-        authorizations.push({ action: request.action, issue_key: request.issue_key, site: request.site, operation: request.operation });
-        const now = new Date().toISOString();
-        if (request.action === 'review') return {
-          review_authorized: true,
-          evidence_read_authorized: false,
-          ...(explicitExecutionApproval ? { execution_authorization: { source: 'authenticated_host' as const, explicit_human_approval: true as const, authorization_id: 'fixture-review-auth', authorized_at: now } } : {}),
-        };
-        if (request.action === 'evidence_read') return { review_authorized: false, evidence_read_authorized: true };
-        return {
-          review_authorized: false,
-          evidence_read_authorized: false,
-          report_publication_authorization: {
-            source: 'authenticated_host', explicit_human_approval: true, authorization_id: randomUUID(),
-            authorized_at: now, issue_key: request.issue_key!, site: request.site!, operation: request.operation!,
-          },
-        };
-      },
     });
     const endpoint = `http://127.0.0.1:${mcpPort}/mcp`;
     transport = new StreamableHTTPClientTransport(new URL(endpoint), {
       requestInit: { headers: { authorization: `Bearer ${token}` } },
       fetch: async (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), accept: 'application/json, text/event-stream' } }),
     });
-    client = new Client({ name: 'qa-default-composition-fixture', version: '1.0.0' });
+    client = new Client({ name: 'qa-default-composition-fixture', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
+    client.setRequestHandler(ElicitRequestSchema, async request => {
+      elicitationMessages.push(request.params.message);
+      if (cancelNextElicitation) {
+        cancelNextElicitation = false;
+        return { action: 'cancel' };
+      }
+      if (request.params.message.includes('Decision: approve_and_execute') && !explicitExecutionApproval) return { action: 'decline' };
+      return { action: 'accept', content: { approved: true } };
+    });
     await client.connect(transport);
     const call = (name: string, args: Record<string, unknown> = {}) => client!.callTool({ name, arguments: args }) as Promise<any>;
     const toolNames = new Set((await client.listTools()).tools.map(tool => tool.name));
@@ -184,11 +190,21 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     assert.equal(duplicate.structuredContent.data.created, false);
     const runId = started.structuredContent.data.run_id as string;
     await waitForStatus(call, runId, 'awaiting_review');
+    const initialSummary = await call('qa_result', { run_id: runId, section: 'summary' });
+    assert.equal(initialSummary.structuredContent.data.result.context_budget.status, 'complete');
+    assert.equal(initialSummary.structuredContent.data.result.context_budget.batch_count, 1);
+    assert(initialSummary.structuredContent.data.result.token_usage.context_input_tokens > 0, 'the compact workflow result retains the context budget accounting');
+    assert.equal(initialSummary.structuredContent.data.result.references.filter((reference: any) => reference.kind === 'implementation').length, 2, 'both verified merged PR revisions are preserved through the normal collector');
+    assert(!JSON.stringify(initialSummary.structuredContent.data).includes('Checkout complete'), 'the summary never returns raw context evidence');
     assert(state.issueReads.includes('DEMO-1'), 'Jira was read for the exact supplied key');
     assert(state.issueReads.includes('DEMO-2'), 'the default linked-context component read the linked Jira parent');
     assert(state.adoReads.some(value => value.includes('/pullrequests/71/iterations/1/changes')), 'the configured ADO provider supplied changed files');
+    assert(state.adoReads.some(value => value.includes('/pullrequests/72/iterations/1/changes')), 'the collector preserved changed-code evidence from the second verified merged PR');
     assert(state.adoReads.some(value => value.endsWith('/items')), 'the provider read immutable content at the merge revision');
 
+    cancelNextElicitation = true;
+    const cancelledEvidenceRead = await call('qa_result', { run_id: runId, section: 'evidence', limit: 10 });
+    assert.equal(cancelledEvidenceRead.structuredContent.error.code, 'unauthorized', 'cancelling the MCP consent prompt denies the read');
     const evidencePage = await call('qa_result', { run_id: runId, section: 'evidence', limit: 10 });
     assert.equal(evidencePage.structuredContent.data.section, 'evidence');
     assert(evidencePage.structuredContent.data.evidence.some((item: any) => item.excerpt.includes('Checkout complete')), 'bounded context includes evidence from the implementation diff');
@@ -267,6 +283,8 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     const report = await call('qa_report', { run_id: runId, limit: 1 });
     assert.equal(report.structuredContent.data.scenarios[0].status, 'passed');
     assert.equal(report.structuredContent.data.scenarios[0].evidence_count, 3);
+    assert.equal(report.structuredContent.data.context_budget.batch_count, 1);
+    assert(report.structuredContent.data.token_usage.context_input_tokens > 0, 'the read-only report retains context and provider token details');
     const exported = await call('qa_export', { run_id: runId });
     assert.equal(exported.structuredContent.data.artifact_refs.length, 3);
     assert.deepEqual(new Set(exported.structuredContent.data.artifact_refs.map((item: any) => item.format)), new Set(['markdown', 'json', 'gherkin']));
@@ -275,6 +293,11 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
       const body = await readFile(absolute, 'utf8');
       assert(body.length > 0);
       assert.equal(Buffer.byteLength(body, 'utf8'), artifact.byte_length);
+      if (artifact.format === 'json') {
+        const exportedReport = JSON.parse(body);
+        assert.equal(exportedReport.context_budget.batch_count, 1);
+        assert.equal(exportedReport.token_usage.context_input_tokens, initialSummary.structuredContent.data.result.token_usage.context_input_tokens);
+      }
     }
     const exportedAgain = await call('qa_export', { run_id: runId });
     assert.equal(exportedAgain.structuredContent.data.reused, true);
@@ -295,7 +318,8 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     const published = await call('qa_publish_report', { run_id: runId, issue_key: 'DEMO-1', site, write: true });
     assert.equal(published.structuredContent.data.status, 'published');
     assert.equal(state.writes, 1, 'the fixture observed exactly one authorized Jira comment write');
-    assert(authorizations.some(item => item.action === 'publish_report' && item.issue_key === 'DEMO-1' && item.site === site && item.operation === QA_REPORT_PUBLICATION_OPERATION));
+    assert(elicitationMessages.some(message => message.includes('Jira issue: DEMO-1') && message.includes(`Jira site: ${site}`) && message.includes(`Operation: ${QA_REPORT_PUBLICATION_OPERATION}`)), 'publication confirmation names the exact issue, site, and operation');
+    assert(elicitationMessages.some(message => message.includes(`Project: ${config.project.id}`) && message.includes(`Environment: ${QA_ENVIRONMENT}`) && message.includes(`Run: ${runId}`)), 'confirmations identify the project, environment, and run');
     assert.deepEqual(projectIdentity, approved.structuredContent.data.project);
   } finally {
     await client?.close().catch(() => undefined);

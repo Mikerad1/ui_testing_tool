@@ -30,7 +30,7 @@ import {
   McpQaStatusRequestSchema, McpQaStatusResponseSchema,
   type QaProjectIdentity,
 } from '../qa/contracts/index.js';
-import { QaMcpError, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
+import { QaMcpError, qaMcpAuthorizationScopeHash, qaMcpFeedbackHash, type QaMcpHostAuthorization, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
 import { QaProjectRuntime, QaRuntimeError, type QaRuntimeOverrides } from '../qa/runtime.js';
 import { QA_REPORT_PUBLICATION_OPERATION } from '../qa/jira-report-publisher.js';
 
@@ -196,9 +196,47 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         return port;
       };
       const qaHostAuthorization=async(project:ServeProject,runId:string,request:Omit<QaMcpHostAuthorizationRequest,'project'|'session_id'|'run_id'>)=>{
-        if(!options.qaHostAuthorization)return undefined;
-        try{return await options.qaHostAuthorization({project:qaIdentity(project),session_id:session.id,run_id:runId,...request});}
-        catch{qaError('unauthorized','Trusted host authorization is unavailable.');}
+        const scopedRequest:QaMcpHostAuthorizationRequest={project:qaIdentity(project),session_id:session.id,run_id:runId,...request};
+        const scope_hash=qaMcpAuthorizationScopeHash(scopedRequest);
+        if(options.qaHostAuthorization){
+          try{
+            const authorization=await options.qaHostAuthorization(scopedRequest);
+            if(!authorization)return undefined;
+            if(request.action==='review'&&authorization.review_authorized&&authorization.review_authorization_scope_hash!==scope_hash)return undefined;
+            if(request.action==='review'&&authorization.execution_authorization?.scope_hash!==scope_hash)return undefined;
+            if(request.action==='evidence_read'&&authorization.evidence_read_authorized&&authorization.evidence_read_scope_hash!==scope_hash)return undefined;
+            if(request.action==='publish_report'&&authorization.report_publication_authorization?.scope_hash!==scope_hash)return undefined;
+            return authorization;
+          }catch{return undefined;}
+        }
+        const detail=request.action==='review'
+          ? `Decision: ${request.review!.decision}\nRevision: ${request.review!.revision}\nSelected scenarios: ${request.review!.scenario_ids.join(', ') || '(none)'}\nFeedback entries: ${request.review!.feedback_count}\nFeedback digest: ${request.review!.feedback_sha256}${request.review!.feedback_preview?.length ? `\nFeedback preview:\n${request.review!.feedback_preview.map(item=>`- ${item}`).join('\n')}` : ''}`
+          : request.action==='evidence_read'
+            ? `Evidence page cursor: ${request.evidence!.cursor ?? '(first page)'}\nEvidence page limit: ${request.evidence!.limit}`
+            : `Jira issue: ${request.issue_key}\nJira site: ${request.site}\nOperation: ${request.operation}`;
+        const message=`Authorize this QA operation?\nProject: ${scopedRequest.project.project_id}\nEnvironment: ${scopedRequest.project.environment_id}\nSession: ${scopedRequest.session_id}\nRun: ${scopedRequest.run_id}\nAction: ${scopedRequest.action}\n${detail}\n\nThis confirmation applies only to the exact scope shown above.`;
+        try{
+          const response=await session.server.server.elicitInput({
+            mode:'form',
+            message,
+            requestedSchema:{type:'object',properties:{approved:{type:'boolean',title:'Authorize this exact QA operation'}},required:['approved']},
+          });
+          if(response.action!=='accept'||response.content?.approved!==true)return undefined;
+          const authorized_at=new Date().toISOString();
+          const authorizationId=randomUUID();
+          if(request.action==='review')return{
+            review_authorized:true,
+            review_authorization_scope_hash:scope_hash,
+            evidence_read_authorized:false,
+            ...(request.review!.decision==='approve_and_execute'?{execution_authorization:{source:'authenticated_host' as const,explicit_human_approval:true as const,authorization_id:authorizationId,authorized_at,scope_hash}}:{}),
+          } satisfies QaMcpHostAuthorization;
+          if(request.action==='evidence_read')return{review_authorized:false,evidence_read_authorized:true,evidence_read_scope_hash:scope_hash} satisfies QaMcpHostAuthorization;
+          return{
+            review_authorized:false,
+            evidence_read_authorized:false,
+            report_publication_authorization:{source:'authenticated_host',explicit_human_approval:true,authorization_id:authorizationId,authorized_at,issue_key:request.issue_key!,site:request.site!,operation:request.operation!,scope_hash},
+          } satisfies QaMcpHostAuthorization;
+        }catch{return undefined;}
       };
       const qaContext=(project:ServeProject,host_authorization?:import('../qa/mcp.js').QaMcpHostAuthorization):QaMcpOperationContext=>({
         session_id:session.id,
@@ -231,22 +269,26 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_result','Read the compact QA summary or a bounded scenario-summary, full review-scenario, evidence, or approved execution-handoff page. Evidence pages require trusted-host authorization.',z.object({run_id:z.string().min(1).max(128),section:z.enum(['summary','scenarios','scenario_details','evidence','execution_handoff']).optional(),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),section=a.section??'summary';
-          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,{action:'evidence_read'}):undefined;
-          if(section==='evidence'&&!auth?.evidence_read_authorized)qaError('unauthorized','Evidence excerpts require explicit user authorization from the trusted host.');
           const request=McpQaResultRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,section,limit:qaPageLimit(project,a.limit),...(a.cursor?{cursor:a.cursor}:{})});
+          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,{action:'evidence_read',evidence:{cursor:request.cursor,limit:request.limit}}):undefined;
+          if(section==='evidence'&&!auth?.evidence_read_authorized)qaError('unauthorized','Evidence excerpts require explicit user authorization from the trusted host.');
+          if(section==='evidence'&&auth?.evidence_read_scope_hash!==qaMcpAuthorizationScopeHash({project:identity,session_id:session.id,run_id:a.run_id,action:'evidence_read',evidence:{cursor:request.cursor,limit:request.limit}}))qaError('unauthorized','Evidence authorization does not match this exact page request.');
           return qaResponse(McpQaResultResponseSchema,await port.result(request,qaContext(project,auth)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_cancel','Cancel generation/revision or request a cooperative stop for active QA execution.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaCancelRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,idempotency_key:`qa-cancel:${a.run_id}`});
           return qaResponse(McpQaCancelResponseSchema,await port.cancel(request,qaContext(project)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
-        strictTool('qa_review','Submit an explicit review decision bound to the exact scenario-set revision. Review authorization comes from the trusted host, not tool arguments.',z.object({run_id:z.string().min(1).max(128),revision:z.string().min(1).max(256),decision:z.enum(['approve_and_execute','request_changes','reject']),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100).optional(),feedback:z.array(z.object({scenario_id:z.string().min(1).max(128),requirement_id:z.string().min(1).max(128).optional(),comment:z.string().min(1).max(2000)}).strict()).max(100).optional(),request_id:z.string().min(1).max(256)}).strict(),async a=>{
-          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaReviewRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,revision:a.revision,decision:a.decision,...(a.scenario_ids?{scenario_ids:a.scenario_ids}:{}),...(a.feedback?{feedback:a.feedback}:{}),request_id:a.request_id});
-          const auth=await qaHostAuthorization(project,a.run_id,{action:'review'});
+        strictTool('qa_review','Submit a review decision bound to the exact scenario-set revision and explicit scenario selection. MCP host confirmation is required.',z.object({run_id:z.string().min(1).max(128),revision:z.string().min(1).max(256),decision:z.enum(['approve_and_execute','request_changes','reject']),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100),feedback:z.array(z.object({scenario_id:z.string().min(1).max(128),requirement_id:z.string().min(1).max(128).optional(),comment:z.string().min(1).max(2000)}).strict()).max(100).optional(),request_id:z.string().min(1).max(256)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaReviewRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,revision:a.revision,decision:a.decision,scenario_ids:a.scenario_ids,...(a.feedback?{feedback:a.feedback}:{}),request_id:a.request_id});
+          const feedbackPreview=a.feedback?.slice(0,5).map((item:{scenario_id:string;requirement_id?:string;comment:string})=>`${item.scenario_id}${item.requirement_id?` / ${item.requirement_id}`:''}: ${item.comment.slice(0,400)}`);
+          const auth=await qaHostAuthorization(project,a.run_id,{action:'review',review:{decision:a.decision,revision:a.revision,scenario_ids:a.scenario_ids,feedback_sha256:qaMcpFeedbackHash(a.feedback),feedback_count:a.feedback?.length??0,...(feedbackPreview?.length?{feedback_preview:feedbackPreview}:{})}});
           if(!auth)qaError('unauthorized','Review requires explicit authorization from the trusted host.');
           if(!auth.review_authorized)qaError('unauthorized','Review requires explicit authorization from the trusted host.');
+          const reviewScope=qaMcpAuthorizationScopeHash({project:identity,session_id:session.id,run_id:a.run_id,action:'review',review:{decision:a.decision,revision:a.revision,scenario_ids:a.scenario_ids,feedback_sha256:qaMcpFeedbackHash(a.feedback),feedback_count:a.feedback?.length??0}});
+          if(auth.review_authorization_scope_hash!==reviewScope)qaError('unauthorized','Review authorization does not match this exact decision, revision, and scenario selection.');
           const executionAuthorization=auth.execution_authorization;
-          if(a.decision==='approve_and_execute'&&(!executionAuthorization||executionAuthorization.source!=='authenticated_host'||executionAuthorization.explicit_human_approval!==true))qaError('unauthorized','Approval requires a trusted-host attestation of explicit human approval.');
+          if(a.decision==='approve_and_execute'&&(!executionAuthorization||executionAuthorization.source!=='authenticated_host'||executionAuthorization.explicit_human_approval!==true||executionAuthorization.scope_hash!==reviewScope))qaError('unauthorized','Approval requires a trusted-host attestation of explicit human approval for this exact scope.');
           return qaResponse(McpQaReviewResponseSchema,await port.review(request,qaContext(project,auth)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_execution_start','Atomically claim the approved QA manifest and return a bounded scenario handoff. This does not launch a browser.',z.object({run_id:z.string().min(1).max(128),revision:z.string().min(1).max(256),request_id:z.string().min(1).max(256)}).strict(),async a=>{
@@ -277,7 +319,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(a.write){
             auth=await qaHostAuthorization(project,a.run_id,{action:'publish_report',issue_key:a.issue_key,site:a.site,operation:QA_REPORT_PUBLICATION_OPERATION});
             const publication=auth?.report_publication_authorization;
-            if(!publication||publication.issue_key!==a.issue_key||publication.site!==a.site||publication.operation!==QA_REPORT_PUBLICATION_OPERATION)qaError('unauthorized','Jira publication requires fresh trusted-host authorization for this exact issue, site, and operation.');
+            const publicationScope=qaMcpAuthorizationScopeHash({project:qaIdentity(project),session_id:session.id,run_id:a.run_id,action:'publish_report',issue_key:a.issue_key,site:a.site,operation:QA_REPORT_PUBLICATION_OPERATION});
+            if(!publication||publication.issue_key!==a.issue_key||publication.site!==a.site||publication.operation!==QA_REPORT_PUBLICATION_OPERATION||publication.scope_hash!==publicationScope)qaError('unauthorized','Jira publication requires fresh trusted-host authorization for this exact issue, site, and operation.');
           }
           return runtime.publishReport(qaIdentity(project),a.run_id,{issue_key:a.issue_key,site:a.site,write:a.write},qaContext(project,auth));
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);

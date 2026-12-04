@@ -21,4 +21,5 @@ const store = new Store(config.memory.database, projectId, 'staging');
 const browser = { start: async () => undefined, close: async () => undefined } as unknown as BrowserController;
 const provider = new FakeQaMcpWorkflowPort({ project_id: projectId, environment_id: 'staging' });
 const stop = await serve(config, store, browser, { stdio: true, qaWorkflowProvider: () => provider });
-process.stdin.once('end', () => { void stop().finally(() => store.close()); });
+const keepAlive = setInterval(() => undefined, 60_000);
+process.stdin.once('end', () => { clearInterval(keepAlive); void stop().finally(() => store.close()); });

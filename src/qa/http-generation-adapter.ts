@@ -42,6 +42,8 @@ export function createHttpGenerationPort(options: HttpGenerationProviderOptions)
             contract_version: 1,
             request: input.request,
             context: input.context,
+            ...(input.instructions ? { instructions: input.instructions } : {}),
+            ...(input.max_output_tokens === undefined ? {} : { max_output_tokens: input.max_output_tokens }),
             ...(input.feedback?.length ? { feedback: input.feedback } : {}),
             ...(input.selected_scenarios?.length ? { selected_scenarios: input.selected_scenarios } : {}),
           }),

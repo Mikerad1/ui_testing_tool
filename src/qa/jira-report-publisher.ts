@@ -18,6 +18,8 @@ export type QaReportWriteAuthorization = {
   issue_key: string;
   site: string;
   operation: typeof QA_REPORT_PUBLICATION_OPERATION;
+  /** Hash of the exact project/session/run/action scope confirmed by the MCP host. */
+  scope_hash?: string;
 };
 
 export interface QaReportAuthorizationPort {
@@ -226,6 +228,7 @@ function validateAuthorization(value: QaReportWriteAuthorization | undefined, is
   const authorizedAt = Date.parse(value.authorized_at);
   const ageMs = now.getTime() - authorizedAt;
   if (value.source !== 'authenticated_host' || value.explicit_human_approval !== true || value.issue_key !== issueKey || value.site !== site || value.operation !== QA_REPORT_PUBLICATION_OPERATION
+    || (value.scope_hash !== undefined && !/^[a-f0-9]{64}$/iu.test(value.scope_hash))
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value.authorization_id) || !Number.isFinite(authorizedAt) || ageMs < -30_000 || ageMs > 5 * 60_000) {
     throw new QaReportPublicationError('authorization_denied', 'Host authorization is missing, stale, or does not match this exact Jira report write.');
   }

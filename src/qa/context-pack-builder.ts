@@ -3,13 +3,17 @@ import {
   EvidenceChunkSchema,
   QaProjectIdentitySchema,
   RequirementSchema,
+  QaRunRequestSchema,
   SourceRefSchema,
+  type QaContextBudgetSummary,
   type ContextPack,
   type EvidenceChunk,
   type QaProjectIdentity,
+  type QaRunRequest,
   type Requirement,
   type SourceRef,
 } from './contracts/index.js';
+import { z } from 'zod';
 
 export type TokenMeasurementMode = 'exact' | 'estimate';
 
@@ -40,6 +44,10 @@ export interface BuildContextPacksInput {
   readonly project: QaProjectIdentity;
   readonly instructions: string;
   readonly requirements: readonly Requirement[];
+  /** Per-batch request fields included in the generator payload. */
+  readonly generation_request?: QaRunRequest;
+  /** QA-01 metadata forwarded alongside every batch. */
+  readonly context_metadata?: Pick<ContextPack, 'retrieval' | 'warnings'>;
   readonly mandatory_evidence?: readonly EvidenceChunk[];
   readonly optional_excerpts?: readonly ContextPackExcerpt[];
   readonly source_refs?: readonly SourceRef[];
@@ -144,12 +152,111 @@ export interface ContextPackBuildResult {
   readonly budget: ContextPackBudgetReport;
 }
 
+export function summarizeContextPackBuild(build: ContextPackBuildResult, sampleLimit = 20): QaContextBudgetSummary {
+  const samples = [
+    ...build.omitted_optional_items.map(item => ({ item_id: item.evidence_id, action: 'omitted_optional' as const, reason: item.reason })),
+    ...build.truncated_optional_items.map(item => ({ item_id: item.evidence_id, action: 'truncated_optional' as const, reason: item.reason })),
+    ...build.blocked_mandatory_items.map(item => ({ item_id: item.item_id, action: 'blocked_mandatory' as const, reason: item.reason })),
+  ];
+  return {
+    status: build.status,
+    batch_count: build.batches.length,
+    aggregate_input_tokens: build.budget.aggregate_generator_input_tokens,
+    max_input_tokens_per_run: build.budget.max_input_tokens_per_run,
+    input_measurement_mode: build.budget.aggregate_input_measurement_mode,
+    reserved_output_tokens_per_batch: build.budget.generator_output.reserved_output_tokens_per_batch,
+    omitted_optional_count: build.omitted_optional_items.length,
+    truncated_optional_count: build.truncated_optional_items.length,
+    blocked_mandatory_count: build.blocked_mandatory_items.length,
+    samples: samples.slice(0, sampleLimit),
+    samples_truncated: samples.length > sampleLimit,
+  };
+}
+
+const TokenMeasurementModeSchema = z.enum(['exact', 'estimate']);
+const ContextPackBatchBudgetSchema = z.object({
+  batch_index: z.number().int().min(0).max(249),
+  generator_input_tokens: z.number().int().min(0).max(1_000_000_000),
+  reserved_output_tokens: z.number().int().min(0).max(1_000_000_000),
+  model_context_tokens: z.number().int().min(1).max(1_000_000_000),
+  input_measurement_mode: TokenMeasurementModeSchema,
+  output_measurement_mode: z.literal('configured_reserve'),
+  total_reserved_context_tokens: z.number().int().min(0).max(1_000_000_000),
+}).strict();
+const BlockedMandatoryItemSchema = z.object({
+  item_type: z.enum(['requirement', 'evidence']),
+  item_id: z.string().min(1).max(128),
+  source_refs: SourceRefSchema.array().max(100),
+  source_ids: z.array(z.string().min(1).max(128)).max(100),
+  required_input_tokens: z.number().int().min(0).max(1_000_000_000),
+  available_input_tokens: z.number().int().min(0).max(1_000_000_000),
+  reason: z.enum(['item_exceeds_pack_budget', 'run_input_cap_exceeded', 'no_requirement_anchor', 'contract_limit_exceeded']),
+}).strict();
+const OptionalOmissionSchema = z.object({
+  evidence_id: z.string().min(1).max(128),
+  source_refs: SourceRefSchema.array().max(100),
+  reason: z.enum(['duplicate_content', 'no_useful_prefix_fits', 'run_input_cap_exceeded', 'pack_budget_exceeded', 'contract_limit_exceeded']),
+  canonical_evidence_id: z.string().min(1).max(128).optional(),
+}).strict();
+const PrefixTruncationSchema = z.object({
+  evidence_id: z.string().min(1).max(128),
+  original_content_length: z.number().int().min(0),
+  included_content_length: z.number().int().min(0),
+  original_content_tokens: z.number().int().min(0),
+  included_content_tokens: z.number().int().min(0),
+  measurement_mode: TokenMeasurementModeSchema,
+  reason: z.literal('pack_budget_exceeded'),
+}).strict();
+const MergedEvidenceReferencesSchema = z.object({
+  canonical_evidence_id: z.string().min(1).max(128),
+  merged_evidence_ids: z.array(z.string().min(1).max(128)).min(1).max(500),
+  source_refs: SourceRefSchema.array().max(100),
+}).strict();
+
+/** Durable internal envelope; QA-01 ContextPack remains unchanged. */
+export const ContextPackBuildResultSchema = z.object({
+  status: z.enum(['complete', 'blocked']),
+  generator_instructions: z.string().max(20_000),
+  batches: z.array(z.object({
+    batch_index: z.number().int().min(0).max(249),
+    context: ContextPackSchema,
+    budget: ContextPackBatchBudgetSchema,
+  }).strict()).max(250),
+  blocked_mandatory_items: BlockedMandatoryItemSchema.array().max(1_000),
+  omitted_optional_items: OptionalOmissionSchema.array().max(5_000),
+  truncated_optional_items: PrefixTruncationSchema.array().max(5_000),
+  merged_evidence_references: MergedEvidenceReferencesSchema.array().max(5_000),
+  budget: z.object({
+    per_batch: ContextPackBatchBudgetSchema.array().max(250),
+    aggregate_generator_input_tokens: z.number().int().min(0).max(1_000_000_000),
+    max_input_tokens_per_run: z.number().int().min(1).max(1_000_000_000),
+    aggregate_input_measurement_mode: TokenMeasurementModeSchema,
+    generator_output: z.object({
+      reserved_output_tokens_per_batch: z.number().int().min(0).max(1_000_000_000),
+      measurement_mode: z.literal('configured_reserve'),
+    }).strict(),
+    mcp_response: z.object({
+      max_response_bytes: z.number().int().positive().optional(),
+      measured_response_bytes: z.number().int().nonnegative().optional(),
+      measured: z.literal(false),
+      enforcement: z.literal('transport_adapter'),
+    }).strict(),
+  }).strict(),
+}).strict();
+
 export class ContextPackBuilderError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ContextPackBuilderError';
   }
 }
+
+/** Conservative UTF-8 estimator used when a model-specific tokenizer is unavailable. */
+export const conservativeContextPackTokenCounter: ContextPackTokenCounter = {
+  measure(input) {
+    return { tokens: Math.ceil(Buffer.byteLength(input, 'utf8') / 4), mode: 'estimate' };
+  },
+};
 
 interface PackState {
   requirements: Requirement[];
@@ -181,7 +288,7 @@ const EMPTY_MEASUREMENT_MODE: TokenMeasurementMode = 'exact';
 /** Build one or more QA-01-valid context packs within the injected token budgets. */
 export function buildContextPacks(input: BuildContextPacksInput): ContextPackBuildResult {
   const normalized = normalizeInput(input);
-  const createdAt = input.created_at ?? new Date().toISOString();
+  const createdAt = normalized.created_at!;
   const evidence = canonicalizeEvidence(normalized.mandatory_evidence ?? [], normalized.optional_excerpts ?? []);
   const states: PackState[] = [];
   const blockedMandatoryItems: BlockedMandatoryItem[] = [];
@@ -243,7 +350,7 @@ export function buildContextPacks(input: BuildContextPacksInput): ContextPackBui
   const aggregateInputTokens = budgets.reduce((total, budget) => total + budget.generator_input_tokens, 0);
   const aggregateMode = budgets.some(budget => budget.input_measurement_mode === 'estimate') ? 'estimate' : EMPTY_MEASUREMENT_MODE;
 
-  return {
+  return ContextPackBuildResultSchema.parse({
     status: blockedMandatoryItems.length > 0 ? 'blocked' : 'complete',
     generator_instructions: normalized.instructions,
     batches,
@@ -268,7 +375,7 @@ export function buildContextPacks(input: BuildContextPacksInput): ContextPackBui
         enforcement: 'transport_adapter',
       },
     },
-  };
+  }) as ContextPackBuildResult;
 }
 
 function normalizeInput(input: BuildContextPacksInput): BuildContextPacksInput {
@@ -278,6 +385,14 @@ function normalizeInput(input: BuildContextPacksInput): BuildContextPacksInput {
 
   const project = QaProjectIdentitySchema.safeParse(input.project);
   if (!project.success) throw new ContextPackBuilderError('Project identity is invalid.');
+  const generationRequest = input.generation_request === undefined
+    ? undefined
+    : QaRunRequestSchema.safeParse(input.generation_request);
+  if (generationRequest && !generationRequest.success) throw new ContextPackBuilderError('Generator request does not match QA-01.');
+  if (generationRequest?.success && (generationRequest.data.project.project_id !== project.data.project_id
+    || generationRequest.data.project.environment_id !== project.data.environment_id)) {
+    throw new ContextPackBuilderError('Generator request and context pack belong to different projects or environments.');
+  }
   const requirements = RequirementSchema.array().safeParse(input.requirements);
   if (!requirements.success || requirements.data.length === 0) throw new ContextPackBuilderError('At least one requirement is required.');
   if (new Set(requirements.data.map(requirement => requirement.requirement_id)).size !== requirements.data.length) {
@@ -302,11 +417,13 @@ function normalizeInput(input: BuildContextPacksInput): BuildContextPacksInput {
   return {
     ...input,
     project: project.data,
+    ...(generationRequest?.success ? { generation_request: generationRequest.data } : {}),
     requirements: requirements.data,
     mandatory_evidence: mandatoryEvidence.data,
     optional_excerpts: optionalExcerpts.data,
     source_refs: sourceRefs.data,
     mcp_response_budget: mcpResponseBudget,
+    created_at: input.created_at ?? new Date().toISOString(),
   };
 }
 
@@ -391,7 +508,7 @@ function placeItem(
     ? emptyState()
     : states[existingIndex];
   if (!state) return undefined;
-  const candidate = stateWithItemsAndMeasurement(state, item.requirements, item.evidence, input);
+  const candidate = stateWithItemsAndMeasurement(state, item.requirements, item.evidence, input, createdAt);
   return canUseState(candidate, states, existingIndex, input, createdAt)
     ? {pack_index: existingIndex ?? states.length, state: candidate}
     : undefined;
@@ -406,7 +523,7 @@ function placeEvidenceInExistingPacks(
   for (let index = 0; index < states.length; index += 1) {
     const state = states[index];
     if (!state) continue;
-    const candidate = stateWithItemsAndMeasurement(state, [], [evidence], input);
+    const candidate = stateWithItemsAndMeasurement(state, [], [evidence], input, createdAt);
     if (canUseState(candidate, states, index, input, createdAt)) {
       return {pack_index: index, state: candidate};
     }
@@ -429,7 +546,7 @@ function placeOptionalPrefix(
     while (low < high) {
       const midpoint = Math.ceil((low + high) / 2);
       const prefixEvidence = evidenceWithPrefix(evidence, codePoints.slice(0, midpoint).join(''));
-      const candidate = stateWithItemsAndMeasurement(state, [], [prefixEvidence], input);
+      const candidate = stateWithItemsAndMeasurement(state, [], [prefixEvidence], input, createdAt);
       if (canUseState(candidate, states, index, input, createdAt)) low = midpoint;
       else high = midpoint - 1;
     }
@@ -437,7 +554,7 @@ function placeOptionalPrefix(
     const content = codePoints.slice(0, low).join('');
     if (content.trim().length === 0) continue;
     const prefixEvidence = evidenceWithPrefix(evidence, content);
-    const candidate = stateWithItemsAndMeasurement(state, [], [prefixEvidence], input);
+    const candidate = stateWithItemsAndMeasurement(state, [], [prefixEvidence], input, createdAt);
     if (!canUseState(candidate, states, index, input, createdAt)) continue;
     const originalMeasurement = measure(input.token_counter, evidence.content);
     const includedMeasurement = measure(input.token_counter, content);
@@ -518,25 +635,40 @@ function buildPack(state: PackState, input: BuildContextPacksInput, createdAt: s
       recorded_at: createdAt,
       source_refs: sourceRefs.slice(0, 100),
     },
+    ...(input.context_metadata?.retrieval ? { retrieval: input.context_metadata.retrieval } : {}),
+    ...(input.context_metadata?.warnings?.length ? { warnings: input.context_metadata.warnings } : {}),
   };
   const parsed = ContextPackSchema.safeParse(context);
   return parsed.success ? parsed.data : undefined;
 }
 
-function renderState(instructions: string, state: PackState): string {
-  return [
-    'Instructions:\n', instructions,
-    '\nRequirements:\n', state.requirements.map(requirement => JSON.stringify(requirement)).join('\n'),
-    '\nEvidence:\n', state.evidence.map(evidence => JSON.stringify(evidence)).join('\n'),
-  ].join('');
+function renderState(input: BuildContextPacksInput, state: PackState, createdAt: string): string {
+  const context = buildPack(state, input, createdAt);
+  if (!context) return '';
+  const request = input.generation_request
+    ? {
+      ...input.generation_request,
+      requirement_ids: state.requirements.map(requirement => requirement.requirement_id),
+      limits: {
+        max_scenarios: input.generation_request.limits?.max_scenarios ?? 100,
+        max_evidence_chunks: Math.min(input.generation_request.limits?.max_evidence_chunks ?? 500, context.evidence.length),
+      },
+    }
+    : undefined;
+  return JSON.stringify({
+    contract_version: 1,
+    ...(request ? { request } : {}),
+    context,
+    ...(input.instructions ? { instructions: input.instructions } : {}),
+  });
 }
 
 function emptyState(): PackState {
   return {requirements: [], evidence: [], input_tokens: 0, input_measurement_mode: EMPTY_MEASUREMENT_MODE};
 }
 
-function measureState(input: BuildContextPacksInput, state: PackState): PackState {
-  const measurement = measure(input.token_counter, renderState(input.instructions, state));
+function measureState(input: BuildContextPacksInput, state: PackState, createdAt = input.created_at ?? new Date().toISOString()): PackState {
+  const measurement = measure(input.token_counter, renderState(input, state, createdAt));
   return {...state, input_tokens: measurement.tokens, input_measurement_mode: measurement.mode};
 }
 
@@ -556,8 +688,9 @@ function stateWithItemsAndMeasurement(
   requirements: readonly Requirement[],
   evidence: readonly EvidenceChunk[],
   input: BuildContextPacksInput,
+  createdAt: string,
 ): PackState {
-  return measureState(input, stateWithItems(state, requirements, evidence));
+  return measureState(input, stateWithItems(state, requirements, evidence), createdAt);
 }
 
 function blockedItemForRequirement(requirement: Requirement, input: BuildContextPacksInput, states: readonly PackState[]): BlockedMandatoryItem {
@@ -579,7 +712,7 @@ function blockedItemForEvidence(candidate: CanonicalEvidence, input: BuildContex
   const probe = measureState(input, stateWithItems(emptyState(), [], [candidate.evidence]));
   const noAnchor = states.length === 0;
   const fitsContext = states.some(state => {
-    const candidateState = stateWithItemsAndMeasurement(state, [], [candidate.evidence], input);
+    const candidateState = stateWithItemsAndMeasurement(state, [], [candidate.evidence], input, input.created_at ?? new Date().toISOString());
     return candidateState.input_tokens + input.limits.reserved_output_tokens <= input.limits.max_context_tokens;
   });
   return {
