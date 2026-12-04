@@ -108,6 +108,13 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     const summary=data(await client.callTool({name:'qa_result',arguments:{run_id:started.run_id}}) as any);
     assert.equal(summary.section,'summary');assert.equal(summary.result.scenario_count,2);assert.equal(summary.result.coverage.coverage_percent,100);assert.equal(summary.result.token_usage.input_tokens,120);
     assert(!JSON.stringify(summary).includes('QA-18'),'default results do not expose the raw Jira issue key');
+    const firstDetails=data(await client.callTool({name:'qa_result',arguments:{run_id:started.run_id,section:'scenario_details',limit:1}}) as any);
+    assert.equal(firstDetails.scenario_set_revision,'set:1');assert.equal(firstDetails.scenario_details.length,1);assert.ok(firstDetails.scenario_details[0].steps.length>0);assert.ok(firstDetails.next_cursor);
+    const secondDetails=data(await client.callTool({name:'qa_result',arguments:{run_id:started.run_id,section:'scenario_details',limit:1,cursor:firstDetails.next_cursor}}) as any);
+    assert.equal(secondDetails.scenario_set_revision,firstDetails.scenario_set_revision,'scenario-set revision remains stable across pages');
+    assert.notEqual(secondDetails.scenario_details[0].scenario_id,firstDetails.scenario_details[0].scenario_id);
+    const invalidDetailsCursor=await client.callTool({name:'qa_result',arguments:{run_id:started.run_id,section:'scenario_details',cursor:'unknown-cursor'}}) as any;
+    assert.equal(errCode(invalidDetailsCursor),'invalid_request');
     const configuredPageLimit=configs[0]!.qa!.limits.max_result_page_size;
     configs[0]!.qa!.limits.max_result_page_size=1;
     const firstPage=data(await client.callTool({name:'qa_result',arguments:{run_id:started.run_id,section:'scenarios',limit:25}}) as any);

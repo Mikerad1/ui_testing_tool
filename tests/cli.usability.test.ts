@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {QA_WORKFLOW_SKILL} from '../src/agent/codex.js';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 function cli(cwd:string,...args:string[]){return spawnSync(process.execPath,[path.join(repo,'dist/src/cli/index.js'),...args],{cwd,encoding:'utf8',env:process.env});}
@@ -90,5 +91,32 @@ test('spawned Codex agent commands use isolated project and user scopes without 
   result=run('agent','uninstall','--runtime','copilot','--scope','user');assert.equal(result.status,0,result.stderr);assert.ok(await access(path.join(project,'.github','skills','umb-ui-testing','SKILL.md')).then(()=>true));
   result=run('agent','uninstall','--runtime','copilot','--scope','project');assert.equal(result.status,0,result.stderr);
   assert.deepEqual(await readFile(config),configBefore);for(let i=0;i<protectedPaths.length;i++)assert.deepEqual(await readFile(protectedPaths[i]!),protectedBefore[i]);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('agent CLI explicitly selects QA workflow skill across both runtimes and scopes',async()=>{
+ const root=await realpath(await mkdtemp(path.join(os.tmpdir(),'umb-qa-agent-cli-')));
+ const home=path.join(root,'home'),project=path.join(root,'project');await mkdir(home);await mkdir(project);
+ const run=(...args:string[])=>spawnSync(process.execPath,[path.join(repo,'dist/src/cli/index.js'),...args],{cwd:project,encoding:'utf8',env:{...process.env,HOME:home,USERPROFILE:home}});
+ try{
+  for(const runtime of ['codex','copilot'] as const)for(const scope of ['project','user'] as const){
+   const rootDir=scope==='project'?project:home;
+   const skillRoot=runtime==='codex'?'.agents/skills':scope==='project'?'.github/skills':'.copilot/skills';
+   const target=path.join(rootDir,skillRoot,'umb-qa-workflow','SKILL.md');
+   let result=run('agent','install','--runtime',runtime,'--scope',scope,'--skill','umb-qa-workflow','--dry-run');
+   assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/Would install/);await assert.rejects(access(target));
+   result=run('agent','install','--runtime',runtime,'--scope',scope,'--skill','umb-qa-workflow');
+   assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/Installed/);assert.equal(await readFile(target,'utf8'),QA_WORKFLOW_SKILL);
+   result=run('agent','list','--skill','umb-qa-workflow');assert.equal(result.status,0,result.stderr);assert.match(result.stdout,new RegExp(`${runtime} umb-qa-workflow ${scope}: installed`));
+   result=run('agent','doctor','--runtime',runtime,'--scope',scope,'--skill','umb-qa-workflow','--json');
+   const doctor=JSON.parse(result.stdout);const check=doctor.checks.find((item:any)=>item.id===`${runtime}.skill.umb-qa-workflow.${scope}`);
+   assert.equal(check?.status,'ok',result.stderr);
+   result=run('agent','uninstall','--runtime',runtime,'--scope',scope,'--skill','umb-qa-workflow','--dry-run');
+   assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/Would uninstall/);assert.equal(await readFile(target,'utf8'),QA_WORKFLOW_SKILL);
+   result=run('agent','uninstall','--runtime',runtime,'--scope',scope,'--skill','umb-qa-workflow');
+   assert.equal(result.status,0,result.stderr);await assert.rejects(access(target));
+  }
+  const invalid=run('agent','install','--runtime','codex','--scope','project','--skill','unknown');
+  assert.equal(invalid.status,1);assert.match(invalid.stderr,/supported skills/);
  }finally{await rm(root,{recursive:true,force:true});}
 });

@@ -56,9 +56,19 @@ umb serve --config ./umb.config.yaml
 
 The ordinary UMB authenticated HTTP MCP endpoint remains `/mcp`; stdio is available through `umb mcp --stdio --config ./umb.config.yaml`. QA does not install or register an MCP connection. Install the skill separately using `umb agent install --runtime codex --scope project` or the corresponding supported runtime/scope.
 
+### QA-23 installable QA workflow skill
+
+Install the separate workflow skill with `umb agent install --runtime codex --scope project --skill umb-qa-workflow` (or select the Copilot runtime/user scope). The omitted `--skill` default remains `umb-ui-testing`. The installer only writes the skill file; manually configure UMB MCP and the project QA providers. This skill requires the QA-18 `qaWorkflowProvider` tool profile (`qa_start` with `issue_key`/`request_id`, `qa_status`, compact `qa_result`, `qa_review`, `qa_execution_start`, and `qa_execution_record`). The older `QaProjectRuntime` profile keeps its existing argument shapes and does not provide the separate execution-claim sequence; the skill stops if the required profile or review details are unavailable.
+
+The QA-18 workflow calls `project_list`/`project_select` when multi-project selection is needed, starts once for the exact user-supplied issue key, then checks `qa_status` at most six times with 1/2/4/8/15-second waits between active checks. After generation it reads a summary and every `scenario_details` page. Each page contains complete validated QA-01 `Scenario` records and the same `scenario_set_revision`; the current host must not approve if a page is missing, crosses projects, or changes revision. The skill presents all scenarios, coverage, gaps, assumptions, and the selected project/environment before requesting a decision.
+
+Only explicit approval of the displayed project, environment, revision, and selected scenario IDs calls `qa_review(approve_and_execute)` and then `qa_execution_start`. Rejection stops; change requests retrieve and present a new revision. After the claim, the same host session loads the already-installed `umb-ui-testing` skill and follows its coordination, browser, assertion, and high-risk safety rules without starting another QA run. A missing runner skill triggers a cooperative cancel request and blocks browser work. Observed outcomes and validated evidence are recorded with `qa_execution_record`, then the host reads the final `qa_result` summary. No raw Jira/PR retrieval, local scenario generation, credentials, Jira publication, or silent MCP setup is part of this skill.
+
+The QA-18 `scenario_details` section is an additive QA MCP result contract extension. It is paged at the configured response/page limits and does not alter the existing summary/scenario/evidence/execution-handoff response shapes. A host should smoke-test actual skill recognition in Codex and Copilot separately; fixture transcripts establish only the simulated tool handoff, not host recognition.
+
 ## Tool sequence and approval boundary
 
-When QA tools are listed, the installed `umb-ui-testing` skill follows this sequence:
+For the established `QaProjectRuntime` profile, the existing `umb-ui-testing` QA path follows this sequence:
 
 1. Call `qa_start` with exactly one uppercase Jira issue key, a permitted `environment_id`, a fresh `idempotency_key`, and a stable `requested_at`. Reuse the same values when retrying that request.
 2. Poll `qa_status` until generation reaches `awaiting_review`, `blocked`, or `cancelled`.

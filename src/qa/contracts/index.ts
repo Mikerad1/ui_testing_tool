@@ -623,7 +623,7 @@ const mcpQaEvidenceExcerptSchema = z.object({
 }).strict();
 
 export const McpQaResultRequestSchema = mcpQaRunAddressSchema.extend({
-  section: z.enum(['summary', 'scenarios', 'evidence', 'execution_handoff']).default('summary'),
+  section: z.enum(['summary', 'scenarios', 'scenario_details', 'evidence', 'execution_handoff']).default('summary'),
   cursor: z.string().min(1).max(256).optional(),
   limit: z.number().int().min(1).max(25).default(10),
 }).strict();
@@ -633,24 +633,43 @@ export const McpQaResultResponseSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
   run_id: stableIdSchema,
-  section: z.enum(['summary', 'scenarios', 'evidence', 'execution_handoff']),
+  section: z.enum(['summary', 'scenarios', 'scenario_details', 'evidence', 'execution_handoff']),
   result: mcpQaResultSummarySchema,
   scenarios: z.array(ScenarioSummarySchema).max(25).optional(),
+  /** Complete immutable BDD records for review before execution approval. */
+  scenario_details: z.array(ScenarioSchema).min(1).max(25).optional(),
+  /** Scenario-set revision shared by every scenario_details page for this run. */
+  scenario_set_revision: revisionSchema.optional(),
   evidence: z.array(mcpQaEvidenceExcerptSchema).max(25).optional(),
   handoff_scenarios: z.array(ScenarioSchema).max(25).optional(),
   local_references: z.array(mcpQaOpaqueReferenceSchema).max(100).optional(),
   next_cursor: z.string().min(1).max(256).optional(),
 }).strict().superRefine((value, ctx) => {
-  if (value.section === 'summary' && (value.scenarios || value.evidence || value.handoff_scenarios || value.next_cursor)) {
+  if (value.section === 'summary' && (value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.handoff_scenarios || value.next_cursor)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['section'], message: 'Summary results cannot contain section pages' });
   }
-  if (value.section === 'scenarios' && (!value.scenarios || value.evidence || value.handoff_scenarios)) {
+  if (value.section === 'scenarios' && (!value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.handoff_scenarios)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenarios'], message: 'Scenario results must contain only a scenario page' });
   }
-  if (value.section === 'evidence' && (!value.evidence || value.scenarios || value.handoff_scenarios)) {
+  if (value.section === 'scenario_details' && (!value.scenario_details || !value.scenario_set_revision || value.scenarios || value.evidence || value.handoff_scenarios)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenario_details'], message: 'Scenario detail results require a scenario-set revision and only a full scenario page' });
+  }
+  if (value.section === 'scenario_details' && value.scenario_details) {
+    const ids = new Set<string>();
+    value.scenario_details.forEach((scenario, index) => {
+      if (scenario.project.project_id !== value.project.project_id || scenario.project.environment_id !== value.project.environment_id) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenario_details', index, 'project'], message: 'Scenario details must belong to the response project and environment' });
+      }
+      if (ids.has(scenario.scenario_id)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenario_details', index, 'scenario_id'], message: 'Scenario detail IDs must be unique within a page' });
+      }
+      ids.add(scenario.scenario_id);
+    });
+  }
+  if (value.section === 'evidence' && (!value.evidence || value.scenarios || value.scenario_details || value.scenario_set_revision || value.handoff_scenarios)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence'], message: 'Evidence results must contain only an evidence page' });
   }
-  if (value.section === 'execution_handoff' && (!value.handoff_scenarios || value.scenarios || value.evidence)) {
+  if (value.section === 'execution_handoff' && (!value.handoff_scenarios || value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['handoff_scenarios'], message: 'Execution handoff results must contain only a bounded handoff page' });
   }
 });
