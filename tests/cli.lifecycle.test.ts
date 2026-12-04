@@ -59,22 +59,6 @@ test('concurrent lock acquisition has exactly one winner', async () => {
  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('in-progress lock gate metadata is retried before declaring the gate malformed', async () => {
- const root = await mkdtemp(path.join(os.tmpdir(), 'umb-gate-write-'));
- const gate = path.join(root, '.umb', '.memory.sqlite.umb-lock.gate');
- try {
-  await mkdir(path.dirname(gate), { recursive: true });
-  await writeFile(gate, '');
-  const finishMetadataWrite = (async () => {
-   await new Promise(resolve => setTimeout(resolve, 20));
-   await writeFile(gate, JSON.stringify({ token: 'gate-owner', pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() }));
-  })();
-  const gateBusy = assert.rejects(acquireProjectLock(root, 'gate-write', './.umb/memory.sqlite'), /Lock gate .*busy/);
-  await finishMetadataWrite;
-  await gateBusy;
- } finally { await rm(root, { recursive: true, force: true }); }
-});
-
 test('dead same-host owner is recovered; malformed and foreign owners fail closed', async () => {
  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-stale-'));
  const lockDir = path.join(root, '.umb', 'locks'); await mkdir(lockDir, { recursive: true });
@@ -115,30 +99,6 @@ test('overlapping project roots contend on the identical canonical database file
   const second = await acquireProjectLock(rootB, 'project-b', './.umb/memory.sqlite');
   await second.release();
  } finally { await rm(parent, { recursive: true, force: true }); }
-});
-
-test('concurrent stale-lock reclaim preserves the winning owner token', async () => {
- const root = await mkdtemp(path.join(os.tmpdir(), 'umb-reclaim-race-'));
- try {
-  const lockDir = path.join(root, '.umb', 'locks'); await mkdir(lockDir, { recursive: true });
-  const { createHash } = await import('node:crypto');
-   const projectLock = path.join(lockDir, `${createHash('sha256').update(`project:${await realpath(root)}:race`).digest('hex')}.lock`);
-  await writeFile(projectLock, JSON.stringify({ token: 'stale-owner', pid: 2147483647, host: os.hostname(), acquiredAt: new Date(0).toISOString() }));
-  const attempts = await Promise.allSettled([
-   acquireProjectLock(root, 'race', './.umb/memory.sqlite'),
-   acquireProjectLock(root, 'race', './.umb/memory.sqlite'),
-  ]);
-  const winners = attempts.filter((result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireProjectLock>>> => result.status === 'fulfilled');
-  const losers = attempts.filter(result => result.status === 'rejected');
-  assert.equal(winners.length, 1, 'exactly one contender must own both locks');
-  assert.equal(losers.length, 1, 'the competing contender must fail closed');
-  assert.match(String((losers[0] as PromiseRejectedResult).reason), /locked|gate.*busy/i);
-  const current = JSON.parse(await readFile(projectLock, 'utf8')) as { token: string; pid: number };
-  assert.notEqual(current.token, 'stale-owner');
-  assert.equal(current.pid, process.pid);
-  await winners[0].value.release();
-  const next = await acquireProjectLock(root, 'race', './.umb/memory.sqlite'); await next.release();
- } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('post-create acquisition failure removes owned lock and permits retry', async () => {

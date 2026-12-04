@@ -1,12 +1,15 @@
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readFile, realpath, rename, rm, unlink } from 'node:fs/promises';
+import { lstat, link, mkdir, open, readFile, realpath, rename, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 type Owner = { token: string; pid: number; host: string; acquiredAt: string };
 export type ProjectLock = { release(): Promise<void> };
 /** Per-call fault injection seam for lifecycle tests; omit in production. */
-export type ProjectLockTestHooks = { afterMainLockCreate?: (file: string) => void | Promise<void> };
+export type ProjectLockTestHooks = {
+  afterMainLockCreate?: (file: string) => void | Promise<void>;
+  beforeGatePublish?: (file: string) => void | Promise<void>;
+};
 type OwnedFile = { file: string; token: string; dev?: number; ino?: number; metadataWritten?: boolean };
 
 function key(value: string): string { return createHash('sha256').update(value).digest('hex'); }
@@ -69,18 +72,13 @@ async function acquireOne(file: string, owner: Owner, created: OwnedFile[], test
   let gateOwned = false;
   let mainOwned: OwnedFile | undefined;
   try {
-    let gateHandle;
-    try { gateHandle = await open(gate, 'wx', 0o600); gateOwned = true; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    gateOwned = await createGate(gate, owner, testHooks);
+    if (!gateOwned) {
       const gateOwner = await readGateOwner(gate);
       if (gateOwner.host !== owner.host) throw new Error(`Lock gate ${gate} is owned on remote host ${gateOwner.host}; manual recovery is required.`);
       if (!processIsAlive(gateOwner.pid)) throw new Error(`Lock gate ${gate} belongs to dead PID ${gateOwner.pid}; a crash during the short gate critical section may require manual gate cleanup after verifying no UMB process is active.`);
       throw new Error(`Lock gate ${gate} is busy (PID ${gateOwner.pid}); refusing concurrent recovery. A crash during the short gate critical section may require manual gate cleanup after verifying no UMB process is active.`);
     }
-    try { await gateHandle.writeFile(JSON.stringify(owner)); await gateHandle.sync(); }
-    catch (error) { await gateHandle.close().catch(() => undefined); await unlink(gate).catch(() => undefined); gateOwned = false; throw error; }
-    await gateHandle.close();
 
     try {
       for (;;) {
@@ -142,10 +140,9 @@ async function readOwner(file: string, label: string): Promise<Owner> {
 }
 
 async function readGateOwner(file: string): Promise<Owner> {
-  // A contender can observe the exclusive-created gate between open('wx') and
-  // the owner's metadata write. Give that short critical section time to finish
-  // before treating the gate as malformed; a persistent malformed gate still
-  // fails closed after the bounded retry window.
+  // Current gates are atomically published. Retry briefly for a gate owned by
+  // an older process that may still be writing its metadata; a persistent
+  // malformed gate still fails closed after the bounded retry window.
   let lastError: unknown;
   for (let attempt = 0; attempt < 10; attempt++) {
     try { return await readOwner(file, 'Lock acquisition gate'); }
@@ -155,6 +152,27 @@ async function readGateOwner(file: string): Promise<Owner> {
     }
   }
   throw lastError;
+}
+
+async function createGate(gate: string, owner: Owner, testHooks?: ProjectLockTestHooks): Promise<boolean> {
+  const temporary = `${gate}.tmp-${owner.token}`;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(temporary, 'wx', 0o600);
+    await handle.writeFile(JSON.stringify(owner));
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    if (testHooks?.beforeGatePublish) await testHooks.beforeGatePublish(gate);
+    try { await link(temporary, gate); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+  } finally {
+    await handle?.close().catch(() => undefined);
+    await unlink(temporary).catch(() => undefined);
+  }
 }
 
 async function removeOwned(owned: OwnedFile): Promise<void> {
