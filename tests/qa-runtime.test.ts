@@ -1,0 +1,317 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { Config } from '../src/config/config.js';
+import { qaConfigSchema } from '../src/config/qa.js';
+import { Store } from '../src/memory/store.js';
+import { QaProjectRuntime, type QaExecutionBridge, type QaRuntimeScheduler } from '../src/qa/runtime.js';
+import type { QaProjectIdentity, Scenario, SourceRef } from '../src/qa/contracts/index.js';
+import { pullRequestFixture, revisions } from './fixtures/qa-azure-devops.js';
+
+const environment = {
+  JIRA_EMAIL: 'qa-fixture@example.test',
+  JIRA_TOKEN: 'jira-fixture-token',
+  ADO_TOKEN: 'ado-fixture-token',
+};
+
+class ManualScheduler implements QaRuntimeScheduler {
+  readonly tasks: Array<{ run_id: string; task: () => Promise<void> }> = [];
+  enqueue(run_id: string, task: () => Promise<void>): void { this.tasks.push({ run_id, task }); }
+  async runAll(): Promise<void> { while (this.tasks.length) await this.tasks.shift()!.task(); }
+  async drain(): Promise<void> { await this.runAll(); }
+}
+
+function projectConfig(): Config {
+  const qa = qaConfigSchema.parse({
+    enabled: true,
+    sources: {
+      allowed_providers: ['jira', 'azure_devops'],
+      providers: [
+        { id: 'jira', endpoint: 'https://jira.example.test/rest/api/3', credential_env: 'JIRA_TOKEN', acceptance_criteria_field_ids: ['customfield_10000'] },
+        { id: 'azure_devops', endpoint: 'https://dev.azure.com/fabrikam', credential_env: 'ADO_TOKEN' },
+      ],
+      project_repository_mappings: [{ project_id: 'DEMO', repositories: [{ provider: 'azure_devops', project_id: 'ADO Project', repository: 'sample-repo' }] }],
+    },
+    model: { endpoint: 'http://127.0.0.1:9124/generate' },
+    execution: { environments: [{ id: 'staging', base_url: 'http://127.0.0.1:9123', classification: 'staging', safe_test_data: true }] },
+  });
+  return {
+    version: 1,
+    project: { id: 'qa-runtime', name: 'QA runtime fixture', base_url: 'http://127.0.0.1:9123' },
+    server: { host: '127.0.0.1', port: 7123, auth: { mode: 'token', token_env: 'UMB_MCP_TOKEN' } },
+    browser: { headless: true, ignore_https_errors: false, viewport: { width: 1280, height: 800 }, allowed_origins: ['http://127.0.0.1:9123'], diagnostics: { console_errors: false, page_errors: false, failed_requests: false, http_errors: false, capacity: 100 } },
+    memory: { database: ':memory:', environment: 'staging', persistent_learning_writes: false, trust_yaml_seeds: false },
+    knowledge: { path: './knowledge' },
+    qa,
+  } as Config;
+}
+
+function fakeFetch(options: { noMergedPullRequest?: boolean } = {}) {
+  const calls: string[] = [];
+  let generation = 0;
+  const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', mergeRevision: revisions.squash });
+  const fetcher: typeof fetch = async (input, init) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const url = new URL(raw);
+    calls.push(`${init?.method ?? 'GET'} ${url.href}`);
+    if (url.hostname === 'jira.example.test') {
+      return json({
+        id: '1001', key: 'DEMO-1', fields: {
+          summary: 'Checkout confirmation is traceable',
+          description: 'Acceptance Criteria:\n- A valid checkout shows confirmation.\n- An invalid checkout shows an error.',
+          customfield_10000: null,
+          issuetype: { name: 'Story' }, status: { name: 'Done' },
+          created: '2026-12-01T10:00:00.000Z', updated: '2026-12-02T10:00:00.000Z', resolutiondate: null,
+          parent: null, subtasks: [], issuelinks: [],
+        },
+      });
+    }
+    if (url.hostname === 'dev.azure.com') {
+      const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+      const apiIndex = segments.indexOf('_apis');
+      const route = segments.slice(apiIndex + 4);
+      if (route[0] === 'pullrequests' && route.length === 1) return json({ value: options.noMergedPullRequest ? [] : [pullRequest] });
+      if (route[0] === 'pullrequests' && route[1] && route[2] === 'iterations' && route.length === 3) {
+        return json({ value: [{ id: 3, commonRefCommit: { commitId: revisions.base }, sourceRefCommit: { commitId: revisions.source }, targetRefCommit: { commitId: revisions.base } }] });
+      }
+      if (route[0] === 'pullrequests' && route[1] && route[2] === 'iterations' && route.at(-1) === 'changes') return json({ changeEntries: [], nextSkip: 0, nextTop: 0 });
+      if (route[0] === 'pullrequests' && route[1] && route[2] === 'threads') return json({ value: [] });
+      if (route[0] === 'pullrequests' && route[1] && route.length === 2) return json(pullRequest);
+      if (route[0] === 'commits' && route[1]) return json({ commitId: route[1] });
+      if (route[0] === 'items') return json({ content: 'checkout changed', contentMetadata: { isBinary: false } });
+      return json({ message: 'not found' }, 404);
+    }
+    if (url.hostname === '127.0.0.1' && url.pathname === '/generate') {
+      const body = JSON.parse(String(init?.body)) as { request: any; context: any; feedback?: any[]; selected_scenarios?: Scenario[] };
+      generation += 1;
+      const scenarioInputs = body.feedback?.length
+        ? (body.selected_scenarios ?? []).map((scenario, index) => scenarioFrom(scenario.scenario_id, scenario.project, scenario.requirement_ids, scenario.source_refs, generation + index, `Revised: ${scenario.title}`))
+        : body.context.requirements.map((requirement: any, index: number) => scenarioFrom(`scenario-${index + 1}`, body.request.project, [requirement.requirement_id], body.context.source_refs, generation, `Verify ${requirement.title}`));
+      const covered = new Set(scenarioInputs.flatMap(scenario => scenario.requirement_ids));
+      const ids = body.request.requirement_ids as string[];
+      const coveredIds = ids.filter(id => covered.has(id));
+      const uncoveredIds = ids.filter(id => !covered.has(id));
+      return json({
+        scenario_set_revision: `provider-set-${generation}`,
+        scenarios: scenarioInputs,
+        coverage: { total_requirements: ids.length, covered_requirement_ids: coveredIds, uncovered_requirement_ids: uncoveredIds, coverage_percent: ids.length ? Math.round(coveredIds.length * 10_000 / ids.length) / 100 : 0 },
+        token_usage: { input_tokens: 120, output_tokens: 80 },
+      });
+    }
+    throw new Error(`Unexpected fixture endpoint ${url.href}`);
+  };
+  return { fetcher, calls };
+}
+
+function scenarioFrom(id: string, project: QaProjectIdentity, requirementIds: string[], sourceRefs: SourceRef[], revision: number, title: string): Scenario {
+  const requirementId = requirementIds[0]!;
+  const prefix = id.replace(/[^A-Za-z0-9._:-]/g, '-');
+  return {
+    scenario_id: id,
+    revision,
+    content_hash: 'a'.repeat(64),
+    project,
+    title,
+    description: 'Check the observable checkout result.',
+    requirement_ids: requirementIds,
+    source_refs: sourceRefs,
+    steps: [
+      { step_id: `${prefix}-given`, keyword: 'given', instruction: 'A checkout form is open.', requirement_ids: [requirementId] },
+      { step_id: `${prefix}-when`, keyword: 'when', instruction: 'The user submits the form.', requirement_ids: [requirementId] },
+      { step_id: `${prefix}-then`, keyword: 'then', instruction: 'The expected result is visible.', requirement_ids: [requirementId] },
+    ],
+    tags: ['@qa21'],
+    test_type: 'positive',
+    confidence: 0.9,
+    provenance: { method: 'derived', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: sourceRefs },
+  };
+}
+
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function decisionFor(input: { project: QaProjectIdentity; run_id: string; revision: string; scenarios: readonly Scenario[]; decision: 'approve_and_execute' | 'request_changes' | 'reject'; key: string }): any {
+  const now = '2026-12-03T12:05:00.000Z';
+  const first = input.scenarios[0]!;
+  return {
+    decision_id: `decision-${input.key}`,
+    project: input.project,
+    generation_run_id: input.run_id,
+    scenario_set_revision: input.revision,
+    scenario_revisions: input.scenarios.map(scenario => ({ scenario_id: scenario.scenario_id, revision: scenario.revision, content_hash: scenario.content_hash })),
+    selected_scenario_ids: input.decision === 'approve_and_execute' ? [first.scenario_id] : input.scenarios.map(scenario => scenario.scenario_id),
+    decision: input.decision,
+    feedback: input.decision === 'request_changes' ? [{ scenario_id: first.scenario_id, requirement_id: first.requirement_ids[0], comment: 'Make the confirmation assertion explicit.' }] : [],
+    rationale: 'Fixture review decision.',
+    confidence: 1,
+    provenance: { method: 'human_authored', recorded_at: now, source_refs: first.source_refs },
+    idempotency_key: `decision-key-${input.key}`,
+    decided_at: now,
+    ...(input.decision === 'approve_and_execute' ? { host_authorization: { source: 'authenticated_host', explicit_human_approval: true, authorization_id: `auth-${input.key}`, authorized_at: now } } : {}),
+  };
+}
+
+async function fixture(overrides: { noMergedPullRequest?: boolean; bridge?: QaExecutionBridge } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
+  const store = new Store(':memory:', 'qa-runtime', 'staging');
+  const config = projectConfig();
+  const scheduler = new ManualScheduler();
+  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest });
+  const runtime = new QaProjectRuntime({ config, store, projectRoot: root }, {
+    fetch: providers.fetcher,
+    environment: { ...process.env, ...environment },
+    scheduler,
+    ...(overrides.bridge ? { executionBridge: overrides.bridge } : {}),
+  });
+  return { root, store, config, scheduler, runtime, providers };
+}
+
+test('QA runtime composes fake Jira, verified Azure DevOps and fake generation providers with durable async workflow', async () => {
+  const prepared: string[][] = [];
+  let executionReport: Array<{ scenario_id: string; status: 'passed'; summary: string; evidence_refs: Array<{ run_id: string; evidence_id: string }> }> = [];
+  const bridge: QaExecutionBridge = {
+    prepare: ({ manifest, scenarios }) => { prepared.push([...manifest.decision.selected_scenario_ids]); return { handoff_id: `handoff-${scenarios[0]?.scenario_id}` }; },
+    report: () => executionReport,
+  };
+  const f = await fixture({ bridge });
+  try {
+    const learningNodeCount = f.store.stats().nodes;
+    const request = { issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'start-demo-1', requested_at: '2026-12-03T12:00:00.000Z', max_scenarios: 20, max_evidence_chunks: 50 };
+    const started = f.runtime.start(request);
+    assert.equal(started.created, true);
+    assert.equal(f.runtime.start(request).created, false, 'same start request returns the persisted run');
+    assert.equal(f.scheduler.tasks.length, 1, 'the provider work is queued independently of the start call');
+    const running = f.runtime.status({ run_id: started.run_id, environment_id: 'staging' });
+    assert.equal(running.lifecycle.status, 'generating');
+    await f.scheduler.runAll();
+
+    const firstPage = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 1 });
+    assert.equal(firstPage.scenarios.length, 1);
+    assert.equal(firstPage.coverage.total_requirements, 2);
+    assert(firstPage.next_cursor);
+    const secondPage = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 1, cursor: firstPage.next_cursor });
+    assert.equal(secondPage.scenarios.length, 1);
+    assert.equal(secondPage.next_cursor, undefined);
+    assert.equal('evidence' in firstPage, false, 'MCP result never exposes the context pack');
+    const allIds = [...firstPage.scenarios, ...secondPage.scenarios].map(scenario => scenario.scenario_id);
+    const details = f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: allIds });
+    assert(details.scenario_set_revision);
+    assert.equal(details.scenarios.length, 2);
+    assert.equal(details.scenarios[0]?.steps[0]?.keyword, 'given');
+
+    const exported = await f.runtime.exportDraft({ run_id: started.run_id, environment_id: 'staging' });
+    assert.equal(exported.reused, false);
+    const repeatedExport = await f.runtime.exportDraft({ run_id: started.run_id, environment_id: 'staging' });
+    assert.equal(repeatedExport.reused, true);
+    assert.match(await readFile(path.join(f.root, exported.feature_files[0]!), 'utf8'), /^Feature:/);
+    assert.match(await readFile(path.join(f.root, exported.coverage_file), 'utf8'), /"coverage_percent": 100/);
+
+    const changed = decisionFor({ project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id, revision: details.scenario_set_revision!, scenarios: details.scenarios, decision: 'request_changes', key: 'changes' });
+    const revisionRequest = await f.runtime.review({ run_id: started.run_id, environment_id: 'staging', decision: changed });
+    assert.equal(revisionRequest.created, true);
+    await f.scheduler.runAll();
+    const revised = f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: allIds });
+    assert.notEqual(revised.scenario_set_revision, details.scenario_set_revision);
+    assert.equal(revised.scenarios[0]?.revision, 2);
+    assert.equal(revised.scenarios[1]?.content_hash, details.scenarios[1]?.content_hash, 'an unaffected scenario stays byte-for-byte unchanged');
+
+    const staleApproval = decisionFor({ project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id, revision: details.scenario_set_revision!, scenarios: details.scenarios, decision: 'approve_and_execute', key: 'stale' });
+    await assert.rejects(f.runtime.review({ run_id: started.run_id, environment_id: 'staging', decision: staleApproval }));
+    const approval = decisionFor({ project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id, revision: revised.scenario_set_revision!, scenarios: revised.scenarios, decision: 'approve_and_execute', key: 'approved' });
+    const approved = await f.runtime.review({ run_id: started.run_id, environment_id: 'staging', decision: approval });
+    assert.equal(approved.handoff?.scenario_ids.length, 1);
+    assert.deepEqual(prepared, [approval.selected_scenario_ids]);
+
+    const subject = f.store.applicationSubject()!.id;
+    const assertion = f.store.recordAssertion({ session_id: 'qa-runtime-fixture', subject_node_id: subject, passed: true, observed_count: 1 }) as any;
+    executionReport = [{ scenario_id: approval.selected_scenario_ids[0]!, status: 'passed', summary: 'No assertion evidence was attached.', evidence_refs: [] }];
+    await assert.rejects(f.runtime.report({ run_id: started.run_id, environment_id: 'staging' }), /without assertion evidence/i);
+    const foreignProjectStore = new Store(':memory:', 'foreign-project', 'staging');
+    const foreignEnvironmentStore = new Store(':memory:', 'qa-runtime', 'local');
+    try {
+      const foreignProjectSubject = foreignProjectStore.applicationSubject()!.id;
+      const foreignProjectAssertion = foreignProjectStore.recordAssertion({ session_id: 'foreign-project-session', subject_node_id: foreignProjectSubject, passed: true, observed_count: 1 }) as any;
+      executionReport = [{ scenario_id: approval.selected_scenario_ids[0]!, status: 'passed', summary: 'Foreign project evidence.', evidence_refs: [{ run_id: foreignProjectAssertion.id, evidence_id: foreignProjectAssertion.evidence.id }] }];
+      await assert.rejects(f.runtime.report({ run_id: started.run_id, environment_id: 'staging' }), /outside the active project and environment/i);
+      const foreignEnvironmentSubject = foreignEnvironmentStore.applicationSubject()!.id;
+      const foreignEnvironmentAssertion = foreignEnvironmentStore.recordAssertion({ session_id: 'foreign-environment-session', subject_node_id: foreignEnvironmentSubject, passed: true, observed_count: 1 }) as any;
+      executionReport = [{ scenario_id: approval.selected_scenario_ids[0]!, status: 'passed', summary: 'Foreign environment evidence.', evidence_refs: [{ run_id: foreignEnvironmentAssertion.id, evidence_id: foreignEnvironmentAssertion.evidence.id }] }];
+      await assert.rejects(f.runtime.report({ run_id: started.run_id, environment_id: 'staging' }), /outside the active project and environment/i);
+    } finally {
+      foreignProjectStore.close();
+      foreignEnvironmentStore.close();
+    }
+    executionReport = [{ scenario_id: approval.selected_scenario_ids[0]!, status: 'passed', summary: 'Observed the approved confirmation assertion.', evidence_refs: [{ run_id: assertion.id, evidence_id: assertion.evidence.id }] }];
+    const report = await f.runtime.report({ run_id: started.run_id, environment_id: 'staging' });
+    assert.equal(report.scenarios[0]?.status, 'passed');
+    assert.equal(report.scenarios[0]?.evidence_refs[0]?.evidence_id, assertion.evidence.id);
+    assert(f.providers.calls.some(call => call.includes('jira.example.test')));
+    assert(f.providers.calls.some(call => call.includes('dev.azure.com')));
+    assert(f.providers.calls.some(call => call.includes('/generate')));
+    assert(f.providers.calls.every(call => !call.includes(environment.JIRA_TOKEN) && !call.includes(environment.ADO_TOKEN)));
+    assert(f.providers.calls.filter(call => !call.includes('/generate')).every(call => call.startsWith('GET ')), 'Jira and Azure DevOps are used only through read requests');
+    assert.equal(f.store.stats().nodes, learningNodeCount, 'generation and reporting do not write persistent learning');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('QA runtime fails closed for missing merge evidence, invalid identity, and bridge absence', async () => {
+  const f = await fixture({ noMergedPullRequest: true });
+  try {
+    assert.throws(() => f.runtime.start({ issue_key: 'demo-1', environment_id: 'staging', idempotency_key: 'invalid-key', requested_at: '2026-12-03T12:00:00.000Z' }), /uppercase Jira issue key/i);
+    const permittedBase = f.config.qa!.execution.environments[0]!.base_url;
+    f.config.qa!.execution.environments[0]!.base_url = 'https://wrong-environment.example.test';
+    assert.throws(() => f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'wrong-origin', requested_at: '2026-12-03T12:00:00.000Z' }), /origin must match/i);
+    f.config.qa!.execution.environments[0]!.base_url = permittedBase;
+    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'missing-pr', requested_at: '2026-12-03T12:00:00.000Z' });
+    await f.scheduler.runAll();
+    assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.status, 'blocked');
+    assert.throws(() => f.runtime.status({ run_id: started.run_id, environment_id: 'production' }), /not configured and permitted/i);
+    assert.throws(() => f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: ['not-a-scenario'] }), /not part of this QA run/i);
+    const rejected = decisionFor({ project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id, revision: 'unknown', scenarios: [scenarioFrom('scenario-1', { project_id: 'qa-runtime', environment_id: 'staging' }, ['req-1'], [], 1, 'x')], decision: 'approve_and_execute', key: 'blocked' });
+    await assert.rejects(f.runtime.review({ run_id: started.run_id, environment_id: 'staging', decision: rejected }), /QA-19 host bridge/i);
+    assert.deepEqual((await f.runtime.report({ run_id: started.run_id, environment_id: 'staging' })).scenarios, []);
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('QA cancellation is repeatable and conflicting idempotency reuse is rejected', async () => {
+  const f = await fixture();
+  try {
+    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'cancel-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    const cancel = { run_id: started.run_id, environment_id: 'staging', idempotency_key: 'cancel-operation', reason: 'User cancelled.' };
+    assert.deepEqual(f.runtime.cancel(cancel), f.runtime.cancel(cancel));
+    assert.throws(() => f.runtime.cancel({ ...cancel, reason: 'Different request.' }), /different request/i);
+    await f.scheduler.runAll();
+    assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.status, 'cancelled');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('QA review rejection is persisted and never prepares an execution handoff', async () => {
+  let prepared = 0;
+  const bridge: QaExecutionBridge = { prepare: () => { prepared += 1; return { handoff_id: 'unexpected-handoff' }; } };
+  const f = await fixture({ bridge });
+  try {
+    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'reject-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    await f.scheduler.runAll();
+    const details = f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: ['scenario-1', 'scenario-2'] });
+    const rejection = decisionFor({ project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id, revision: details.scenario_set_revision!, scenarios: details.scenarios, decision: 'reject', key: 'reject' });
+    const reviewed = await f.runtime.review({ run_id: started.run_id, environment_id: 'staging', decision: rejection });
+    assert.equal(reviewed.decision.decision, 'reject');
+    assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.status, 'rejected');
+    assert.equal(prepared, 0, 'a rejected decision never invokes QA-19');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
