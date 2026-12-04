@@ -19,6 +19,7 @@ import {
   type QaProjectIdentity,
   type QaRunRequest,
   type QaRunResult,
+  type QaChangedCodeAnalysis,
   type QaPortResult,
   type Requirement,
   type Scenario,
@@ -77,6 +78,7 @@ export interface TicketCollectionPort {
     requirement_sources: readonly RequirementTextSource[];
     source_refs: readonly SourceRef[];
     changed_symbols?: readonly string[];
+    changed_code_analysis?: QaChangedCodeAnalysis;
     linked_context_plan?: LinkedContextRetrievalPlan;
   }>>;
 }
@@ -316,6 +318,11 @@ export class QaOrchestrator {
 
   resume(project: QaProjectIdentity, runId: string): QaRunSnapshot {
     this.#store.recoverInterrupted(project);
+    return this.resumeRecovered(project, runId);
+  }
+
+  /** Resume only a run already recovered during runtime startup. */
+  resumeRecovered(project: QaProjectIdentity, runId: string): QaRunSnapshot {
     const snapshot = this.#store.getRun(project, runId);
     if (snapshot.resumable) this.#enqueue(project, runId);
     return deepFreeze(snapshot);
@@ -443,6 +450,7 @@ export class QaOrchestrator {
         requirements: extraction.value.requirements,
         source_refs: collection.value.source_refs,
         ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}),
+        ...(collection.value.changed_code_analysis ? { changed_code_analysis: collection.value.changed_code_analysis } : {}),
         ...(collection.value.linked_context_plan ? { linked_context_plan: collection.value.linked_context_plan } : {}),
       };
       const context = await this.#stage(project, runId, owner, deadline, 'context_pack', retrievalInput, async () => {
@@ -451,6 +459,7 @@ export class QaOrchestrator {
           requirements: extraction.value.requirements,
           source_refs: collection.value.source_refs,
           ...(collection.value.changed_symbols ? { changed_symbols: collection.value.changed_symbols } : {}),
+          ...(collection.value.changed_code_analysis ? { changed_code_analysis: collection.value.changed_code_analysis } : {}),
           ...(collection.value.linked_context_plan ? { linked_context_plan: collection.value.linked_context_plan } : {}),
         });
         if (!response.ok) return { ok: false as const, error: providerFailure('context_pack', response) };

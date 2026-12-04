@@ -5,15 +5,41 @@ import { safePath, type Config } from '../config/config.js';
 import type { Store } from '../memory/store.js';
 import { z } from 'zod';
 import { AzureDevOpsPullRequestAdapter } from './providers/azure-devops.js';
+import type { AzureDevOpsPullRequest } from './providers/azure-devops.js';
+import { GitHubPullRequestProvider, type GitHubPullRequestRecord } from './providers/github.js';
 import { JiraRestAdapter, type JiraIssueResource } from './jira/rest.js';
 import { LocalUmbKnowledgeRetrievalAdapter, type LocalUmbKnowledgeReader } from './retrieval.js';
+import { LinkedContextRetriever, LinkedContextRetrievalPlanSchema, normalizeOrigin, type LinkedContextRetrievalPlan } from './linked-context.js';
+import { LinkedContextRetrievalAdapter } from './linked-context-retrieval.js';
+import { ChangedCodeRetrievalAdapter } from './changed-code-retrieval.js';
+import { analyzeChangedCode, type ChangedCodeFileInput } from './changed-code.js';
 import { createHttpGenerationPort } from './http-generation-adapter.js';
 import { createScenarioGenerationService } from './scenario-generation.js';
 import { QaOrchestrator, QaPersistenceRunStore, type GenerationCoordinatorPort, type QaScheduler, type QaStageResponse, type TicketCollectionPort } from './orchestrator.js';
 import { renderScenario } from './validation.js';
+import { QaReportError, QaReportingService, buildQaReportPublicationSummary, type QaReportResultView } from './reporting.js';
+import { JiraQaReportPublisher, QA_REPORT_PUBLICATION_OPERATION, QaReportPublicationError, type QaReportWriteAuthorization } from './jira-report-publisher.js';
+import { QaMcpError, type QaMcpOperationContext, type QaMcpWorkflowPort } from './mcp.js';
 import {
+  ConfidenceSchema,
+  ContextPackSchema,
   DecisionSchema,
+  ExecutionReferenceSchema,
   ExecutionHandoffManifestSchema,
+  McpQaCancelRequestSchema,
+  McpQaCancelResponseSchema,
+  McpQaExecutionRecordRequestSchema,
+  McpQaExecutionRecordResponseSchema,
+  McpQaExecutionStartRequestSchema,
+  McpQaExecutionStartResponseSchema,
+  McpQaResultRequestSchema,
+  McpQaResultResponseSchema,
+  McpQaReviewRequestSchema,
+  McpQaReviewResponseSchema,
+  McpQaStartRequestSchema,
+  McpQaStartResponseSchema,
+  McpQaStatusRequestSchema,
+  McpQaStatusResponseSchema,
   McpCancelRequestSchema,
   McpCancelResponseSchema,
   McpResultRequestSchema,
@@ -24,6 +50,23 @@ import {
   McpStatusResponseSchema,
   QaRunRequestSchema,
   ScenarioSchema,
+  type EvidenceChunk,
+  type ExecutionReference,
+  type McpQaCancelRequest,
+  type McpQaCancelResponse,
+  type McpQaExecutionRecordRequest,
+  type McpQaExecutionRecordResponse,
+  type McpQaExecutionStartRequest,
+  type McpQaExecutionStartResponse,
+  type McpQaResultRequest,
+  type McpQaResultResponse,
+  type McpQaReviewRequest,
+  type McpQaReviewResponse,
+  type McpQaStartRequest,
+  type McpQaStartResponse,
+  type McpQaStatusRequest,
+  type McpQaStatusResponse,
+  type QaChangedCodeAnalysis,
   type Decision,
   type ExecutionHandoffManifest,
   type QaProjectIdentity,
@@ -182,11 +225,15 @@ export type QaReportOutput = {
 
 export class QaProjectRuntime {
   readonly scheduler: QaRuntimeScheduler;
+  readonly workflowPort: QaMcpWorkflowPort;
   readonly #orchestrator: QaOrchestrator;
   readonly #config: Config;
   readonly #store: Store;
   readonly #projectRoot: string;
   readonly #bridge?: QaExecutionBridge;
+  readonly #reports: QaReportingService;
+  readonly #reportPublisher?: JiraQaReportPublisher;
+  readonly #publicationAuthorizations = new Map<string, QaReportWriteAuthorization>();
   readonly #clock: () => Date;
   readonly #cancelRequests = new Map<string, { fingerprint: string; response: ReturnType<typeof McpCancelResponseSchema.parse> }>();
 
@@ -205,8 +252,44 @@ export class QaProjectRuntime {
     const ado = input.config.qa.sources?.allowed_providers.includes('azure_devops')
       ? new AzureDevOpsPullRequestAdapter({ config: input.config, env: environment, fetch: overrides.fetch })
       : undefined;
-    const collector = overrides.collector ?? new JiraAzureDevOpsCollector(jira, ado);
-    const retrieval = overrides.retrieval ?? new LocalUmbKnowledgeRetrievalAdapter(input.store as unknown as LocalUmbKnowledgeReader, { include_unverified_yaml: true });
+    const githubConfig = input.config.qa.sources?.providers.find(provider => provider.id === 'github');
+    const github = input.config.qa.sources?.allowed_providers.includes('github') && githubConfig?.id === 'github'
+      ? new GitHubPullRequestProvider({
+        endpoint: githubConfig.endpoint,
+        project_repository_mappings: input.config.qa.sources.project_repository_mappings,
+        project: { project_id: input.config.project.id, environment_id: input.store.memoryEnvironment },
+        ...(githubConfig.credential_env && environment[githubConfig.credential_env] ? { token: environment[githubConfig.credential_env] } : {}),
+        fetcher: overrides.fetch,
+      })
+      : undefined;
+    const collector = overrides.collector ?? new JiraConfiguredPullRequestCollector({ config: input.config, jira, ado, github });
+    const jiraOrigin = normalizeOrigin(jiraProvider.endpoint);
+    const localKnowledge = new LocalUmbKnowledgeRetrievalAdapter(input.store as unknown as LocalUmbKnowledgeReader, { include_unverified_yaml: input.config.memory.trust_yaml_seeds === true });
+    const linked = new LinkedContextRetrievalAdapter(localKnowledge, new LinkedContextRetriever({
+      jira: {
+        async readIssue(request) {
+          if (!jiraOrigin || normalizeOrigin(request.origin) !== jiraOrigin || !ISSUE_KEY.test(request.locator)
+            || request.locator.slice(0, request.locator.lastIndexOf('-')).toLowerCase() !== request.project_key.toLowerCase()) {
+            return { ok: false as const, code: 'not_found' as const };
+          }
+          try {
+            const issue = await jira.getIssueResource(request.locator);
+            if (issue.source_ref.source_id !== request.source_ref.source_id || issue.source_ref.revision !== request.source_ref.revision) {
+              return { ok: false as const, code: 'not_found' as const };
+            }
+            return { ok: true as const, value: {
+              revision: issue.source_ref.revision,
+              content: [issue.summary, issue.description?.text, ...issue.acceptance_criteria_fields.map(field => field.value?.text)]
+                .filter((value): value is string => Boolean(value)).join('\n\n').slice(0, 20_000),
+            } };
+          } catch {
+            return { ok: false as const, code: 'provider_unavailable' as const };
+          }
+        },
+      },
+      confluence: { async readPage() { return { ok: false as const, code: 'provider_unavailable' as const }; } },
+    }));
+    const retrieval = overrides.retrieval ?? new ChangedCodeRetrievalAdapter(linked, 100);
     const model = input.config.qa.model;
     const generationPort = model
       ? createHttpGenerationPort({
@@ -240,6 +323,428 @@ export class QaProjectRuntime {
       clock: this.#clock,
       total_deadline_ms: input.config.qa.limits.per_run_deadline_ms,
     });
+    this.#reports = new QaReportingService({
+      data: input.store.qa,
+      project_root: input.projectRoot,
+      artifact_directory: input.config.artifacts?.directory,
+      limits: {
+        max_file_bytes: input.config.artifacts?.max_file_bytes,
+        max_total_bytes: input.config.artifacts?.max_total_bytes,
+        max_result_page_bytes: input.config.qa.limits.max_result_page_bytes,
+      },
+      known_secrets: [environment.JIRA_EMAIL, ...(input.config.qa.sources?.providers ?? []).map(provider => provider.credential_env ? environment[provider.credential_env] : undefined)].filter((secret): secret is string => Boolean(secret)),
+    });
+    this.#reportPublisher = new JiraQaReportPublisher({
+      provider: jiraProvider,
+      authorization: { consume: async request => {
+        const authorization = this.#publicationAuthorizations.get(request.authorization_id);
+        if (!authorization) return false;
+        const matches = authorization.issue_key === request.issue_key && authorization.site === request.site
+          && authorization.operation === request.operation && request.project.project_id === input.config.project.id
+          && request.project.environment_id === input.store.memoryEnvironment;
+        this.#publicationAuthorizations.delete(request.authorization_id);
+        return matches;
+      } },
+      fetcher: overrides.fetch,
+      environment,
+      known_secrets: [environment.JIRA_EMAIL, jiraProvider.credential_env ? environment[jiraProvider.credential_env] : undefined].filter((secret): secret is string => Boolean(secret)),
+      now: this.#clock,
+    });
+    // A process restart must make an interrupted host handoff visible and non-replayable.
+    input.store.qa.recoverInterrupted({ project_id: input.config.project.id, environment_id: input.store.memoryEnvironment });
+    this.workflowPort = {
+      start: (request, context) => this.#mcpStart(request, context),
+      status: (request, context) => this.#mcpStatus(request, context),
+      result: (request, context) => this.#mcpResult(request, context),
+      cancel: (request, context) => this.#mcpCancel(request, context),
+      review: (request, context) => this.#mcpReview(request, context),
+      executionStart: (request, context) => this.#mcpExecutionStart(request, context),
+      executionRecord: (request, context) => this.#mcpExecutionRecord(request, context),
+    };
+  }
+
+  async #mcpStart(input: McpQaStartRequest, _context: QaMcpOperationContext): Promise<McpQaStartResponse> {
+    try {
+      const request = McpQaStartRequestSchema.parse(input);
+      const project = this.#assertMcpProject(request.project);
+      const requestId = request.request_id ?? randomUUID();
+      const issueKey = request.issue_key.toUpperCase();
+      const prior = this.#store.qa.getRunByIdempotencyKey(project, requestId);
+      if (prior) {
+        if (prior.request.requirement_ids.length !== 1 || prior.request.requirement_ids[0] !== issueKey) {
+          throw new QaMcpError('conflict', 'QA start request ID was already used for a different issue.');
+        }
+        const snapshot = this.#orchestrator.resumeRecovered(project, prior.run_id);
+        return McpQaStartResponseSchema.parse({ contract_version: 1, project, run_id: prior.run_id, lifecycle: snapshot.lifecycle, created: false, summary: snapshot.summary.slice(0, 500) });
+      }
+      const accepted = this.start({
+        issue_key: issueKey,
+        environment_id: project.environment_id,
+        idempotency_key: requestId,
+        requested_at: this.#clock().toISOString(),
+      }, 'umb-mcp');
+      return McpQaStartResponseSchema.parse({ contract_version: 1, project, run_id: accepted.run_id, lifecycle: accepted.lifecycle, created: accepted.created, summary: this.#orchestrator.status(project, accepted.run_id).summary.slice(0, 500) });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async #mcpStatus(input: McpQaStatusRequest, _context: QaMcpOperationContext): Promise<McpQaStatusResponse> {
+    try {
+      const request = McpQaStatusRequestSchema.parse(input);
+      const snapshot = this.#orchestrator.status(this.#assertMcpProject(request.project), request.run_id);
+      const progress = snapshot.progress;
+      const stageValues = new Set(['queued', 'collection', 'requirements', 'context_pack', 'generation', 'validation', 'review', 'execution']);
+      const stage = typeof progress.stage === 'string' && stageValues.has(progress.stage)
+        ? progress.stage as 'queued' | 'collection' | 'requirements' | 'context_pack' | 'generation' | 'validation' | 'review' | 'execution'
+        : snapshot.lifecycle.execution_status !== 'not_started' ? 'execution' : snapshot.lifecycle.generation_status === 'awaiting_review' || snapshot.lifecycle.generation_status === 'approved_for_execution' ? 'review' : 'queued';
+      const completed = boundedInteger(progress.completed, 0, 1000);
+      const total = boundedInteger(progress.total, 0, 1000);
+      const failureCode = isRecord(snapshot.failure) && typeof snapshot.failure.code === 'string' ? snapshot.failure.code : undefined;
+      const blocker = mapBlockerCode(failureCode);
+      return McpQaStatusResponseSchema.parse({
+        contract_version: 1,
+        project: snapshot.project,
+        run_id: snapshot.run_id,
+        lifecycle: snapshot.lifecycle,
+        updated_at: snapshot.updated_at,
+        stage,
+        counts: { completed: Math.min(completed, total || completed), total },
+        blocker_codes: blocker ? [blocker] : [],
+        summary: snapshot.summary.slice(0, 500),
+      });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async #mcpResult(input: McpQaResultRequest, context: QaMcpOperationContext): Promise<McpQaResultResponse> {
+    try {
+      const request = McpQaResultRequestSchema.parse(input);
+      const project = this.#assertMcpProject(request.project);
+      if (request.section === 'evidence' && !context.host_authorization?.evidence_read_authorized) {
+        throw new QaMcpError('unauthorized', 'Evidence excerpts require explicit trusted-host authorization.');
+      }
+      const draft = this.#orchestrator.getDraftResult(project, request.run_id);
+      const runSnapshot = this.#orchestrator.status(project, request.run_id);
+      const report = this.#store.qa.getReportSnapshot(project, request.run_id);
+      const offset = this.#decodeCursor(request.cursor, project, request.run_id);
+      const limit = Math.min(request.limit, context.max_page_size, this.#config.qa!.limits.max_result_page_size, 25);
+      const coverage = {
+        total_requirements: draft.coverage.total_requirements,
+        covered_count: draft.coverage.covered_requirement_ids.length,
+        uncovered_count: draft.coverage.uncovered_requirement_ids.length,
+        coverage_percent: draft.coverage.coverage_percent,
+      };
+      const references = this.#mcpReferences(project, request.run_id, draft.scenarios, report.run.request.source_refs);
+      const latest = report.execution_attempts.at(-1);
+      const executionResults = latest?.results ?? [];
+      const executionStatus = latest ? latest.status === 'claimed' ? 'executing' : latest.status === 'interrupted' || latest.status === 'reconciled_retry' ? 'blocked' : latest.status : 'not_started';
+      const selected = new Set(report.latest_decision?.decision === 'approve_and_execute' ? report.latest_decision.selected_scenario_ids : []);
+      const recordedIds = new Set(executionResults.map(item => item.scenario_id));
+      const execution = {
+        status: executionStatus as 'not_started' | 'claimed' | 'executing' | 'completed' | 'partial' | 'blocked' | 'cancelled',
+        ...(latest ? { execution_id: latest.attempt_id } : {}),
+        passed: executionResults.filter(item => item.outcome === 'passed').length,
+        failed: executionResults.filter(item => item.outcome === 'failed').length,
+        blocked: executionResults.filter(item => item.outcome === 'blocked').length,
+        not_run: executionResults.filter(item => item.outcome === 'not_run').length + Math.max(0, selected.size - recordedIds.size),
+        summary: latest?.summary?.slice(0, 500) ?? 'No approved execution results have been recorded.',
+      };
+      const diagnosticQuestions = (draft.failure as { diagnostics?: Array<{ kind?: string; message?: string }> } | undefined)?.diagnostics
+        ?.filter((item): item is { kind: string; message: string } => item.kind === 'question' && typeof item.message === 'string').map(item => item.message.slice(0, 500)).slice(0, 50) ?? [];
+      const resultSummary = {
+        summary: draft.summary.slice(0, 500),
+        scenario_count: draft.scenarios.length,
+        scenario_preview: draft.scenarios.slice(0, 5).map(scenario => ({ scenario_id: scenario.scenario_id, revision: scenario.revision, title: scenario.title.slice(0, 300), summary: scenario.description.slice(0, 300), confidence: scenario.confidence })),
+        coverage,
+        ...(Object.keys(runSnapshot.token_usage).length ? { token_usage: Object.fromEntries(Object.entries(runSnapshot.token_usage).slice(0, 50)) } : {}),
+        unresolved_questions: diagnosticQuestions,
+        references,
+        ...(report.latest_decision ? { review: {
+          decision: report.latest_decision.decision,
+          scenario_set_revision: report.latest_decision.scenario_set_revision,
+          selected_count: report.latest_decision.selected_scenario_ids.length,
+          feedback_count: report.latest_decision.feedback.length,
+          decided_at: report.latest_decision.decided_at,
+        } } : {}),
+        execution,
+      };
+      const base = { contract_version: 1 as const, project, run_id: request.run_id, result: resultSummary };
+      if (request.section === 'summary') return McpQaResultResponseSchema.parse({ ...base, section: 'summary' });
+      if (request.section === 'scenarios') {
+        const scenarios = draft.scenarios.slice(offset, offset + limit).map(scenario => scenarioSummary(scenario));
+        const next = offset + scenarios.length < draft.scenarios.length ? this.#encodeCursor(project, request.run_id, offset + scenarios.length) : undefined;
+        return McpQaResultResponseSchema.parse({ ...base, section: 'scenarios', scenarios, ...(next ? { next_cursor: next } : {}) });
+      }
+      if (request.section === 'scenario_details') {
+        const page = this.scenarioPage({ run_id: request.run_id, environment_id: project.environment_id, scenario_ids: draft.scenarios.map(item => item.scenario_id), cursor: request.cursor, page_size: Math.min(limit, MAX_SCENARIO_PAGE) });
+        if (!page.scenarios.length) throw new QaMcpError('not_found', 'No QA scenarios are available on this page.');
+        return McpQaResultResponseSchema.parse({ ...base, section: 'scenario_details', scenario_set_revision: page.scenario_set_revision!, scenario_details: page.scenarios, ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) });
+      }
+      if (request.section === 'evidence') {
+        const stage = this.#store.qa.readStageResult(project, request.run_id, 'context_pack');
+        const contextPack = ContextPackSchema.safeParse(stage?.payload);
+        const items = contextPack.success ? contextPack.data.evidence : [];
+        const evidence = items.slice(offset, offset + limit).filter(chunk => chunk.content.length > 0).map(chunk => ({
+          evidence_ref: { reference_id: chunk.evidence_id, kind: 'evidence' as const, label: evidenceLabel(chunk), revision: chunk.source_ref.revision },
+          excerpt: chunk.content.slice(0, 2_000),
+          confidence: chunk.confidence,
+        }));
+        const next = offset + evidence.length < items.length ? this.#encodeCursor(project, request.run_id, offset + evidence.length) : undefined;
+        return McpQaResultResponseSchema.parse({ ...base, section: 'evidence', evidence, ...(next ? { next_cursor: next } : {}) });
+      }
+      const attempt = report.execution_attempts.at(-1);
+      if (!report.latest_decision || report.latest_decision.decision !== 'approve_and_execute' || !attempt || !['claimed', 'completed', 'partial', 'blocked', 'cancelled'].includes(attempt.status)) {
+        throw new QaMcpError('invalid_state', 'An approved execution handoff has not been claimed.');
+      }
+      const approved = report.latest_decision.selected_scenario_ids;
+      const page = this.scenarioPage({ run_id: request.run_id, environment_id: project.environment_id, scenario_ids: approved, cursor: request.cursor, page_size: Math.min(limit, MAX_SCENARIO_PAGE) });
+      const localReferences = this.#store.qa.listValidatedReferences(project, request.run_id).slice(0, 100).map(reference => opaqueExecutionReference(reference));
+      return McpQaResultResponseSchema.parse({ ...base, section: 'execution_handoff', handoff_scenarios: page.scenarios, local_references: localReferences, ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async #mcpCancel(input: McpQaCancelRequest, context: QaMcpOperationContext): Promise<McpQaCancelResponse> {
+    try {
+      const request = McpQaCancelRequestSchema.parse(input);
+      const project = this.#assertMcpProject(request.project);
+      const current = this.#orchestrator.status(project, request.run_id);
+      if (current.lifecycle.execution_status === 'executing') {
+        const latest = this.#store.qa.getReportSnapshot(project, request.run_id).execution_attempts.at(-1);
+        if (latest?.status === 'claimed') {
+          try { this.#store.qa.finishExecution(project, request.run_id, latest.attempt_id, context.session_id, 'cancelled', 'QA execution cancellation was requested.'); }
+          catch { /* A different live host session owns this attempt; never take it over. */ }
+        }
+        const snapshot = this.#orchestrator.status(project, request.run_id);
+        const stopped = snapshot.lifecycle.execution_status === 'cancelled';
+        return McpQaCancelResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, lifecycle: snapshot.lifecycle, accepted: true, stop_requested: !stopped, summary: stopped ? 'QA execution was cancelled.' : 'Cooperative execution stop requested.' });
+      }
+      const snapshot = this.#orchestrator.cancel(project, request.run_id, 'QA run cancellation was requested.');
+      return McpQaCancelResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, lifecycle: snapshot.lifecycle, accepted: snapshot.lifecycle.generation_status === 'cancelled' || snapshot.cancel_requested, stop_requested: false, summary: snapshot.summary.slice(0, 500) });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async #mcpReview(input: McpQaReviewRequest, context: QaMcpOperationContext): Promise<McpQaReviewResponse> {
+    try {
+      const request = McpQaReviewRequestSchema.parse(input);
+      const project = this.#assertMcpProject(request.project);
+      const host = context.host_authorization;
+      if (!host?.review_authorized) throw new QaMcpError('unauthorized', 'Review requires trusted-host authorization.');
+      if (request.decision === 'approve_and_execute' && (!host.execution_authorization || host.execution_authorization.source !== 'authenticated_host' || host.execution_authorization.explicit_human_approval !== true)) {
+        throw new QaMcpError('unauthorized', 'Execution approval requires an authenticated host assertion of explicit human approval.');
+      }
+      const draft = this.#orchestrator.getDraftResult(project, request.run_id);
+      const revision = this.#orchestrator.status(project, request.run_id).scenario_set_revision;
+      const priorDecision = this.#store.qa.getDecisionByIdempotencyKey(project, request.run_id, request.request_id);
+      const selectedIds = request.scenario_ids ?? (request.decision === 'request_changes'
+        ? request.feedback!.map(item => item.scenario_id)
+        : priorDecision?.selected_scenario_ids ?? draft.scenarios.map(item => item.scenario_id));
+      if (priorDecision) {
+        const sameSelection = priorDecision.selected_scenario_ids.length === selectedIds.length
+          && priorDecision.selected_scenario_ids.every((id, index) => id === selectedIds[index]);
+        const incomingFeedback = request.feedback ?? [];
+        const sameFeedback = priorDecision.feedback.length === incomingFeedback.length
+          && priorDecision.feedback.every((item, index) => item.scenario_id === incomingFeedback[index]?.scenario_id
+            && item.requirement_id === incomingFeedback[index]?.requirement_id && item.comment === incomingFeedback[index]?.comment);
+        if (priorDecision.decision !== request.decision || priorDecision.scenario_set_revision !== request.revision || !sameSelection || !sameFeedback) {
+          throw new QaMcpError('conflict', 'QA review request ID was already used for a different decision.');
+        }
+        const snapshot = this.#orchestrator.status(project, request.run_id);
+        return McpQaReviewResponseSchema.parse({
+          contract_version: 1,
+          project,
+          run_id: request.run_id,
+          lifecycle: snapshot.lifecycle,
+          created: false,
+          review: { decision: priorDecision.decision, scenario_set_revision: priorDecision.scenario_set_revision, selected_count: priorDecision.selected_scenario_ids.length, feedback_count: priorDecision.feedback.length, decided_at: priorDecision.decided_at },
+          summary: snapshot.summary.slice(0, 500),
+        });
+      }
+      if (!revision || revision !== request.revision) throw new QaMcpError('stale_revision', 'Review references a stale scenario-set revision.');
+      const now = this.#clock().toISOString();
+      const decision = DecisionSchema.parse({
+        decision_id: `mcp-${createHash('sha256').update(`${project.project_id}\u0000${project.environment_id}\u0000${request.run_id}\u0000${request.request_id}`).digest('hex').slice(0, 48)}`, project, generation_run_id: request.run_id, scenario_set_revision: revision,
+        scenario_revisions: draft.scenarios.map(scenario => ({ scenario_id: scenario.scenario_id, revision: scenario.revision, content_hash: scenario.content_hash })),
+        selected_scenario_ids: selectedIds,
+        decision: request.decision,
+        feedback: request.feedback ?? [],
+        rationale: request.feedback?.map(item => item.comment).join('\n').slice(0, 5_000) || (request.decision === 'approve_and_execute' ? 'Approved by trusted host for execution.' : request.decision === 'reject' ? 'Rejected by reviewer.' : 'Changes requested.'),
+        confidence: 1,
+        provenance: { method: 'human_authored', recorded_at: now, source_refs: draft.scenarios.flatMap(scenario => scenario.source_refs).slice(0, 100) },
+        idempotency_key: request.request_id,
+        decided_at: request.decision === 'approve_and_execute' ? host.execution_authorization!.authorized_at : now,
+        ...(request.decision === 'approve_and_execute' ? { host_authorization: host.execution_authorization } : {}),
+      });
+      const reviewed = this.#orchestrator.review(project, request.run_id, decision);
+      const snapshot = this.#orchestrator.status(project, request.run_id);
+      return McpQaReviewResponseSchema.parse({
+        contract_version: 1,
+        project,
+        run_id: request.run_id,
+        lifecycle: snapshot.lifecycle,
+        created: reviewed.created,
+        review: { decision: reviewed.decision.decision, scenario_set_revision: reviewed.decision.scenario_set_revision, selected_count: reviewed.decision.selected_scenario_ids.length, feedback_count: reviewed.decision.feedback.length, decided_at: reviewed.decision.decided_at },
+        summary: snapshot.summary.slice(0, 500),
+      });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async #mcpExecutionStart(input: McpQaExecutionStartRequest, context: QaMcpOperationContext): Promise<McpQaExecutionStartResponse> {
+    try {
+      const request = McpQaExecutionStartRequestSchema.parse(input);
+      const project = this.#assertMcpProject(request.project);
+      const report = this.#store.qa.getReportSnapshot(project, request.run_id);
+      const decision = report.latest_decision;
+      if (!decision || decision.decision !== 'approve_and_execute') throw new QaMcpError('invalid_state', 'Execution requires explicit approval of the current scenario revision.');
+      if (request.revision !== decision.scenario_set_revision) throw new QaMcpError('stale_revision', 'Execution references a stale approved revision.');
+      const reviewed = this.#orchestrator.review(project, request.run_id, decision);
+      if (!reviewed.handoff) throw new QaMcpError('invalid_state', 'An approved scenario handoff is unavailable.');
+      const manifest = ExecutionHandoffManifestSchema.parse({ ...reviewed.handoff, idempotency_key: request.request_id });
+      const claim = this.#store.qa.claimExecution(project, request.run_id, manifest, context.session_id);
+      const scenarios = this.#orchestrator.status(project, request.run_id).scenarios;
+      const ids = claim.manifest.decision.selected_scenario_ids;
+      const first = scenarios.filter(scenario => ids.includes(scenario.scenario_id)).slice(0, Math.min(request.limit, context.max_page_size, 25));
+      const next = first.length < ids.length ? this.#encodeCursor(project, request.run_id, first.length) : undefined;
+      return McpQaExecutionStartResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, execution_id: claim.attempt_id, attempt_number: claim.attempt_number, created: claim.created, scenario_set_revision: claim.manifest.scenario_set_revision, approved_scenario_ids: ids, handoff_scenarios: first, ...(next ? { next_cursor: next } : {}), summary: claim.created ? 'Approved QA execution was claimed; browser work remains with the existing UMB testing skill.' : 'The existing QA execution claim was returned without replaying browser actions.' });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async #mcpExecutionRecord(input: McpQaExecutionRecordRequest, context: QaMcpOperationContext): Promise<McpQaExecutionRecordResponse> {
+    try {
+      const request = McpQaExecutionRecordRequestSchema.parse(input);
+      const project = this.#assertMcpProject(request.project);
+      const snapshot = this.#store.qa.getReportSnapshot(project, request.run_id);
+      const attempt = snapshot.execution_attempts.find(item => item.attempt_id === request.execution_id);
+      if (!attempt) throw new QaMcpError('not_found', 'QA execution attempt was not found in this project and environment.');
+      this.#store.qa.assertExecutionOwner(project, request.run_id, request.execution_id, context.session_id, request.request_id);
+      const verified = this.#verifyAssertionReferences(project, context.session_id, attempt.started_at, request.outcome, request.evidence_refs ?? []);
+      if (request.outcome === 'passed' && verified.length === 0) throw new QaMcpError('invalid_reference', 'A PASS result requires a validated assertion from the active UMB session.');
+      const known = this.#store.qa.listValidatedReferences(project, request.run_id);
+      const normalized = verified.map(reference => {
+        const prior = known.find(item => item.kind === reference.kind && item.reference_id === reference.reference_id && item.revision === reference.revision);
+        if (prior) return prior;
+        this.#store.qa.recordValidatedReference(project, request.run_id, reference);
+        return reference;
+      });
+      const recorded = this.#store.qa.recordExecutionResult(project, request.run_id, request.execution_id, context.session_id, {
+        request_id: request.request_id,
+        scenario_id: request.scenario_id,
+        outcome: request.outcome,
+        ...(normalized.length ? { evidence_refs: normalized } : {}),
+        ...(request.reason !== undefined ? { reason: request.reason } : {}),
+      });
+      const latest = this.#store.qa.getReportSnapshot(project, request.run_id).execution_attempts.find(item => item.attempt_id === request.execution_id);
+      if (latest?.status === 'claimed') {
+        const selected = snapshot.latest_decision?.decision === 'approve_and_execute' ? snapshot.latest_decision.selected_scenario_ids : [];
+        const resultIds = new Set(latest.results.map(item => item.scenario_id));
+        if (selected.length > 0 && selected.every(id => resultIds.has(id))) {
+          const outcome = latest.results.some(item => item.outcome === 'blocked' || item.outcome === 'not_run') ? 'partial' : 'completed';
+          this.#store.qa.finishExecution(project, request.run_id, request.execution_id, context.session_id, outcome, `Recorded outcomes for ${latest.results.length} approved scenario(s).`);
+        }
+      }
+      return McpQaExecutionRecordResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, execution_id: request.execution_id, scenario_id: request.scenario_id, outcome: recorded.result.outcome, created: recorded.created, summary: recorded.created ? 'QA scenario outcome and validated evidence were recorded.' : 'The existing QA scenario outcome was returned.' });
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
+  async reportView(projectInput: QaProjectIdentity, runId: string, cursor?: string, limit = 10): Promise<QaReportResultView> {
+    const project = this.#assertMcpProject(projectInput);
+    try {
+      return await this.#reports.getResultView({ contract_version: 1, project, run_id: runId, page_size: Math.min(limit, 25, this.#config.qa!.limits.max_result_page_size), ...(cursor ? { cursor } : {}) });
+    } catch (error) { throw toQaReportMcpError(error); }
+  }
+
+  async exportReport(projectInput: QaProjectIdentity, runId: string, overwrite = false) {
+    try { return await this.#reports.export(this.#assertMcpProject(projectInput), runId, { overwrite }); }
+    catch (error) { throw toQaReportMcpError(error); }
+  }
+
+  async publishReport(projectInput: QaProjectIdentity, runId: string, input: { issue_key: string; site: string; write?: boolean }, context: QaMcpOperationContext) {
+    const project = this.#assertMcpProject(projectInput);
+    if (!this.#reportPublisher) throw new QaMcpError('provider_unavailable', 'Jira QA report publication is not configured.');
+    const report = this.#store.qa.getReportSnapshot(project, runId);
+    const exactIssue = report.run.request.requirement_ids.length === 1 ? report.run.request.requirement_ids[0] : undefined;
+    if (!exactIssue || input.issue_key !== exactIssue) throw new QaMcpError('invalid_request', 'QA report publication must target the exact Jira issue used to start this run.');
+    let authorization: QaReportWriteAuthorization | undefined;
+    if (input.write === true) {
+      authorization = context.host_authorization?.report_publication_authorization;
+      if (!authorization || authorization.issue_key !== input.issue_key || authorization.site !== input.site || authorization.operation !== QA_REPORT_PUBLICATION_OPERATION) {
+        throw new QaMcpError('unauthorized', 'Jira publication requires fresh host authorization for this exact issue, site, and operation.');
+      }
+      this.#publicationAuthorizations.set(authorization.authorization_id, authorization);
+    }
+    try {
+      const preview = await this.#reports.preview(project, runId);
+      const view = await this.reportView(project, runId, undefined, 25);
+      return await this.#reportPublisher.publish({ project, issue_key: input.issue_key, site: input.site, summary: buildQaReportPublicationSummary(preview.document, view.artifact_refs), artifact_refs: view.artifact_refs.slice(0, 3), write: input.write === true, ...(authorization ? { authorization } : {}) });
+    } catch (error) {
+      if (error instanceof QaReportPublicationError) {
+        const code = error.code === 'authorization_required' || error.code === 'authorization_denied' ? 'unauthorized'
+          : error.code === 'preflight_failed' || error.code === 'credentials_missing' ? 'provider_unavailable' : 'invalid_request';
+        throw new QaMcpError(code, error.message);
+      }
+      throw toQaReportMcpError(error);
+    } finally {
+      if (authorization) this.#publicationAuthorizations.delete(authorization.authorization_id);
+    }
+  }
+
+  #assertMcpProject(project: QaProjectIdentity): QaProjectIdentity {
+    if (project.project_id !== this.#config.project.id || project.environment_id !== this.#store.memoryEnvironment) {
+      throw new QaMcpError('environment_mismatch', 'QA project or environment does not match this runtime.');
+    }
+    this.#assertEnvironment(project.environment_id);
+    return project;
+  }
+
+  #mcpReferences(project: QaProjectIdentity, runId: string, scenarios: readonly Scenario[], sourceRefs: readonly SourceRef[]) {
+    const rows = new Map<string, { reference_id: string; kind: 'requirement' | 'implementation' | 'evidence' | 'assertion' | 'run'; label: string; revision?: string }>();
+    for (const ref of sourceRefs) {
+      const kind = ref.source_type === 'requirement' ? 'requirement' : ref.source_type === 'implementation' ? 'implementation' : 'evidence';
+      rows.set(`${kind}:${ref.source_id}:${ref.revision}`, { reference_id: ref.source_id, kind, label: kind === 'requirement' ? 'Jira requirement source' : kind === 'implementation' ? 'Merged implementation source' : 'Observed QA evidence', revision: ref.revision });
+    }
+    for (const scenario of scenarios) for (const ref of scenario.source_refs) {
+      const kind = ref.source_type === 'requirement' ? 'requirement' : ref.source_type === 'implementation' ? 'implementation' : 'evidence';
+      rows.set(`${kind}:${ref.source_id}:${ref.revision}`, { reference_id: ref.source_id, kind, label: kind === 'requirement' ? 'Jira requirement source' : kind === 'implementation' ? 'Merged implementation source' : 'Observed QA evidence', revision: ref.revision });
+    }
+    rows.set(`run:${runId}`, { reference_id: runId, kind: 'run', label: 'QA run' });
+    void project;
+    return [...rows.values()].slice(0, 100);
+  }
+
+  #verifyAssertionReferences(project: QaProjectIdentity, sessionId: string, attemptStartedAt: string, outcome: 'passed' | 'failed' | 'blocked' | 'not_run', references: readonly ExecutionReference[]): ExecutionReference[] {
+    if (references.length === 0) return [];
+    const byRevision = new Map<string, ExecutionReference[]>();
+    for (const reference of references) {
+      const parsed = ExecutionReferenceSchema.safeParse(reference);
+      if (!parsed.success || parsed.data.project.project_id !== project.project_id || parsed.data.project.environment_id !== project.environment_id) {
+        throw new QaMcpError('environment_mismatch', 'Execution evidence belongs to a different project or environment.');
+      }
+      const group = byRevision.get(parsed.data.revision) ?? [];
+      group.push(parsed.data as ExecutionReference);
+      byRevision.set(parsed.data.revision, group);
+    }
+    const now = this.#clock().toISOString();
+    const validated: ExecutionReference[] = [];
+    for (const [revision, group] of byRevision) {
+      const runRefs = group.filter(reference => reference.kind === 'run');
+      const assertionRefs = group.filter(reference => reference.kind === 'assertion');
+      const evidenceRefs = group.filter(reference => reference.kind === 'evidence');
+      if (runRefs.length !== 1 || assertionRefs.length !== 1 || evidenceRefs.length !== 1) throw new QaMcpError('invalid_reference', 'Each assertion requires its matching run, assertion, and evidence references.');
+      const evidenceId = evidenceRefs[0]!.reference_id;
+      if (assertionRefs[0]!.reference_id !== evidenceId) throw new QaMcpError('invalid_reference', 'Assertion and evidence references do not match.');
+      const report = this.#store.getRunReport(runRefs[0]!.reference_id) as { run?: { id: string; project_id: string; memory_environment: string; session_id: string; status: string; created_at: string }; evidence?: Array<{ id: string; kind: string; outcome: string }> } | null;
+      const run = report?.run;
+      const observed = report?.evidence?.find(item => item.id === evidenceId);
+      const expectedOutcome = outcome === 'passed' ? 'passed' : outcome === 'failed' ? 'failed' : undefined;
+      if (!run || !observed || run.project_id !== project.project_id || run.memory_environment !== project.environment_id
+        || run.session_id !== sessionId || Date.parse(run.created_at) < Date.parse(attemptStartedAt)
+        || observed.kind !== 'assertion' || (expectedOutcome && observed.outcome !== expectedOutcome)
+        || run.status !== observed.outcome || revision !== `${run.created_at}:${observed.id}`) {
+        throw new QaMcpError('invalid_reference', 'Browser assertion evidence is not valid for this project, session, attempt, or outcome.');
+      }
+      for (const kind of ['run', 'assertion', 'evidence'] as const) {
+        const referenceId = kind === 'run' ? run.id : observed.id;
+        validated.push({ kind, reference_id: referenceId, project, revision, validated_at: now, validated_by: 'umb-mcp' });
+      }
+    }
+    return validated;
   }
 
   start(input: QaStartInput, requestedBy = 'umb-mcp') {
@@ -481,35 +986,185 @@ export class QaProjectRuntime {
   }
 }
 
-class JiraAzureDevOpsCollector implements TicketCollectionPort {
-  constructor(private readonly jira: JiraRestAdapter, private readonly ado?: AzureDevOpsPullRequestAdapter) {}
+class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
+  constructor(private readonly input: { config: Config; jira: JiraRestAdapter; ado?: AzureDevOpsPullRequestAdapter; github?: GitHubPullRequestProvider }) {}
 
-  async collect(input: { project: QaProjectIdentity; request: QaRunRequest }): Promise<QaStageResponse<{ requirement_sources: readonly RequirementTextSource[]; source_refs: readonly SourceRef[]; changed_symbols?: readonly string[] }>> {
-    const issueKey = input.request.requirement_ids[0];
-    if (!issueKey || input.request.requirement_ids.length !== 1 || !ISSUE_KEY.test(issueKey)) {
-      return failedCollection('missing_source', 'QA start requires exactly one Jira issue key.');
-    }
+  async collect(input: { project: QaProjectIdentity; request: QaRunRequest }): Promise<QaStageResponse<{
+    requirement_sources: readonly RequirementTextSource[];
+    source_refs: readonly SourceRef[];
+    changed_symbols?: readonly string[];
+    changed_code_analysis?: QaChangedCodeAnalysis;
+    linked_context_plan?: LinkedContextRetrievalPlan;
+  }>> {
+    const issueKey = input.request.requirement_ids[0]?.toUpperCase();
+    if (!issueKey || input.request.requirement_ids.length !== 1 || !ISSUE_KEY.test(issueKey)) return failedCollection('missing_source', 'QA start requires exactly one Jira issue key.');
     try {
-      const issue = await this.jira.getIssueResource(issueKey);
-      const requirementSources: RequirementTextSource[] = jiraSources(issue);
+      const issue = await this.input.jira.getIssueResource(issueKey);
+      const requirementSources = jiraSources(issue);
       if (requirementSources.length === 0) return failedCollection('missing_source', 'Jira returned no description or configured acceptance-criteria field.');
-      if (!this.ado) return failedCollection('no_merged_pull_request', 'Azure DevOps is not enabled as an allowed QA pull-request provider.');
-      const discovery = await this.ado.discover({ project: input.project, jira_key: issueKey });
-      if (discovery.ambiguous_references.length > 0) return failedCollection('conflicting_evidence', 'Azure DevOps returned ambiguous pull-request references for the Jira issue.');
-      if (discovery.truncated) return failedCollection('conflicting_evidence', 'Azure DevOps pull-request discovery reached a configured limit; evidence is incomplete.');
-      if (discovery.merged_pull_requests.length === 0) return failedCollection('no_merged_pull_request', 'No verified merged Azure DevOps pull request matched the exact Jira key.');
-      const refs: SourceRef[] = [issue.source_ref];
-      for (const pullRequest of discovery.merged_pull_requests) {
-        const source = await this.ado.getSourceRefs({ project: input.project, pull_request_id: pullRequest.pull_request_id, revision: pullRequest.merge_revision });
-        if (!source.ok) return failedCollection('provider_failure', source.error.message);
-        refs.push(...source.value);
+      if (!this.input.ado && !this.input.github) return failedCollection('no_merged_pull_request', 'No allowlisted Azure DevOps or GitHub pull-request provider is configured.');
+
+      const pullRequests: Array<{ provider: 'azure_devops' | 'github'; record: AzureDevOpsPullRequest | GitHubPullRequestRecord }> = [];
+      const explicitLinks = issue.description?.references.map(reference => reference.target).filter(value => /^https:\/\//i.test(value)) ?? [];
+      if (this.input.ado) {
+        const discovery = await this.input.ado.discover({ project: input.project, jira_key: issueKey, explicit_pr_urls: explicitLinks });
+        if (discovery.ambiguous_references.length > 0) return failedCollection('conflicting_evidence', 'Azure DevOps returned ambiguous pull-request references for the Jira issue.');
+        if (discovery.truncated) return failedCollection('conflicting_evidence', 'Azure DevOps pull-request discovery reached a configured limit; evidence is incomplete.');
+        pullRequests.push(...discovery.merged_pull_requests.map(record => ({ provider: 'azure_devops' as const, record })));
       }
-      const sourceRefs = uniqueSourceRefs(refs);
-      return { ok: true, value: { requirement_sources: requirementSources, source_refs: sourceRefs } };
+      if (this.input.github) {
+        const discovery = await this.input.github.discoverForIssue({ project: input.project, issue_key: issueKey, explicit_pull_request_urls: explicitLinks });
+        if (!discovery.ok) return failedCollection('provider_failure', discovery.error.message);
+        if (!discovery.value.complete || discovery.value.ambiguous) return failedCollection('conflicting_evidence', 'GitHub pull-request discovery was ambiguous or incomplete for the Jira issue.');
+        pullRequests.push(...discovery.value.pull_requests.filter(record => Boolean(record.merged_at && record.merge_sha)).map(record => ({ provider: 'github' as const, record })));
+      }
+      if (pullRequests.length > 1) return failedCollection('conflicting_evidence', 'More than one merged pull request matched the Jira issue across the configured providers.');
+      const matched = pullRequests[0];
+      if (!matched) return failedCollection('no_merged_pull_request', 'No verified merged Azure DevOps or GitHub pull request matched the exact Jira key.');
+
+      let implementation: SourceRef;
+      let changedFiles: ChangedCodeFileInput[];
+      if (matched.provider === 'azure_devops') {
+        const record = matched.record as AzureDevOpsPullRequest;
+        const source = await this.input.ado!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_revision });
+        if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'Azure DevOps returned invalid implementation source metadata.' : source.error.message);
+        implementation = source.value[0]!;
+        changedFiles = azureChangedFiles(record, implementation);
+      } else {
+        const record = matched.record as GitHubPullRequestRecord;
+        const source = await this.input.github!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_sha ?? undefined });
+        if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'GitHub returned invalid implementation source metadata.' : source.error.message);
+        implementation = source.value[0]!;
+        changedFiles = githubChangedFiles(record, implementation);
+      }
+      const analyzed = analyzeChangedCode(changedFiles, {
+        now: () => new Date().toISOString(),
+        limits: { max_files: 100, max_hunks: 500, max_chunk_chars: 5_000, max_total_chars: 100_000, max_signals: 1_000 },
+      });
+      // Persisted QA stage payloads are canonical JSON. Drop absent optional
+      // fields emitted by the analyzer before they enter that durable contract.
+      const changedCode = JSON.parse(JSON.stringify(analyzed)) as QaChangedCodeAnalysis;
+      const linkedContextPlan = await createLinkedContextPlan({ config: this.input.config, jira: this.input.jira, issue, project: input.project });
+      const sourceRefs = uniqueSourceRefs([issue.source_ref, implementation]);
+      return { ok: true, value: {
+        requirement_sources: requirementSources,
+        source_refs: sourceRefs,
+        changed_symbols: changedCode.signals.slice(0, 100).map(signal => `${signal.category}:${signal.summary}`),
+        changed_code_analysis: changedCode,
+        ...(linkedContextPlan ? { linked_context_plan: linkedContextPlan } : {}),
+      } };
     } catch (error) {
       return failedCollection('provider_failure', error instanceof Error ? error.message : 'QA source collection failed.');
     }
   }
+}
+
+async function createLinkedContextPlan(input: { config: Config; jira: JiraRestAdapter; issue: JiraIssueResource; project: QaProjectIdentity }): Promise<LinkedContextRetrievalPlan | undefined> {
+  const jiraProvider = input.config.qa?.sources?.providers.find(provider => provider.id === 'jira');
+  const origin = jiraProvider?.id === 'jira' ? normalizeOrigin(jiraProvider.endpoint) : undefined;
+  const projectKey = input.issue.issue_key.slice(0, input.issue.issue_key.lastIndexOf('-'));
+  const approved = input.config.qa?.sources?.project_repository_mappings.some(mapping => mapping.project_id.toLowerCase() === projectKey.toLowerCase());
+  if (!origin || !approved) return undefined;
+  const related = new Map<string, 'parent' | 'linked_issue'>();
+  if (input.issue.parent?.issue_key) related.set(input.issue.parent.issue_key.toUpperCase(), 'parent');
+  for (const item of input.issue.subtasks) if (item.issue_key) related.set(item.issue_key.toUpperCase(), 'linked_issue');
+  for (const link of input.issue.issue_links) {
+    if (link.inward?.issue_key) related.set(link.inward.issue_key.toUpperCase(), 'linked_issue');
+    if (link.outward?.issue_key) related.set(link.outward.issue_key.toUpperCase(), 'linked_issue');
+  }
+  for (const reference of input.issue.description?.references ?? []) {
+    const key = reference.target.match(/(?:\/browse\/)?([A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*)/i)?.[1]?.toUpperCase();
+    if (key) related.set(key, 'linked_issue');
+  }
+  const links: LinkedContextRetrievalPlan['links'] = [];
+  for (const [key, linkType] of [...related].slice(0, 25)) {
+    if (key === input.issue.issue_key || key.slice(0, key.lastIndexOf('-')).toLowerCase() !== projectKey.toLowerCase()) continue;
+    try {
+      const linked = await input.jira.getIssueResource(key);
+      links.push({ source_id: linked.source_ref.source_id, provider: 'jira', locator: key, origin, source_url: `${origin}/browse/${encodeURIComponent(key)}`, link_type: linkType, source_ref: linked.source_ref, trust_classification: 'configured', project_key: projectKey });
+    } catch { /* Linked context is optional; a Jira issue read failure is reported by the retrieval adapter when planned. */ }
+  }
+  const plan = LinkedContextRetrievalPlanSchema.safeParse({
+    project: input.project,
+    mandatory_issue: { source_id: input.issue.source_ref.source_id, provider: 'jira', locator: input.issue.issue_key, origin, source_url: `${origin}/browse/${encodeURIComponent(input.issue.issue_key)}`, link_type: 'mandatory_issue', source_ref: input.issue.source_ref, trust_classification: 'configured', project_key: projectKey },
+    links,
+    allowed_origins: [origin],
+    approved_jira_projects: [projectKey],
+    approved_confluence_spaces: [],
+    limits: { max_depth: 2, max_items: 25, max_bytes: 100_000 },
+  });
+  return plan.success ? plan.data as LinkedContextRetrievalPlan : undefined;
+}
+
+function azureChangedFiles(record: AzureDevOpsPullRequest, sourceRef: SourceRef): ChangedCodeFileInput[] {
+  const revision = record.merge_revision ?? sourceRef.revision;
+  return record.changes.map(change => {
+    const status = changeStatus(change.change_type);
+    const binary = change.before.status === 'binary' || change.after.status === 'binary';
+    const truncated = change.before.status === 'truncated' || change.after.status === 'truncated';
+    const added = change.after.status === 'available' ? change.after.content : undefined;
+    const removed = change.before.status === 'available' ? change.before.content : undefined;
+    const missing = !added && !removed;
+    const missingCode = binary ? 'binary_file' as const : truncated ? 'diff_budget_exceeded' as const : missing ? 'patch_unavailable' as const : undefined;
+    const hunk: ChangedCodeFileInput['hunks'][number] = {
+      ...(added ? { added_content: added } : {}),
+      ...(removed ? { removed_content: removed } : {}),
+      ...(truncated ? { content_truncated: true } : {}),
+      ...(missingCode ? { missing_evidence_code: missingCode, missing_evidence_reason: binary ? 'provider_binary_file' : truncated ? 'provider_content_truncated' : 'provider_content_unavailable' } : {}),
+    };
+    return {
+      path: change.path,
+      ...(change.original_path ? { old_path: change.original_path } : {}),
+      status,
+      revision_id: revision,
+      source_ref: sourceRef,
+      is_binary: binary,
+      ...(truncated ? { content_truncated: true } : {}),
+      ...(missingCode ? { missing_evidence_code: missingCode, missing_evidence_reason: binary ? 'provider_binary_file' : truncated ? 'provider_content_truncated' : 'provider_content_unavailable' } : {}),
+      hunks: [hunk],
+    };
+  });
+}
+
+function githubChangedFiles(record: GitHubPullRequestRecord, sourceRef: SourceRef): ChangedCodeFileInput[] {
+  const diff = record.diff;
+  if (!diff) return [];
+  return diff.files.map(file => {
+    const status = changeStatus(file.status);
+    const missingCode = file.patch_state === 'binary' ? 'binary_file' as const
+      : file.patch_state === 'missing' ? file.omission_reason === 'missing_at_revision' ? 'missing_at_revision' as const : 'patch_unavailable' as const
+        : file.patch_state === 'truncated' ? 'diff_budget_exceeded' as const
+          : undefined;
+    const missingReason = file.omission_reason ?? diff.reason ?? 'provider_content_unavailable';
+    const contentHunk = file.patch
+      ? { patch: file.patch, ...(file.patch_state === 'truncated' ? { content_truncated: true } : {}) }
+      : file.head_content || file.base_content
+        ? { ...(file.head_content ? { added_content: file.head_content } : {}), ...(file.base_content ? { removed_content: file.base_content } : {}) }
+        : missingCode
+          ? { missing_evidence_code: missingCode, missing_evidence_reason: missingReason }
+          : {};
+    return {
+      path: file.filename,
+      ...(file.previous_filename ? { old_path: file.previous_filename } : {}),
+      status,
+      revision_id: sourceRef.revision,
+      source_ref: sourceRef,
+      is_binary: file.patch_state === 'binary',
+      ...(file.patch_state === 'truncated' ? { content_truncated: true } : {}),
+      ...(missingCode ? { missing_evidence_code: missingCode, missing_evidence_reason: missingReason } : {}),
+      hunks: [contentHunk],
+    };
+  });
+}
+
+function changeStatus(value: string): 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'type_changed' {
+  const status = value.toLowerCase();
+  if (status.includes('add')) return 'added';
+  if (status.includes('delete') || status.includes('remove')) return 'deleted';
+  if (status.includes('rename')) return 'renamed';
+  if (status.includes('copy')) return 'copied';
+  if (status.includes('type')) return 'type_changed';
+  return 'modified';
 }
 
 function jiraSources(issue: JiraIssueResource): RequirementTextSource[] {
@@ -534,6 +1189,66 @@ function uniqueSourceRefs(refs: readonly SourceRef[]): SourceRef[] {
 
 function failedCollection(code: 'missing_source' | 'no_merged_pull_request' | 'conflicting_evidence' | 'provider_failure', message: string): QaStageResponse<never> {
   return { ok: false, error: { code, stage: 'collection', message: message.slice(0, 1000), retryable: code === 'provider_failure', provider: code === 'provider_failure' ? 'source' : 'jira' } };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function boundedInteger(value: unknown, fallback: number, max = 1000): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? Math.min(max, value) : fallback;
+}
+
+function mapBlockerCode(value: string | undefined): 'missing_source' | 'no_merged_pull_request' | 'conflicting_evidence' | 'timeout' | 'cancelled' | 'retry_exhausted' | 'interrupted_execution' | 'provider_failure' | 'invalid_output' | undefined {
+  if (value === 'missing_source' || value === 'no_merged_pull_request' || value === 'conflicting_evidence' || value === 'timeout' || value === 'cancelled' || value === 'retry_exhausted' || value === 'interrupted_execution' || value === 'provider_failure' || value === 'invalid_output') return value;
+  if (value === 'generation_failed') return 'provider_failure';
+  if (value === 'execution_failed') return 'interrupted_execution';
+  return undefined;
+}
+
+function toQaMcpError(error: unknown): QaMcpError {
+  if (error instanceof QaMcpError) return error;
+  const codeValue = isRecord(error) && typeof error.code === 'string' ? error.code : undefined;
+  const supported = new Set(['invalid_request', 'unauthorized', 'project_selection_required', 'qa_disabled', 'not_found', 'conflict', 'stale_revision', 'environment_mismatch', 'invalid_reference', 'invalid_state', 'provider_unavailable', 'capacity_exceeded', 'internal_error']);
+  const aliases: Record<string, string> = {
+    invalid_input: 'invalid_request', invalid_scenario: 'invalid_request', invalid_gherkin: 'invalid_request', invalid_cursor: 'invalid_request',
+    site_mismatch: 'invalid_request', path_invalid: 'invalid_request', path_conflict: 'conflict',
+    execution_bridge_unavailable: 'provider_unavailable', credentials_missing: 'provider_unavailable',
+    execution_reconciliation_required: 'invalid_state', active_owner_conflict: 'conflict',
+  };
+  const code = codeValue && supported.has(codeValue) ? codeValue : codeValue && aliases[codeValue] ? aliases[codeValue]! : 'internal_error';
+  const rawMessage = error instanceof Error ? error.message : 'QA operation failed.';
+  const safeMessage = code === 'internal_error' ? 'QA operation failed.' : rawMessage.slice(0, 500);
+  return new QaMcpError(code as ConstructorParameters<typeof QaMcpError>[0], safeMessage, isRecord(error) && typeof error.retryable === 'boolean' ? error.retryable : undefined);
+}
+
+function toQaReportMcpError(error: unknown): QaMcpError {
+  if (!(error instanceof QaReportError)) return toQaMcpError(error);
+  const code = error.code === 'path_conflict' ? 'conflict'
+    : error.code === 'not_found' ? 'not_found'
+      : error.code === 'environment_mismatch' ? 'environment_mismatch'
+        : error.code === 'capacity_exceeded' ? 'capacity_exceeded'
+          : error.code === 'invalid_request' || error.code === 'invalid_cursor' || error.code === 'path_invalid' ? 'invalid_request'
+            : 'internal_error';
+  return new QaMcpError(code, error.message);
+}
+
+function scenarioSummary(scenario: Scenario) {
+  return { scenario_id: scenario.scenario_id, revision: scenario.revision, title: scenario.title.slice(0, 300), summary: scenario.description.slice(0, 300), confidence: scenario.confidence };
+}
+
+function evidenceLabel(evidence: EvidenceChunk): string {
+  const source = evidence.source_ref.source_type;
+  return source === 'observed_evidence' ? 'Observed QA evidence' : source === 'implementation' ? 'Implementation evidence' : 'Jira requirement evidence';
+}
+
+function opaqueExecutionReference(reference: ExecutionReference) {
+  return {
+    reference_id: reference.reference_id,
+    kind: reference.kind,
+    label: `${reference.kind} evidence reference`,
+    revision: reference.revision,
+  };
 }
 
 function parseStartInput(input: QaStartInput): QaStartInput {

@@ -1,28 +1,30 @@
 # QA Engine runtime integration
 
-QA tools are registered only when at least one project served by UMB has `qa.enabled: true`. In a multi-project instance, the active MCP session's selected project supplies the QA project identity and its own store, providers, credentials, environment policy, and artifact root. Projects with QA disabled do not get a QA runtime.
+QA tools are registered when at least one served project has `qa.enabled: true`. Both `umb serve` (HTTP) and `umb mcp --stdio` use the QA-18 workflow profile by default. In a multi-project instance, each selected project gets its own Jira/PR adapters, UMB retrieval, QA persistence, report root, and environment identity. A project with QA disabled does not get a runtime; selecting it returns `qa_disabled` from QA tools.
+
+The older `QaProjectRuntime` argument shape remains available to programmatic hosts by setting `qaProfile: 'legacy'` on `serve()`. The CLI does not select that profile. Tests that exercise the compatibility API opt into it explicitly.
 
 ## Configuration
 
-Add a strict `qa` section to the project's `umb.config.yaml`. Jira is the issue source; Azure DevOps is enabled below for merged pull-request discovery. Use read-only provider credentials and put values in the environment, never YAML. Jira Basic auth reads `JIRA_EMAIL` plus the configured token variable. The model credential is optional when the endpoint does not require one. A configured model endpoint receives Jira, pull-request, and local knowledge context; remote endpoints require the explicit `allow_source_data: true` policy.
+Enabled QA requires an exact Jira issue source and an explicit provider/repository allowlist. One or both of Azure DevOps and GitHub can supply a merged pull request. If both providers are enabled, ambiguous or incomplete discovery fails closed. Changed-code evidence is normalized and bounded before it is added to the context pack. Jira links are followed only for same-project Jira issues through the configured Jira origin. Local UMB knowledge retrieval always remains available as the base context source.
 
 ```yaml
 qa:
   enabled: true
   sources:
-    allowed_providers: [jira, azure_devops]
+    allowed_providers: [jira, github]
     providers:
       - id: jira
-        endpoint: https://jira.example.test/rest/api/3
+        endpoint: https://example.atlassian.net
         credential_env: QA_JIRA_TOKEN
         acceptance_criteria_field_ids: [customfield_10001]
-      - id: azure_devops
-        endpoint: https://dev.azure.com/example-org
-        credential_env: QA_ADO_TOKEN
+      - id: github
+        endpoint: https://api.github.com
+        credential_env: QA_GITHUB_TOKEN
     project_repository_mappings:
       - project_id: SHOP
         repositories:
-          - {provider: azure_devops, project_id: Storefront, repository: shop-web}
+          - {provider: github, project_id: example-org, repository: storefront}
   limits:
     max_active_runs: 4
     per_run_deadline_ms: 120000
@@ -34,56 +36,44 @@ qa:
   execution:
     environments:
       - id: staging
-        base_url: https://staging.example.test
+        base_url: http://127.0.0.1:3000
         classification: staging
         safe_test_data: true
 memory:
   environment: staging
 ```
 
-Every `execution.environments[].id` used by QA must exactly match `memory.environment`, and its URL origin must match the active UMB project's `project.base_url` origin. Only `local`, `test`, and `staging` environments with `safe_test_data: true` are permitted; production-like IDs are rejected. Provider endpoints must use HTTPS (the model and test application may use loopback HTTP). The configured Jira key is supplied explicitly for each run; QA does not search Jira for work. Azure DevOps discovery is bounded and generation blocks if matching merged implementation evidence is missing, ambiguous, or truncated.
+The QA execution environment ID must match `memory.environment`, and its URL origin must match `project.base_url`. Only `local`, `test`, and `staging` environments with `safe_test_data: true` are permitted. Jira, Azure DevOps, and GitHub use configured HTTPS endpoints; loopback HTTP is permitted for the model and test application. A model provider is required to generate scenarios; without one, the run records a provider failure. Remote models require `external_data_policy.allow_source_data: true`. Unverified YAML seeds are omitted unless `memory.trust_yaml_seeds: true` is set.
 
-Set the configured values in the host environment or the project's adjacent `.env` file:
+Put credentials in the process environment or adjacent `.env` file, never in YAML:
 
 ```sh
 export JIRA_EMAIL='qa-reader@example.test'
 export QA_JIRA_TOKEN='...'
-export QA_ADO_TOKEN='...'
+export QA_GITHUB_TOKEN='...'
 export QA_MODEL_TOKEN='...'
 export UMB_MCP_TOKEN='...'
 umb serve --config ./umb.config.yaml
 ```
 
-The ordinary UMB authenticated HTTP MCP endpoint remains `/mcp`; stdio is available through `umb mcp --stdio --config ./umb.config.yaml`. QA does not install or register an MCP connection. Install the skill separately using `umb agent install --runtime codex --scope project` or the corresponding supported runtime/scope.
+The HTTP endpoint remains `/mcp`; stdio uses `umb mcp --stdio --config ./umb.config.yaml`. QA setup does not install or register MCP connections. Install the workflow skill separately with `umb agent install --runtime codex --scope project --skill umb-qa-workflow` (or choose Copilot/user scope). The installer still defaults to `umb-ui-testing` when `--skill` is omitted.
 
-### QA-23 installable QA workflow skill
+## Workflow and approval boundary
 
-Install the separate workflow skill with `umb agent install --runtime codex --scope project --skill umb-qa-workflow` (or select the Copilot runtime/user scope). The omitted `--skill` default remains `umb-ui-testing`. The installer only writes the skill file; manually configure UMB MCP and the project QA providers. This skill requires the QA-18 `qaWorkflowProvider` tool profile (`qa_start` with `issue_key`/`request_id`, `qa_status`, compact `qa_result`, `qa_review`, `qa_execution_start`, and `qa_execution_record`). The older `QaProjectRuntime` profile keeps its existing argument shapes and does not provide the separate execution-claim sequence; the skill stops if the required profile or review details are unavailable.
+The default tool profile is the one expected by `umb-qa-workflow`:
 
-The QA-18 workflow calls `project_list`/`project_select` when multi-project selection is needed, starts once for the exact user-supplied issue key, then checks `qa_status` at most six times with 1/2/4/8/15-second waits between active checks. After generation it reads a summary and every `scenario_details` page. Each page contains complete validated QA-01 `Scenario` records and the same `scenario_set_revision`; the current host must not approve if a page is missing, crosses projects, or changes revision. The skill presents all scenarios, coverage, gaps, assumptions, and the selected project/environment before requesting a decision.
+1. `qa_start({ issue_key, request_id })` starts a durable run for exactly one supplied Jira key. Reusing a request ID with the same issue returns the original run; reusing it for another issue conflicts.
+2. `qa_status({ run_id })` reads progress without restarting work. `qa_result` returns a compact summary or bounded pages of scenarios, full scenario details, authorized evidence excerpts, or an already claimed execution handoff.
+3. The host presents the complete scenario revision, coverage, assumptions, and selected scope. `qa_review` records rejection, targeted changes, or approval only after the trusted host authorizes the exact review. For `approve_and_execute`, the trusted host must provide an authenticated-host assertion of explicit human approval; tool arguments cannot create that assertion.
+4. `qa_execution_start` atomically claims the approved manifest and returns bounded scenario pages. It does not launch a second browser or runner. The same UMB session uses the installed `umb-ui-testing` skill with existing coordination, browser, `test_assert`, and `test_report` tools.
+5. `qa_execution_record` validates supplied run/assertion/evidence references against actual assertion evidence in the selected Store, project, environment, active host session, and execution attempt. A `passed` outcome requires a matching passing assertion. Outcomes and verified refs are persisted; restart recovery marks an interrupted claim so browser actions are not replayed.
+6. `qa_report` reads bounded report pages. `qa_export` writes local Markdown, JSON, and Gherkin files beneath the configured artifacts directory. Identical files can be reused; conflicting content is not overwritten unless `overwrite: true` is explicitly supplied.
+7. `qa_publish_report` is separate from report retrieval and export. It defaults to a dry-run. A write needs fresh trusted-host authorization bound to the exact Jira issue, site, and `publish_qa_report` operation. The runtime publishes only to the issue used to start the run, and the publisher performs a bounded preflight before its one comment write.
 
-Only explicit approval of the displayed project, environment, revision, and selected scenario IDs calls `qa_review(approve_and_execute)` and then `qa_execution_start`. Rejection stops; change requests retrieve and present a new revision. After the claim, the same host session loads the already-installed `umb-ui-testing` skill and follows its coordination, browser, assertion, and high-risk safety rules without starting another QA run. A missing runner skill triggers a cooperative cancel request and blocks browser work. Observed outcomes and validated evidence are recorded with `qa_execution_record`, then the host reads the final `qa_result` summary. No raw Jira/PR retrieval, local scenario generation, credentials, Jira publication, or silent MCP setup is part of this skill.
+Evidence excerpts require trusted-host authorization. Provider payloads and context packs are not exposed by MCP result tools. The report view caps each scenario page at 25, uses configured response-byte limits, and returns artifact refs only for existing managed exports. Jira publication never happens from report retrieval, skill execution, or local export.
 
-The QA-18 `scenario_details` section is an additive QA MCP result contract extension. It is paged at the configured response/page limits and does not alter the existing summary/scenario/evidence/execution-handoff response shapes. A host should smoke-test actual skill recognition in Codex and Copilot separately; fixture transcripts establish only the simulated tool handoff, not host recognition.
+## Runtime composition and verification boundary
 
-## Tool sequence and approval boundary
+The default per-project runtime composes configured Jira, Azure DevOps/GitHub, same-project linked Jira context, changed-code analysis, local UMB knowledge retrieval, scenario generation and validation, SQLite QA persistence, report rendering/export, and the separately authorized Jira publisher. `qaWorkflowProvider` remains an injection point for host adapters and fixtures; the CLI path no longer depends on it to register the expected tool profile.
 
-For the established `QaProjectRuntime` profile, the existing `umb-ui-testing` QA path follows this sequence:
-
-1. Call `qa_start` with exactly one uppercase Jira issue key, a permitted `environment_id`, a fresh `idempotency_key`, and a stable `requested_at`. Reuse the same values when retrying that request.
-2. Poll `qa_status` until generation reaches `awaiting_review`, `blocked`, or `cancelled`.
-3. Read bounded summary pages with `qa_result`, then request only the selected complete BDD scenarios with `qa_scenario_page`. These tools never return the raw context pack.
-4. Review the exact `scenario_set_revision`, every scenario revision/hash, and the selected IDs. Revisions can be requested with targeted feedback; stale decisions are rejected. Re-read the current scenarios after a revision.
-5. Only after the host has recorded explicit human approval, call `qa_review` with the QA-01 `DecisionSchema` payload and the host's `host_authorization` attestation. UMB records the decision through `QaOrchestrator`, then passes the validated manifest and selected scenarios to the injected QA-19 execution bridge.
-6. After approval, the host uses the existing UMB coordination, browser, `test_assert`, and `test_report` tools. QA-21 does not start another browser runner. Call `qa_report` to read the bounded QA-19 execution summary and assertion evidence references.
-7. `qa_export` writes draft Gherkin and coverage JSON under that project's artifact directory. Existing files are reused only when the content matches; conflicting output is preserved and returned as an error.
-
-Generation, review preparation, and exports do not write Jira, mutate persistent learning, or perform browser actions. Existing assertion calls create operational evidence records. A host attestation is the boundary that records the host's approval; callers must not manufacture it before a person approves the reviewed selection. If the QA-19 bridge or its report operation is not configured, approval fails closed and no execution occurs.
-
-QA-21 provides only its required local draft Gherkin and coverage export while QA-20 remains open. This is not the QA-20 reporting feature. Export sizes are capped at 2 MiB, scenario pages at five scenarios and the configured byte limit, summary pages at 25 scenarios, and all MCP output omits context packs and raw provider payloads. QA runs and providers are project/environment scoped. QA tools are not registered at all when no served project has QA enabled; in a multi-project instance with QA enabled elsewhere, selecting a disabled project returns a disabled-state error.
-
-## Integration status and verification limits
-
-QA-24 implements the review and targeted-revision gate in `QaOrchestrator`: decisions bind to the current immutable scenario revision, explicit approval requires the trusted host attestation, targeted generation preserves unaffected scenarios and recomputes coverage, and rejection is terminal. QA-19 (#47) remains an integration dependency for deployments that need the approved-manifest browser handoff. The runtime accepts an injected QA-19 bridge; a deployment must provide its approved-manifest handoff and execution report methods. If the bridge contract cannot consume QA-01's current `ExecutionHandoffManifest`, raise that as a shared-contract change rather than silently changing QA-01.
-
-The fixture suite uses fake Jira, Azure DevOps, and generation providers, an authenticated HTTP MCP server, a stdio MCP server, a loopback app, and a fake execution bridge. It exercises UMB browser assertions only after approval and checks that reports cite actual project/environment-scoped assertion evidence. This proves fixture behavior for the tested server code; it does not prove Codex or Copilot skill recognition. Verify recognition separately in each supported host. Existing implementation boundaries and QA-01 contracts are summarized in [QA_ENGINE_CONTRACTS.md](QA_ENGINE_CONTRACTS.md).
+The repository tests can prove the logical workflow with fixture providers, a loopback application, a fixture trusted host, and the ordinary UMB browser/assertion tools. They cannot prove that a user's Codex or Copilot client recognizes the installed skill; verify that once on the client machine. No GitHub issue/project state or live Jira write is part of this code audit.

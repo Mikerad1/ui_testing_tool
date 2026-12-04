@@ -17,6 +17,7 @@ import type {
   QaProjectIdentity,
   Decision,
 } from './contracts/index.js';
+import type { QaReportWriteAuthorization } from './jira-report-publisher.js';
 
 export type QaMcpHostAuthorization = {
   /** Trusted-host assertion after explicit user instruction; it is not independently verified by UMB. */
@@ -25,13 +26,18 @@ export type QaMcpHostAuthorization = {
   execution_authorization?: NonNullable<Decision['host_authorization']>;
   /** Explicit user authorization for a bounded evidence excerpt read. */
   evidence_read_authorized: boolean;
+  /** Fresh one-use authorization bound to an exact Jira report publication. */
+  report_publication_authorization?: QaReportWriteAuthorization;
 };
 
 export type QaMcpHostAuthorizationRequest = {
   project: QaProjectIdentity;
   session_id: string;
   run_id: string;
-  action: 'review' | 'evidence_read';
+  action: 'review' | 'evidence_read' | 'publish_report';
+  issue_key?: string;
+  site?: string;
+  operation?: 'publish_qa_report';
 };
 
 export type QaMcpOperationContext = {

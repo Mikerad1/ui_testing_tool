@@ -212,7 +212,7 @@ function validateTarget(issueKey: string, siteInput: string, endpoint: string): 
   let site: URL;
   let configured: URL;
   try { site = new URL(siteInput); configured = new URL(endpoint); } catch { throw new QaReportPublicationError('invalid_request', 'Jira site is invalid.'); }
-  if (site.protocol !== 'https:' || !/^[a-z0-9-]+\.atlassian\.net$/iu.test(site.hostname) || site.port || site.username || site.password || site.pathname !== '/' || site.search || site.hash) {
+  if (site.protocol !== 'https:' || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+atlassian\.net$/iu.test(site.hostname) || site.port || site.username || site.password || site.pathname !== '/' || site.search || site.hash) {
     throw new QaReportPublicationError('invalid_request', 'Jira site must be an HTTPS *.atlassian.net origin.');
   }
   if (configured.protocol !== 'https:' || configured.username || configured.password || configured.search || configured.hash || configured.origin !== site.origin) {

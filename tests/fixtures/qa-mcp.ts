@@ -13,7 +13,7 @@ export function qaFixtureConfig(root: string, projectId: string, appPort: number
     sources: {
       allowed_providers: ['jira', 'azure_devops'],
       providers: [
-        { id: 'jira', endpoint: 'https://jira.example.test/rest/api/3', credential_env: 'QA_FIXTURE_JIRA_TOKEN', acceptance_criteria_field_ids: ['customfield_10000'] },
+        { id: 'jira', endpoint: 'https://jira.example.atlassian.net', credential_env: 'QA_FIXTURE_JIRA_TOKEN', acceptance_criteria_field_ids: ['customfield_10000'] },
         { id: 'azure_devops', endpoint: 'https://dev.azure.com/fabrikam', credential_env: 'QA_FIXTURE_ADO_TOKEN' },
       ],
       project_repository_mappings: [{ project_id: 'DEMO', repositories: [{ provider: 'azure_devops', project_id: 'Fixture Project', repository: 'checkout' }] }],
@@ -68,7 +68,19 @@ export function qaFixtureOverrides(options: { bridge?: QaExecutionBridge } = {})
     },
     generation: {
       async generate(input) {
-        const scenarios = input.context.requirements.map((requirement, index) => makeScenario(input.project, requirement.requirement_id, input.context.source_refs, index + 1));
+        const targeted = new Set(input.feedback.map(item => item.scenario_id));
+        const scenarios = input.context.requirements.map((requirement, index) => {
+          const generated = makeScenario(input.project, requirement.requirement_id, input.context.source_refs, index + 1);
+          const prior = input.prior_scenarios.find(item => item.scenario_id === generated.scenario_id);
+          if (!prior || !targeted.has(generated.scenario_id)) return generated;
+          return {
+            ...generated,
+            revision: prior.revision + 1,
+            title: `${generated.title} (revised)`,
+            description: `${generated.description} Incorporates reviewer feedback: ${input.feedback.find(item => item.scenario_id === generated.scenario_id)?.comment ?? ''}`.slice(0, 4_000),
+            content_hash: createHash('sha256').update(`${generated.content_hash}:revision:${prior.revision + 1}`).digest('hex'),
+          };
+        });
         const covered = scenarios.flatMap(scenario => [...scenario.requirement_ids]);
         const coverage: CoverageReport = { total_requirements: input.context.requirements.length, covered_requirement_ids: covered, uncovered_requirement_ids: [], coverage_percent: 100 };
         return { ok: true as const, value: { scenario_set_revision: `fixture-revision-${input.feedback.length + 1}`, scenarios, coverage } };
