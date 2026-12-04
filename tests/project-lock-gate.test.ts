@@ -1,0 +1,55 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { acquireProjectLock } from '../src/security/project-lock.js';
+
+test('lock gate is published only after owner metadata is complete', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-gate-write-'));
+  const gate = path.join(root, '.umb', '.memory.sqlite.umb-lock.gate');
+  let ready!: () => void;
+  let allowPublish!: () => void;
+  const gateReady = new Promise<void>(resolve => { ready = resolve; });
+  const publishGate = new Promise<void>(resolve => { allowPublish = resolve; });
+  const acquisition = acquireProjectLock(root, 'gate-write', './.umb/memory.sqlite', {
+    async beforeGatePublish(file) { if (file === gate) { ready(); await publishGate; } },
+  });
+  try {
+    await gateReady;
+    await assert.rejects(readFile(gate), { code: 'ENOENT' }, 'an empty gate must not be visible while metadata is being prepared');
+    allowPublish();
+    const lock = await acquisition;
+    await lock.release();
+  } finally {
+    allowPublish();
+    await acquisition.then(lock => lock.release()).catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent stale-lock reclaim preserves the winning owner token', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-reclaim-race-'));
+  try {
+    const lockDir = path.join(root, '.umb', 'locks');
+    await mkdir(lockDir, { recursive: true });
+    const projectLock = path.join(lockDir, `${createHash('sha256').update(`project:${await realpath(root)}:race`).digest('hex')}.lock`);
+    await writeFile(projectLock, JSON.stringify({ token: 'stale-owner', pid: 2147483647, host: os.hostname(), acquiredAt: new Date(0).toISOString() }));
+    const attempts = await Promise.allSettled([
+      acquireProjectLock(root, 'race', './.umb/memory.sqlite'),
+      acquireProjectLock(root, 'race', './.umb/memory.sqlite'),
+    ]);
+    const winners = attempts.filter((result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireProjectLock>>> => result.status === 'fulfilled');
+    const losers = attempts.filter(result => result.status === 'rejected');
+    assert.equal(winners.length, 1, 'exactly one contender must own both locks');
+    assert.equal(losers.length, 1, 'the competing contender must fail closed');
+    assert.match(String((losers[0] as PromiseRejectedResult).reason), /locked|gate.*busy/i);
+    const current = JSON.parse(await readFile(projectLock, 'utf8')) as { token: string; pid: number };
+    assert.notEqual(current.token, 'stale-owner');
+    assert.equal(current.pid, process.pid);
+    await winners[0].value.release();
+    const next = await acquireProjectLock(root, 'race', './.umb/memory.sqlite');
+    await next.release();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

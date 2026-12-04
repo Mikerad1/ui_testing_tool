@@ -518,6 +518,237 @@ export const McpCancelResponseSchema = z.object({
 }).strict();
 export type McpCancelResponse = z.infer<typeof McpCancelResponseSchema>;
 
+/** Bounded errors used by the QA-18 MCP adapter without changing QaFailure v1. */
+export const McpQaErrorSchema = z.object({
+  code: z.enum([
+    'invalid_request', 'unauthorized', 'project_selection_required', 'qa_disabled',
+    'not_found', 'conflict', 'stale_revision', 'environment_mismatch',
+    'invalid_reference', 'invalid_state', 'provider_unavailable', 'capacity_exceeded',
+    'internal_error',
+  ]),
+  message: z.string().min(1).max(500),
+  retryable: z.boolean().optional(),
+}).strict();
+export type McpQaError = z.infer<typeof McpQaErrorSchema>;
+
+const mcpQaRunAddressSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+}).strict();
+
+const mcpQaIssueKeySchema = z.string().min(1).max(25).refine(value =>
+  value === value.trim() && /^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),
+  'Issue key must be a bounded Jira key in PROJECT-123 form',
+);
+
+export const McpQaStartRequestSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  issue_key: mcpQaIssueKeySchema,
+  request_id: idempotencyKeySchema.optional(),
+}).strict();
+export type McpQaStartRequest = z.infer<typeof McpQaStartRequestSchema>;
+
+export const McpQaStartResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  created: z.boolean(),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaStartResponse = z.infer<typeof McpQaStartResponseSchema>;
+
+export const McpQaStatusRequestSchema = mcpQaRunAddressSchema;
+export type McpQaStatusRequest = z.infer<typeof McpQaStatusRequestSchema>;
+
+export const McpQaStatusResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  updated_at: timestampSchema,
+  stage: z.enum(['queued', 'collection', 'requirements', 'context_pack', 'generation', 'validation', 'review', 'execution']).optional(),
+  counts: z.object({ completed: z.number().int().min(0).max(1000), total: z.number().int().min(0).max(1000) }).strict().optional(),
+  blocker_codes: z.array(z.enum([
+    'missing_source', 'no_merged_pull_request', 'conflicting_evidence', 'timeout', 'cancelled',
+    'retry_exhausted', 'interrupted_execution', 'provider_failure', 'invalid_output',
+  ])).max(20),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaStatusResponse = z.infer<typeof McpQaStatusResponseSchema>;
+
+const mcpQaOpaqueReferenceSchema = z.object({
+  reference_id: stableIdSchema,
+  kind: z.enum(['requirement', 'implementation', 'evidence', 'assertion', 'run']),
+  label: z.string().min(1).max(120),
+  revision: revisionSchema.optional(),
+}).strict();
+
+const mcpQaReviewSummarySchema = z.object({
+  decision: z.enum(['approve_and_execute', 'request_changes', 'reject']),
+  scenario_set_revision: revisionSchema,
+  selected_count: z.number().int().min(0).max(100),
+  feedback_count: z.number().int().min(0).max(100),
+  decided_at: timestampSchema,
+}).strict();
+
+const mcpQaExecutionSummarySchema = z.object({
+  status: z.enum(['not_started', 'claimed', 'executing', 'completed', 'partial', 'blocked', 'cancelled']),
+  execution_id: stableIdSchema.optional(),
+  passed: z.number().int().min(0).max(100),
+  failed: z.number().int().min(0).max(100),
+  blocked: z.number().int().min(0).max(100),
+  not_run: z.number().int().min(0).max(100),
+  summary: boundedSummarySchema,
+}).strict();
+
+const mcpQaResultSummarySchema = z.object({
+  summary: boundedSummarySchema,
+  scenario_count: z.number().int().min(0).max(100),
+  scenario_preview: z.array(ScenarioSummarySchema).max(5),
+  coverage: CoverageSummarySchema,
+  token_usage: QaTokenUsageSchema.optional(),
+  unresolved_questions: z.array(z.string().min(1).max(500)).max(50),
+  references: z.array(mcpQaOpaqueReferenceSchema).max(100),
+  review: mcpQaReviewSummarySchema.optional(),
+  execution: mcpQaExecutionSummarySchema.optional(),
+}).strict();
+
+const mcpQaEvidenceExcerptSchema = z.object({
+  evidence_ref: mcpQaOpaqueReferenceSchema,
+  excerpt: z.string().min(1).max(2_000),
+  confidence: ConfidenceSchema.optional(),
+}).strict();
+
+export const McpQaResultRequestSchema = mcpQaRunAddressSchema.extend({
+  section: z.enum(['summary', 'scenarios', 'evidence', 'execution_handoff']).default('summary'),
+  cursor: z.string().min(1).max(256).optional(),
+  limit: z.number().int().min(1).max(25).default(10),
+}).strict();
+export type McpQaResultRequest = z.infer<typeof McpQaResultRequestSchema>;
+
+export const McpQaResultResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  section: z.enum(['summary', 'scenarios', 'evidence', 'execution_handoff']),
+  result: mcpQaResultSummarySchema,
+  scenarios: z.array(ScenarioSummarySchema).max(25).optional(),
+  evidence: z.array(mcpQaEvidenceExcerptSchema).max(25).optional(),
+  handoff_scenarios: z.array(ScenarioSchema).max(25).optional(),
+  local_references: z.array(mcpQaOpaqueReferenceSchema).max(100).optional(),
+  next_cursor: z.string().min(1).max(256).optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.section === 'summary' && (value.scenarios || value.evidence || value.handoff_scenarios || value.next_cursor)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['section'], message: 'Summary results cannot contain section pages' });
+  }
+  if (value.section === 'scenarios' && (!value.scenarios || value.evidence || value.handoff_scenarios)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenarios'], message: 'Scenario results must contain only a scenario page' });
+  }
+  if (value.section === 'evidence' && (!value.evidence || value.scenarios || value.handoff_scenarios)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence'], message: 'Evidence results must contain only an evidence page' });
+  }
+  if (value.section === 'execution_handoff' && (!value.handoff_scenarios || value.scenarios || value.evidence)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['handoff_scenarios'], message: 'Execution handoff results must contain only a bounded handoff page' });
+  }
+});
+export type McpQaResultResponse = z.infer<typeof McpQaResultResponseSchema>;
+
+export const McpQaCancelRequestSchema = mcpQaRunAddressSchema.extend({
+  idempotency_key: idempotencyKeySchema,
+}).strict();
+export type McpQaCancelRequest = z.infer<typeof McpQaCancelRequestSchema>;
+
+export const McpQaCancelResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  accepted: z.boolean(),
+  stop_requested: z.boolean(),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaCancelResponse = z.infer<typeof McpQaCancelResponseSchema>;
+
+const mcpQaFeedbackSchema = z.object({
+  scenario_id: stableIdSchema,
+  requirement_id: stableIdSchema.optional(),
+  comment: z.string().min(1).max(2_000),
+}).strict();
+
+export const McpQaReviewRequestSchema = mcpQaRunAddressSchema.extend({
+  revision: revisionSchema,
+  decision: z.enum(['approve_and_execute', 'request_changes', 'reject']),
+  scenario_ids: z.array(stableIdSchema).min(1).max(100).optional(),
+  feedback: z.array(mcpQaFeedbackSchema).max(100).optional(),
+  request_id: idempotencyKeySchema,
+}).strict().superRefine((value, ctx) => {
+  if (value.decision === 'request_changes' && !value.feedback?.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['feedback'], message: 'Requesting changes requires targeted feedback' });
+  }
+  if (value.scenario_ids && new Set(value.scenario_ids).size !== value.scenario_ids.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenario_ids'], message: 'Scenario IDs must be unique' });
+  }
+});
+export type McpQaReviewRequest = z.infer<typeof McpQaReviewRequestSchema>;
+
+export const McpQaReviewResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  lifecycle: QaRunLifecycleSchema,
+  created: z.boolean(),
+  review: mcpQaReviewSummarySchema,
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaReviewResponse = z.infer<typeof McpQaReviewResponseSchema>;
+
+export const McpQaExecutionStartRequestSchema = mcpQaRunAddressSchema.extend({
+  revision: revisionSchema,
+  request_id: idempotencyKeySchema,
+  limit: z.number().int().min(1).max(25).default(10),
+}).strict();
+export type McpQaExecutionStartRequest = z.infer<typeof McpQaExecutionStartRequestSchema>;
+
+export const McpQaExecutionStartResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  execution_id: stableIdSchema,
+  attempt_number: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  created: z.boolean(),
+  scenario_set_revision: revisionSchema,
+  approved_scenario_ids: z.array(stableIdSchema).min(1).max(100),
+  handoff_scenarios: z.array(ScenarioSchema).max(25),
+  next_cursor: z.string().min(1).max(256).optional(),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaExecutionStartResponse = z.infer<typeof McpQaExecutionStartResponseSchema>;
+
+export const McpQaExecutionRecordRequestSchema = mcpQaRunAddressSchema.extend({
+  execution_id: stableIdSchema,
+  scenario_id: stableIdSchema,
+  outcome: z.enum(['passed', 'failed', 'blocked', 'not_run']),
+  evidence_refs: z.array(ExecutionReferenceSchema).max(100).optional(),
+  reason: z.string().max(2_000).optional(),
+  request_id: idempotencyKeySchema,
+}).strict();
+export type McpQaExecutionRecordRequest = z.infer<typeof McpQaExecutionRecordRequestSchema>;
+
+export const McpQaExecutionRecordResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  execution_id: stableIdSchema,
+  scenario_id: stableIdSchema,
+  outcome: z.enum(['passed', 'failed', 'blocked', 'not_run']),
+  created: z.boolean(),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaExecutionRecordResponse = z.infer<typeof McpQaExecutionRecordResponseSchema>;
+
 export type QaContractValidationCode = 'stale_revision' | 'invalid_scenario' | 'environment_mismatch' | 'invalid_reference' | 'run_mismatch';
 export class QaContractValidationError extends Error {
   readonly code: QaContractValidationCode;
