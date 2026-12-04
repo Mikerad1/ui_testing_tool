@@ -33,6 +33,7 @@ import {
   type QaStartResult,
   type QaTokenUsage,
   type QaScenarioSetResult,
+  type QaReportRunSnapshot,
 } from './persistence.js';
 import { extractRequirements, type RequirementTextSource } from './requirements.js';
 
@@ -130,6 +131,7 @@ export class QaPersistenceRunStore implements QaRunStore {
 
   startRun(request: QaRunRequest): QaStartResult { return this.persistence.startRun(request); }
   getRun(project: QaProjectIdentity, runId: string): QaRunSnapshot { return this.persistence.getRun(project, runId); }
+  getReportSnapshot(project: QaProjectIdentity, runId: string): QaReportRunSnapshot { return this.persistence.getReportSnapshot(project, runId); }
   claimGeneration(project: QaProjectIdentity, runId: string, ownerId: string, leaseMs?: number) { return this.persistence.claimGeneration(project, runId, ownerId, leaseMs); }
   renewGenerationLease(project: QaProjectIdentity, runId: string, ownerId: string, leaseMs?: number): string { return this.persistence.renewGenerationLease(project, runId, ownerId, leaseMs); }
   releaseGeneration(project: QaProjectIdentity, runId: string, ownerId: string): boolean { return this.persistence.releaseGeneration(project, runId, ownerId); }

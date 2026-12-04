@@ -315,6 +315,13 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
     store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
     store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
     assert.equal(store.qa.getRun(project, prepared.runId).lifecycle.status, 'completed');
+    const reportSnapshot = store.qa.getReportSnapshot(project, prepared.runId);
+    assert.equal(reportSnapshot.run.run_id, prepared.runId);
+    assert.equal(reportSnapshot.latest_decision?.decision_id, prepared.decision.decision_id);
+    assert.equal(reportSnapshot.execution_attempts.length, 1);
+    assert.equal(reportSnapshot.execution_attempts[0]?.results[0]?.outcome, 'passed');
+    assert.deepEqual(reportSnapshot.execution_attempts[0]?.results[0]?.evidence_refs, [prepared.reference]);
+    assertQaError(() => store!.qa.getReportSnapshot({ ...project, environment_id: 'production' }, prepared.runId), 'not_found');
 
     const stale = await prepareApprovedRun(store, 'stale-approval');
     store.qa.claimGeneration(project, stale.runId, 'revision-worker');
