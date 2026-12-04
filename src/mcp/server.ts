@@ -18,6 +18,7 @@ import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHan
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules } from '../security/coordination.js';
 import {
+  DecisionSchema,
   McpQaCancelRequestSchema, McpQaCancelResponseSchema,
   McpQaErrorSchema,
   ExecutionReferenceSchema,
@@ -30,6 +31,7 @@ import {
   type QaProjectIdentity,
 } from '../qa/contracts/index.js';
 import { QaMcpError, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
+import { QaProjectRuntime, QaRuntimeError, type QaRuntimeOverrides } from '../qa/runtime.js';
 
 export function originAllowed(origin: string | undefined, tokenMode: boolean, port: number): boolean {
   if (!origin) return true;
@@ -62,7 +64,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides)};
 export async function serve(config: Config, store: Store, browser: BrowserController, options: ServeOptions = {}) {
   const sharedBrowser=browser;
   const token = !options.stdio && config.server.auth.mode === 'token' ? process.env[config.server.auth.token_env] : undefined;
@@ -73,6 +75,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const multiProject=Boolean(options.projects?.length);
   const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
   const projectById=new Map(projects.map(project=>[project.config.project.id,project]));
+  const qaRuntimes=new Map<string,QaProjectRuntime>();
+  for(const project of projects){
+    if(!project.config.qa?.enabled||options.qaWorkflowProvider)continue;
+    const overrides=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
+    qaRuntimes.set(project.config.project.id,new QaProjectRuntime({config:project.config,store:project.store,projectRoot:project.projectRoot},overrides));
+  }
   const coordinationEntries=await Promise.all(projects.map(async project=>({projectId:project.config.project.id,rules:await CoordinationRules.load(project)})));
   const coordination=new CoordinationManager(coordinationEntries,multiProject);
   const maxBrowserContexts=options.maxBrowserContexts??8;
@@ -154,10 +162,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           const qaError = error instanceof QaMcpError ? error : undefined;
-          const code = qaOperation && !qaError ? 'internal_error' : qaError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
-          const safeMessage = qaOperation && !qaError ? 'QA operation failed.' : qaError?.message ?? message;
-          const errorContent = qaOperation
-            ? McpQaErrorSchema.parse({ code, message: safeMessage, ...(qaError?.retryable === undefined ? {} : { retryable: qaError.retryable }) })
+          const runtimeError = error instanceof QaRuntimeError ? error : undefined;
+          const code = qaOperation && !qaError && !runtimeError ? 'internal_error' : qaError?.code ?? runtimeError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
+          const safeMessage = qaError?.message ?? (qaOperation && !runtimeError ? 'QA operation failed.' : message);
+          const errorContent = qaError
+            ? McpQaErrorSchema.parse({ code, message: safeMessage, ...(qaError.retryable === undefined ? {} : { retryable: qaError.retryable }) })
             : { code, message: safeMessage, ...(error instanceof CoordinationConflictError?error.conflict:{}) };
           result = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: errorContent, state_revision: session.sessionBrowser?.revision??0 };
            return { isError: true, structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
@@ -209,7 +218,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       const qaPageLimit=(project:ServeProject,requested:number|undefined)=>Math.min(requested??10,25,project.config.qa!.limits.max_result_page_size);
       const qaByteLimit=(project:ServeProject)=>()=>project.config.qa!.limits.max_result_page_bytes;
       const qaStartToolSchema=z.object({issue_key:z.string().min(1).max(25).refine(value=>value===value.trim()&&/^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),'Expected a Jira issue key in PROJECT-123 form'),request_id:z.string().min(1).max(256).optional()}).strict();
-      if(qaProjectsEnabled){
+      if(qaProjectsEnabled&&options.qaWorkflowProvider){
         strictTool('qa_start','Start an asynchronous QA draft for one exact Jira issue key. Repeating a supplied request_id is idempotent.',qaStartToolSchema,async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
           const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,issue_key:a.issue_key,...(a.request_id?{request_id:a.request_id}:{})});
@@ -253,6 +262,21 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
        if(multiProject){
          tool('project_list','List the projects hosted by this UMB instance',{},()=>projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name})));
          tool('project_select','Select a project and create an isolated browser context for this MCP session',{project_id:z.string().min(1).max(120)},a=>selectProject(a.project_id));
+       }
+       const qaRuntime=()=>{
+         const project=selected(),runtime=qaRuntimes.get(project.config.project.id);
+         if(!runtime)throw new QaRuntimeError('invalid_state','QA is disabled for the selected project.');
+         return runtime;
+       };
+       if(qaRuntimes.size>0){
+         strictTool('qa_start','Start a durable QA run for exactly one Jira issue key. Reuse the same requested_at and idempotency_key when retrying the same request.',z.object({issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),requested_at:z.string().datetime({offset:true}),max_scenarios:z.number().int().min(1).max(100).optional(),max_evidence_chunks:z.number().int().min(0).max(500).optional()}).strict(),a=>qaRuntime().start(a,'umb-mcp'));
+         strictTool('qa_status','Read bounded lifecycle and progress summary for a project-scoped QA run.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128)}).strict(),a=>qaRuntime().status(a));
+         strictTool('qa_result','Read one bounded page of QA scenario summaries and coverage.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(25).optional()}).strict(),a=>qaRuntime().result(a));
+         strictTool('qa_scenario_page','Read a bounded page of selected, validated BDD scenarios and its immutable scenario-set revision. Context packs and source text are never returned.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(5).optional()}).strict(),a=>qaRuntime().scenarioPage(a));
+         strictTool('qa_cancel','Request cancellation of QA generation using an operation idempotency key.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),reason:z.string().max(500).optional()}).strict(),a=>qaRuntime().cancel(a));
+         strictTool('qa_review','Record an explicit review decision against the exact scenario revision. Approval requires an authenticated-host attestation and a configured QA-19 handoff bridge.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),decision:DecisionSchema}).strict(),a=>qaRuntime().review(a));
+         strictTool('qa_export','Export local draft Gherkin files and a bounded coverage JSON file under the configured project artifacts directory.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128)}).strict(),a=>qaRuntime().exportDraft(a));
+         strictTool('qa_report','Read the execution summary and evidence references supplied by the QA-19 host bridge.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128)}).strict(),a=>qaRuntime().report(a));
        }
        tool('coordination_list','List this project’s configured coordination scopes and active leases',{},()=>coordination.list(selected().config.project.id,session.id));
        strictTool('coordination_acquire','Acquire a lease for a configured exploratory scope or YAML workflow. Unmapped workflows safely acquire the project-wide exclusive lease.',z.object({workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/).optional(),scope:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/).optional()}).strict().refine(value=>Boolean(value.workflow_id)!==Boolean(value.scope),'Provide exactly one of workflow_id or scope.'),a=>runBrowser(async()=>{
@@ -334,6 +358,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       coordination.releaseSession(session.id);
       session.closed = true;
       await session.server.close();
+      await Promise.all([...qaRuntimes.values()].map(runtime=>runtime.drain()));
     };
   }
 
@@ -423,6 +448,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }
     const active = [...sessions.values()];
     await Promise.all(active.map(async s => { try { await closeSession(s); } catch (e) { console.error('MCP session shutdown failed', e); } }));
+    await Promise.all([...qaRuntimes.values()].map(runtime=>runtime.drain()));
     await listenerClosed;
   };
 }

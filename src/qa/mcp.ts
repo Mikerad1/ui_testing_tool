@@ -44,7 +44,8 @@ export type QaMcpOperationContext = {
 /**
  * QA-18's injected boundary between the MCP surface and the orchestration/runtime modules.
  * Implementations must scope every call to request.project, keep reads side-effect-free,
- * and return only schema-valid, bounded data. Provider/runtime wiring is supplied later.
+ * and return only schema-valid, bounded data. Hosts opt into this port explicitly;
+ * the existing QaProjectRuntime MCP API remains available on the default runtime path.
  */
 export interface QaMcpWorkflowPort {
   start(request: McpQaStartRequest, context: QaMcpOperationContext): Promise<McpQaStartResponse>;

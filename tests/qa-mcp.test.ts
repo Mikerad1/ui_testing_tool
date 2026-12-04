@@ -205,7 +205,7 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
 
 test('QA-18 tools work over stdio with the same schemas and no token or stdout diagnostics',{timeout:60000},async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'qa-mcp-stdio-'));
-  const fixture=path.join(repo,'tests/fixtures/qa-mcp-stdio-server.ts');
+  const fixture=path.join(repo,'tests/fixtures/qa-mcp-port-stdio-server.ts');
   const transport=new StdioClientTransport({command:process.execPath,args:['--import','tsx/esm',fixture,root],cwd:repo,stderr:'pipe'});
   const client=new Client({name:'qa-stdio-test',version:'1'});
   try{
