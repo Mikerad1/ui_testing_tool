@@ -5,6 +5,34 @@ const evidenceRef = { source_id: 'browser-observation-3', source_type: 'observed
 const provenance = { method: 'direct_observation', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: [evidenceRef] };
 const derivedProvenance = { method: 'derived', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: [requirementRef, implementationRef, evidenceRef] };
 const evidence = { evidence_id: 'evidence-1', source_ref: evidenceRef, content: 'The search results page shows one matching item.', confidence: 0.95, provenance };
+const diffInputHunk = { old_range: { start: 10, count: 2 }, new_range: { start: 10, count: 3 }, added_content: 'return validateUser(input);', removed_content: 'return input;' };
+const diffInputFile = { path: 'src/api/users.ts', status: 'modified', revision_id: implementationRef.revision, hunks: [diffInputHunk] };
+const diffEvidenceRef = { source_id: 'diff-evidence-1', source_type: 'observed_evidence', revision: implementationRef.revision };
+const diffProviderFile = { ...diffInputFile, source_ref: implementationRef };
+const diffHunk = {
+  hunk_id: 'hunk-1', path: diffInputFile.path, status: diffInputFile.status, revision_id: diffInputFile.revision_id,
+  old_range: { start: 10, count: 2 }, new_range: { start: 10, count: 3 },
+  added_content: 'return validateUser(input);', removed_content: 'return input;', is_binary: false,
+  content_truncated: false, evidence_id: 'diff-evidence-1',
+};
+const diffFile = { path: diffInputFile.path, status: diffInputFile.status, revision_id: diffInputFile.revision_id, source_ref: implementationRef, is_binary: false, hunks: [diffHunk] };
+const diffSignal = {
+  signal_id: 'impact-1', advisory: true, category: 'api', summary: 'Changed code may affect api behavior; classification is advisory only.',
+  source: 'path', hunk_id: diffHunk.hunk_id, evidence_status: 'available', evidence_id: diffHunk.evidence_id, confidence: 0.8,
+};
+const diffEvidenceChunk = {
+  evidence_id: diffHunk.evidence_id, source_ref: diffEvidenceRef,
+  content: 'added:\nreturn validateUser(input);\nremoved:\nreturn input;', confidence: 1,
+  provenance: { method: 'direct_observation', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: [diffEvidenceRef] },
+};
+const diffTruncation = { truncated: false, omitted_files: 0, omitted_hunks: 0, reasons: [] };
+const diffAnalysis = {
+  contract_version: 1, files: [diffFile], evidence_chunks: [diffEvidenceChunk], signals: [diffSignal],
+  exclusions: [], warnings: [], truncation: diffTruncation,
+};
+const changedCodeRequest = { contract_version: 1, project, source_refs: [implementationRef] };
+const changedCodeSource = { source_ref: implementationRef, status: 'available', files: [diffProviderFile] };
+const changedCodeResult = { contract_version: 1, project, sources: [changedCodeSource], truncation: diffTruncation };
 const requirements = [
   { requirement_id: 'req-search', revision: 'jira:42', title: 'Search results', description: 'Search returns matching records.', acceptance_criteria: ['A matching record appears.'], source_refs: [requirementRef] },
   { requirement_id: 'req-checkout', revision: 'jira:43', title: 'Checkout', description: 'A customer can complete checkout.', acceptance_criteria: ['A confirmation is shown.'], source_refs: [requirementRef] },
@@ -57,6 +85,25 @@ export const qaContractFixtures = {
   ConfidenceSchema: { valid: 0.95, invalid: 1.01 },
   ProvenanceSchema: { valid: provenance, invalid: { ...provenance, recorded_at: 'yesterday' } },
   EvidenceChunkSchema: { valid: { ...evidence, mandatory: true, ranking_score: 0.8 }, invalid: { ...evidence, source_ref: requirementRef } },
+  QaDiffFileStatusSchema: { valid: 'renamed', invalid: 'unknown' },
+  QaDiffLineRangeSchema: { valid: { start: 0, count: 1 }, invalid: { start: -1, count: 1 } },
+  QaDiffImpactCategorySchema: { valid: 'security', invalid: 'browser' },
+  QaDiffSignalSourceSchema: { valid: 'language_parser', invalid: 'provider' },
+  QaDiffEvidenceStatusSchema: { valid: 'missing', invalid: 'unavailable' },
+  QaDiffMissingEvidenceCodeSchema: { valid: 'binary_file', invalid: 'unknown_reason' },
+  QaDiffTruncationReasonSchema: { valid: 'provider_file_limit', invalid: 'max_bytes' },
+  QaDiffTruncationReportSchema: { valid: diffTruncation, invalid: { ...diffTruncation, truncated: true } },
+  QaDiffHunkInputSchema: { valid: diffInputHunk, invalid: { ...diffInputHunk, new_range: { start: -1, count: 1 } } },
+  QaDiffFileInputSchema: { valid: diffInputFile, invalid: { ...diffInputFile, status: 'unknown' } },
+  QaDiffHunkSchema: { valid: diffHunk, invalid: { ...diffHunk, evidence_id: undefined } },
+  QaDiffFileSchema: { valid: diffFile, invalid: { ...diffFile, hunks: [{ ...diffHunk, path: 'src/other.ts' }] } },
+  QaBehaviorImpactSignalSchema: { valid: diffSignal, invalid: { ...diffSignal, advisory: false } },
+  QaDiffExclusionSchema: { valid: { path: 'package-lock.json', status: 'modified', reason: 'Retained for audit.' }, invalid: { path: 'package-lock.json', status: 'modified', reason: '' } },
+  QaChangedCodeAnalysisSchema: { valid: diffAnalysis, invalid: { ...diffAnalysis, signals: [{ ...diffSignal, hunk_id: 'hunk-missing' }] } },
+  QaChangedCodeRequestSchema: { valid: changedCodeRequest, invalid: { ...changedCodeRequest, contract_version: 2 } },
+  QaChangedCodeProviderFileSchema: { valid: diffProviderFile, invalid: { ...diffProviderFile, revision_id: 'different-revision' } },
+  QaChangedCodeSourceResultSchema: { valid: changedCodeSource, invalid: { ...changedCodeSource, status: 'missing' } },
+  QaChangedCodeResultSchema: { valid: changedCodeResult, invalid: { ...changedCodeResult, project: { ...project, environment_id: '' } } },
   QaSemanticCandidateSchema: { valid: { candidate_id: evidence.evidence_id, content: evidence.content, mandatory: true, baseline_rank: 0 }, invalid: { candidate_id: evidence.evidence_id, content: evidence.content, baseline_rank: -1 } },
   QaRetrievalMetadataSchema: { valid: { strategy: 'semantic', model_revision: 'bge-small:v1' }, invalid: { strategy: 'semantic' } },
   EmbeddingRequestSchema: { valid: { project, model_revision: 'bge-small:v1', texts: ['search results'] }, invalid: { project, model_revision: 'bge-small:v1', texts: [] } },

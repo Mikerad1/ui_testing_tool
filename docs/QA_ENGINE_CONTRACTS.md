@@ -2,6 +2,12 @@
 
 `src/qa/contracts/index.ts` defines the version 1 QA Engine wire and provider contracts. The module is independent of the existing UMB MCP server; it adds no tools, adapters, network calls, or behavior when QA is unused. Hosts can implement the contracts behind dependency-injected providers while those modules are developed separately.
 
+## Structured changed-code extension (QA-58)
+
+The `QaChangedCode*` schemas add a separate, versioned diff handoff while leaving `EvidenceChunk`, `ContextPack`, and all other QA-01 v1 payload shapes unchanged. `QaChangedCodePort` is optional on `QaEngineProviders`; a host can inject it to obtain project-scoped, immutable implementation source refs and normalized changed files for QA-10. `validateQaChangedCodeResult` checks that the provider echoed the requested project and exact source revisions. No GitHub or Azure DevOps adapter is wired to the port by this extension.
+
+Diff file and hunk records carry paths, statuses, revisions, ranges, and added/removed content as structured fields. Missing-evidence codes and truncation reasons remain explicit. QA-10 analysis signals link to their hunk and available evidence and require `advisory: true`; the contract contains no expected-behavior, requirement, scenario, or execution-decision fields. Diff metadata is not encoded into `SourceRef.locator`.
+
 ## Identity and immutable inputs
 
 Every run, decision, scenario, and execution reference uses a `project_id` plus an `environment_id`. Providers must preserve both fields and reject cross-project or cross-environment records. `SourceRef` uses a stable `source_id`, a source category (`requirement`, `implementation`, `documentation`, or `observed_evidence`), and an immutable provider revision. A changed source is a new revision, not a mutation of the cited snapshot.

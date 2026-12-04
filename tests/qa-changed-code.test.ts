@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 
-import {EvidenceChunkSchema} from '../src/qa/contracts/index.js';
+import {EvidenceChunkSchema, QaChangedCodeAnalysisSchema} from '../src/qa/contracts/index.js';
 import {
   ChangedCodeInputError,
   analyzeChangedCode,
@@ -16,6 +16,7 @@ test('normalizes multi-hunk files and emits advisory category signals linked to 
       path: 'src/routes/users.ts',
       status: 'modified',
       revision_id: 'commit-1',
+      source_ref: {source_id: 'github-pr-18', source_type: 'implementation', revision: 'commit-1'},
       hunks: [
         {old_range: {start: 10, count: 3}, new_range: {start: 10, count: 5}, added_content: 'return validateUser(input);', removed_content: 'return input;'},
         {old_range: {start: 30, count: 1}, new_range: {start: 32, count: 2}, patch: '@@ -30,1 +32,2 @@\n-export function listUsers() {}\n+export async function listUsers() {}'},
@@ -48,9 +49,13 @@ test('normalizes multi-hunk files and emits advisory category signals linked to 
   ], {now});
 
   assert.equal(result.files.length, 5);
+  assert.equal(result.contract_version, 1);
+  assert.equal(QaChangedCodeAnalysisSchema.safeParse(result).success, true);
+  assert.equal(result.files[0]?.source_ref?.source_id, 'github-pr-18', 'analysis preserves the provider implementation source ref');
   assert.equal(result.files[0]?.hunks.length, 2);
   assert.equal(result.evidence_chunks.length, 6);
   for (const evidence of result.evidence_chunks) assert.equal(EvidenceChunkSchema.safeParse(evidence).success, true);
+  assert.equal(result.evidence_chunks[0]?.source_ref.locator, undefined, 'diff metadata stays in structured fields');
   assert.ok(result.signals.some(signal => signal.category === 'api' && signal.evidence_status === 'available'));
   assert.ok(result.signals.some(signal => signal.category === 'ui'));
   assert.ok(result.signals.some(signal => signal.category === 'auth'));
@@ -95,9 +100,33 @@ test('preserves renames, deletions, binaries, security files, and missing eviden
   assert.equal(result.files[2]?.is_binary, true);
   const binaryHunk = result.files[2]?.hunks[0];
   assert.equal(binaryHunk?.missing_evidence_reason, 'binary_file');
+  assert.equal(binaryHunk?.missing_evidence_code, 'binary_file');
   assert.ok(result.signals.some(signal => signal.category === 'security' && signal.evidence_status === 'available'));
   assert.ok(result.signals.some(signal => signal.hunk_id === binaryHunk?.hunk_id && signal.evidence_status === 'missing'));
   assert.ok(result.signals.every(signal => signal.hunk_id.length > 0 || signal.missing_evidence_reason));
+  assert.equal(QaChangedCodeAnalysisSchema.safeParse(result).success, true);
+});
+
+test('preserves provider missing-evidence and content-truncation reasons through QA-10', () => {
+  const result = analyzeChangedCode([
+    {
+      path: 'src/removed.ts', status: 'deleted', revision_id: 'commit-2b',
+      hunks: [{missing_evidence_code: 'missing_at_revision', missing_evidence_reason: 'The provider could not read the base revision.'}],
+    },
+    {
+      path: 'src/partial.ts', status: 'modified', revision_id: 'commit-2b',
+      hunks: [{added_content: 'partial();', content_truncated: true, truncation_reasons: ['provider_content_limit']}],
+    },
+  ], {now});
+
+  const missing = result.files[0]?.hunks[0];
+  const partial = result.files[1]?.hunks[0];
+  assert.equal(missing?.missing_evidence_code, 'missing_at_revision');
+  assert.equal(missing?.missing_evidence_reason, 'The provider could not read the base revision.');
+  assert.equal(partial?.content_truncated, true);
+  assert.ok(partial?.evidence_id, 'available partial content still becomes evidence');
+  assert.ok(result.truncation.reasons.includes('provider_content_limit'));
+  assert.equal(QaChangedCodeAnalysisSchema.safeParse(result).success, true);
 });
 
 test('supports injected language parser hooks without executing repository code', () => {
@@ -127,6 +156,22 @@ test('supports injected language parser hooks without executing repository code'
   assert.equal(parserSignal?.confidence, 0.95);
 });
 
+test('bounds parser summaries to the shared contract limit', () => {
+  const result = analyzeChangedCode([
+    {path: 'src/orders.ts', status: 'modified', revision_id: 'commit-3b', hunks: [{added_content: 'repository.save(order);'}]},
+  ], {
+    now,
+    parser_hooks: [{
+      name: 'bounded-summary-parser',
+      supports: () => true,
+      analyze: () => [{category: 'persistence', summary: 'x'.repeat(1000), confidence: 0.9}],
+    }],
+  });
+  const signal = result.signals.find(item => item.source === 'language_parser');
+  assert.equal(signal?.summary.length, 500);
+  assert.equal(QaChangedCodeAnalysisSchema.safeParse(result).success, true);
+});
+
 test('requires an explicit reason for exclusions and keeps excluded files visible', () => {
   const input: ChangedCodeFileInput = {
     path: 'package-lock.json',
@@ -142,7 +187,7 @@ test('requires an explicit reason for exclusions and keeps excluded files visibl
   assert.deepEqual(excluded.exclusions[0]?.reason, 'generated lockfile retained only for audit');
   assert.equal(excluded.files[0]?.excluded_reason, 'generated lockfile retained only for audit');
   assert.equal(excluded.evidence_chunks.length, 0);
-  assert.ok(excluded.signals.some(signal => signal.category === 'config' && signal.evidence_status === 'missing'));
+  assert.ok(excluded.signals.some(signal => signal.category === 'config' && signal.evidence_status === 'missing' && signal.missing_evidence_code === 'explicitly_excluded'));
 });
 
 test('bounds large diffs and reports omitted work and content truncation', () => {
@@ -167,6 +212,7 @@ test('rejects malformed paths, revisions, ranges, statuses, limits, and timestam
   const valid: ChangedCodeFileInput = {path: 'src/a.ts', status: 'modified', revision_id: 'commit-6', hunks: []};
   assert.throws(() => analyzeChangedCode([{...valid, path: ''}], {now}), ChangedCodeInputError);
   assert.throws(() => analyzeChangedCode([{...valid, revision_id: ''}], {now}), ChangedCodeInputError);
+  assert.throws(() => analyzeChangedCode([{...valid, source_ref: {source_id: 'source-1', source_type: 'implementation', revision: 'different-rev'}}], {now}), ChangedCodeInputError);
   assert.throws(() => analyzeChangedCode([{...valid, hunks: [{new_range: {start: -1, count: 1}}]}], {now}), ChangedCodeInputError);
   assert.throws(() => analyzeChangedCode([{...valid, status: 'unknown' as ChangedCodeFileInput['status']}], {now}), ChangedCodeInputError);
   assert.throws(() => analyzeChangedCode([valid], {now, limits: {max_hunks: 0}}), ChangedCodeInputError);
@@ -188,4 +234,19 @@ test('parser failures become bounded warnings and do not hide the changed hunk',
   assert.equal(result.evidence_chunks.length, 1);
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0] ?? '', /broken-parser/);
+});
+
+test('caps parser warning output and records the warning truncation reason', () => {
+  const parser_hooks = Array.from({length: 5_001}, (_, index) => ({
+    name: `broken-parser-${index}`,
+    supports: () => { throw new Error('provider detail must not escape'); },
+    analyze: () => [],
+  }));
+  const result = analyzeChangedCode([
+    {path: 'src/a.ts', status: 'modified', revision_id: 'commit-8', hunks: [{added_content: 'const value = 1;'}]},
+  ], {now, parser_hooks});
+
+  assert.equal(result.warnings.length, 5_000);
+  assert.ok(result.truncation.reasons.includes('max_warnings'));
+  assert.equal(QaChangedCodeAnalysisSchema.safeParse(result).success, true);
 });
