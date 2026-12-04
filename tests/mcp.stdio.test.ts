@@ -31,6 +31,7 @@ test('stdio CLI serves MCP tools over official transport and releases resources 
  try{
   await client.connect(transport);
       const listed=await client.listTools();assert.ok(listed.tools.some(tool=>tool.name==='browser_status'));assert.ok(listed.tools.some(tool=>tool.name==='browser_refresh'));assert.ok(listed.tools.some(tool=>tool.name==='browser_set_viewport'));
+      for(const qaTool of ['qa_start','qa_status','qa_result','qa_scenario_page','qa_cancel','qa_review','qa_export','qa_report'])assert.equal(listed.tools.some(tool=>tool.name===qaTool),false,`${qaTool} stays unregistered when QA is disabled`);
          const saveTool=listed.tools.find(tool=>tool.name==='memory_save')!,saveSchema=saveTool.inputSchema as any;
          assert.deepEqual(saveSchema.required,['content']);assert.ok(saveSchema.properties.content);assert.ok(saveSchema.properties.title);assert.match(saveTool.description!,/immediately persistent.*available through normal memory retrieval/i);
          for(const removed of ['memory_propose','memory_verify','memory_add_edge','memory_supersede','memory_candidates'])assert.equal(listed.tools.some(tool=>tool.name===removed),false,`${removed} is not registered`);
