@@ -9,6 +9,7 @@ import {
   QaRunResultSchema,
   ScenarioSchema,
   validateExecutionHandoff,
+  validateReviewDecision,
   type ContextPack,
   type CoverageReport,
   type Decision,
@@ -196,6 +197,39 @@ function hashStageInput(stage: QaOrchestrationStage, input: unknown): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function coverageFor(requirements: readonly Requirement[], scenarios: readonly Scenario[]): CoverageReport {
+  const requirementIds = requirements.map(requirement => requirement.requirement_id);
+  const scenarioRequirementIds = new Set(scenarios.flatMap(scenario => scenario.requirement_ids));
+  const covered = requirementIds.filter(id => scenarioRequirementIds.has(id));
+  const uncovered = requirementIds.filter(id => !scenarioRequirementIds.has(id));
+  return CoverageReportSchema.parse({
+    total_requirements: requirementIds.length,
+    covered_requirement_ids: covered,
+    uncovered_requirement_ids: uncovered,
+    coverage_percent: requirementIds.length === 0 ? 0 : Math.round(covered.length * 10_000 / requirementIds.length) / 100,
+  }) as CoverageReport;
+}
+
+function sameCoverage(left: CoverageReport, right: CoverageReport): boolean {
+  const sameIds = (a: readonly string[], b: readonly string[]) => {
+    const leftIds = [...a].sort();
+    const rightIds = [...b].sort();
+    return leftIds.length === rightIds.length && leftIds.every((id, index) => id === rightIds[index]);
+  };
+  return left.total_requirements === right.total_requirements
+    && left.coverage_percent === right.coverage_percent
+    && sameIds(left.covered_requirement_ids, right.covered_requirement_ids)
+    && sameIds(left.uncovered_requirement_ids, right.uncovered_requirement_ids);
+}
+
 function localFailure(stage: QaOrchestrationStage, code: QaOrchestrationFailureCode, message: string, retryable = false, provider?: string, attempts?: number): QaOrchestrationFailure {
   return { code, stage, message: message.slice(0, 1000), retryable, ...(provider ? { provider } : {}), ...(attempts === undefined ? {} : { attempts }) };
 }
@@ -275,31 +309,46 @@ export class QaOrchestrator {
   }
 
   status(project: QaProjectIdentity, runId: string): QaRunSnapshot {
-    return this.#store.getRun(project, runId);
+    return deepFreeze(this.#store.getRun(project, runId));
   }
 
   resume(project: QaProjectIdentity, runId: string): QaRunSnapshot {
     this.#store.recoverInterrupted(project);
     const snapshot = this.#store.getRun(project, runId);
     if (snapshot.resumable) this.#enqueue(project, runId);
-    return snapshot;
+    return deepFreeze(snapshot);
   }
 
   cancel(project: QaProjectIdentity, runId: string, reason = 'QA run cancelled.'): QaRunSnapshot {
     this.#store.requestCancel(project, runId);
     this.#store.cancelGeneration(project, runId, reason, { code: 'cancelled', message: reason, retryable: false });
-    return this.#store.getRun(project, runId);
+    return deepFreeze(this.#store.getRun(project, runId));
   }
 
   review(project: QaProjectIdentity, runId: string, decisionInput: Decision): QaReviewResult {
     const decision = DecisionSchema.parse(decisionInput) as Decision;
+    const current = this.#store.getRun(project, runId);
+    if (current.project.project_id !== project.project_id || current.project.environment_id !== project.environment_id) {
+      throw new Error('QA review project and environment do not match the current run.');
+    }
+    const priorDecision = this.#store.getLatestDecision(project, runId);
+    const retryingSameDecision = priorDecision?.idempotency_key === decision.idempotency_key;
+    if (!retryingSameDecision && current.lifecycle.generation_status !== 'awaiting_review') {
+      throw new Error('QA run is not accepting a new review decision.');
+    }
+    validateReviewDecision(decision, {
+      project: current.project,
+      generation_run_id: current.run_id,
+      scenario_set_revision: current.scenario_set_revision ?? '',
+      scenarios: current.scenarios,
+    });
     const recorded = this.#store.recordDecision(project, runId, decision);
     if (recorded.decision.decision === 'request_changes') {
       const snapshot = this.#store.getRun(project, runId);
       if (recorded.created || snapshot.resumable) this.#enqueue(project, runId);
-      return { created: recorded.created, decision: recorded.decision };
+      return deepFreeze({ created: recorded.created, decision: recorded.decision });
     }
-    if (recorded.decision.decision === 'reject') return { created: recorded.created, decision: recorded.decision };
+    if (recorded.decision.decision === 'reject') return deepFreeze({ created: recorded.created, decision: recorded.decision });
     const snapshot = this.#store.getRun(project, runId);
     const selected = new Map(snapshot.scenarios.map(scenario => [scenario.scenario_id, scenario]));
     const selectedScenarioRevisions = recorded.decision.selected_scenario_ids.map(scenarioId => {
@@ -319,7 +368,7 @@ export class QaOrchestrator {
       validated_references: this.#store.listValidatedReferences(project, runId),
       created_at: recorded.decision.decided_at,
     }) as ExecutionHandoffManifest;
-    return {
+    return deepFreeze({
       created: recorded.created,
       decision: recorded.decision,
       handoff: validateExecutionHandoff(manifest, {
@@ -329,13 +378,13 @@ export class QaOrchestrator {
         scenarios: snapshot.scenarios,
         known_references: this.#store.listValidatedReferences(project, runId),
       }),
-    };
+    });
   }
 
   getDraftResult(project: QaProjectIdentity, runId: string): QaRunResult {
     const snapshot = this.#store.getRun(project, runId);
     const decision = this.#store.getLatestDecision(project, runId) ?? undefined;
-    return QaRunResultSchema.parse({
+    return deepFreeze(QaRunResultSchema.parse({
       contract_version: 1,
       run_id: snapshot.run_id,
       project: snapshot.project,
@@ -353,7 +402,7 @@ export class QaOrchestrator {
       },
       ...(decision ? { decision } : {}),
       ...(snapshot.failure ? { failure: toQaFailure(snapshot.failure) } : {}),
-    }) as QaRunResult;
+    }) as QaRunResult);
   }
 
   #enqueue(project: QaProjectIdentity, runId: string): void {
@@ -422,7 +471,14 @@ export class QaOrchestrator {
         idempotency_key: generationInput.idempotency_key,
       }));
       if (!generated.ok) return this.#finishFailure(project, runId, owner, generated.error);
-      const checked = this.#validateGenerated(project, extraction.value.requirements, generated.value, current.scenario_set_revision);
+      const checked = this.#validateGenerated(
+        project,
+        extraction.value.requirements,
+        generated.value,
+        current.scenario_set_revision,
+        current.scenarios,
+        generationInput.feedback,
+      );
       if (!checked.ok) return this.#finishFailure(project, runId, owner, checked.error);
       this.#progress(project, runId, owner, 'validation', 4, 5);
 
@@ -512,19 +568,47 @@ export class QaOrchestrator {
     }
   }
 
-  #validateGenerated(project: QaProjectIdentity, requirements: readonly Requirement[], value: { scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }, priorRevision?: string): QaStageResponse<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }> {
+  #validateGenerated(
+    project: QaProjectIdentity,
+    requirements: readonly Requirement[],
+    value: { scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport },
+    priorRevision?: string,
+    priorScenarios: readonly Scenario[] = [],
+    feedback: Decision['feedback'] = [],
+  ): QaStageResponse<{ scenario_set_revision: string; scenarios: Scenario[]; coverage: CoverageReport }> {
     try {
       if (typeof value.scenario_set_revision !== 'string' || value.scenario_set_revision.length === 0 || value.scenario_set_revision.length > 256) return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned an invalid scenario set revision.') };
       if (priorRevision && value.scenario_set_revision === priorRevision) return { ok: false, error: localFailure('validation', 'invalid_output', 'Revision generation must publish a new scenario set revision.') };
       const scenarios = value.scenarios.map(item => ScenarioSchema.parse(item) as Scenario);
       const coverage = CoverageReportSchema.parse(value.coverage) as CoverageReport;
       const requirementIds = new Set(requirements.map(item => item.requirement_id));
-      if (coverage.total_requirements !== requirements.length || new Set([...coverage.covered_requirement_ids, ...coverage.uncovered_requirement_ids]).size !== requirements.length || [...coverage.covered_requirement_ids, ...coverage.uncovered_requirement_ids].some(id => !requirementIds.has(id))) {
-        return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned coverage that does not account for the extracted requirements.') };
-      }
       for (const scenario of scenarios) {
         if (scenario.project.project_id !== project.project_id || scenario.project.environment_id !== project.environment_id || scenario.requirement_ids.some(id => !requirementIds.has(id))) {
           return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned a scenario outside the run project or requirements.') };
+        }
+      }
+      const expectedCoverage = coverageFor(requirements, scenarios);
+      if (!sameCoverage(coverage, expectedCoverage)) {
+        return { ok: false, error: localFailure('validation', 'invalid_output', 'Generation returned coverage that does not match the scenario set.') };
+      }
+      if (priorRevision !== undefined) {
+        const targetedIds = new Set(feedback.map(item => item.scenario_id));
+        const priorById = new Map(priorScenarios.map(scenario => [scenario.scenario_id, scenario]));
+        const nextById = new Map(scenarios.map(scenario => [scenario.scenario_id, scenario]));
+        if (targetedIds.size === 0 || priorById.size !== priorScenarios.length || nextById.size !== scenarios.length ||
+          priorById.size !== nextById.size || [...priorById.keys()].some(id => !nextById.has(id)) ||
+          [...targetedIds].some(id => !priorById.has(id))) {
+          return { ok: false, error: localFailure('validation', 'invalid_output', 'Targeted revision must retain the scenario set and target existing scenarios with feedback.') };
+        }
+        for (const [scenarioId, prior] of priorById) {
+          const next = nextById.get(scenarioId)!;
+          if (targetedIds.has(scenarioId)) {
+            if (next.revision !== prior.revision + 1 || next.content_hash.toLowerCase() === prior.content_hash.toLowerCase()) {
+              return { ok: false, error: localFailure('validation', 'invalid_output', 'A targeted scenario must change content and increment its revision exactly once.') };
+            }
+          } else if (canonicalJson(next) !== canonicalJson(prior)) {
+            return { ok: false, error: localFailure('validation', 'invalid_output', 'Targeted revision changed a scenario that was not requested for changes.') };
+          }
         }
       }
       return { ok: true, value: { scenario_set_revision: value.scenario_set_revision, scenarios, coverage } };

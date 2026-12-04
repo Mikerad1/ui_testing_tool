@@ -166,6 +166,9 @@ test('review validation accepts partial approval and targeted revision, and reje
   assert.equal(revision.decision,'request_changes');
   assert.deepEqual(revision.feedback.map(item=>item.scenario_id),['scenario-checkout']);
   assert.equal(revision.host_authorization,undefined);
+  const rejection=validateReviewDecision(qaContractFixtureScenarios.rejection,context);
+  assert.equal(rejection.decision,'reject');
+  assert.equal(rejection.host_authorization,undefined);
 
   const stale={...qaContractFixtureScenarios.partialApproval,scenario_revisions:[{scenario_id:'scenario-search',revision:2,content_hash:'c'.repeat(64)},{scenario_id:'scenario-checkout',revision:1,content_hash:'b'.repeat(64)}]};
   assert.throws(()=>validateReviewDecision(stale,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='stale_revision');
@@ -175,8 +178,14 @@ test('review validation accepts partial approval and targeted revision, and reje
   assert.throws(()=>validateReviewDecision(unknown,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='invalid_scenario');
   const foreign={...qaContractFixtureScenarios.partialApproval,project:{project_id:'storefront',environment_id:'production'}};
   assert.throws(()=>validateReviewDecision(foreign,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='environment_mismatch');
+  const wrongProject={...qaContractFixtureScenarios.partialApproval,project:{project_id:'another-project',environment_id:'staging'}};
+  assert.throws(()=>validateReviewDecision(wrongProject,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='environment_mismatch');
+  const wrongRun={...qaContractFixtureScenarios.partialApproval,generation_run_id:'qa-run-other'};
+  assert.throws(()=>validateReviewDecision(wrongRun,context),(error:unknown)=>error instanceof QaContractValidationError&&error.code==='run_mismatch');
   assert.equal(DecisionSchema.safeParse({...qaContractFixtureScenarios.targetedRevision,feedback:[]}).success,false,'revision requests need targeted feedback');
   assert.equal(DecisionSchema.safeParse({...qaContractFixtureScenarios.partialApproval,host_authorization:undefined}).success,false,'approval needs authenticated host authorization');
+  assert.equal(DecisionSchema.safeParse({...qaContractFixtureScenarios.partialApproval,selected_scenario_ids:[]}).success,false,'review decisions require a non-empty scenario scope');
+  assert.equal(DecisionSchema.safeParse({...qaContractFixtureScenarios.partialApproval,selected_scenario_ids:['scenario-search','scenario-search']}).success,false,'review decisions reject duplicate scenario scope');
 });
 
 test('execution handoff checks approved IDs, immutable revisions, environment and validated existing references',()=>{

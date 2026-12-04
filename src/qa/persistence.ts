@@ -863,7 +863,7 @@ export class QaPersistence {
         if (duplicate.decision_hash !== hash) throw new QaPersistenceError('conflict', 'QA decision idempotency key was used with a different decision');
         return { created: false, decision: parseJson<Decision>(duplicate.decision_json, 'QA decision') };
       }
-      if (!['awaiting_review', 'revising'].includes(run.generation_status) || run.execution_status !== 'not_started') {
+      if (run.generation_status !== 'awaiting_review' || run.execution_status !== 'not_started') {
         throw new QaPersistenceError('invalid_state', 'QA run is not accepting a new review decision');
       }
       this.#database.prepare(

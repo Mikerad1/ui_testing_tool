@@ -199,6 +199,11 @@ test('QA-17 routes targeted review feedback into a new generation revision and b
     const revision = harness.orchestrator.review(project, started.run_id, makeDecision(first, 'request_changes', 'revision'));
     assert.equal(revision.handoff, undefined);
     assert.equal(harness.scheduler.tasks.length, 1);
+    assert.throws(
+      () => harness.orchestrator.review(project, started.run_id, makeDecision(first, 'reject', 'decision-during-revision')),
+      /not accepting/i,
+      'a second decision cannot race the targeted generation stage',
+    );
     await harness.scheduler.runNext();
     const revised = harness.orchestrator.status(project, started.run_id);
     assert.equal(revised.lifecycle.status, 'awaiting_review');
@@ -213,6 +218,168 @@ test('QA-17 routes targeted review feedback into a new generation revision and b
   } finally {
     harness.store.close();
     await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test('review snapshots are immutable and targeted revisions preserve unaffected scenarios with recomputed coverage', async () => {
+  let generationCount = 0;
+  const generation: GenerationCoordinatorPort = {
+    generate: async input => {
+      generationCount += 1;
+      const requirementIds = input.context.requirements.map(requirement => requirement.requirement_id);
+      const refs = input.context.source_refs;
+      const makeScenario = (scenarioId: string, requirementId: string, revision: number, title: string, hash: string): Scenario => ({
+        scenario_id: scenarioId,
+        revision,
+        content_hash: hash.repeat(64),
+        project,
+        title,
+        description: `Verify ${requirementId}.`,
+        requirement_ids: [requirementId],
+        source_refs: refs,
+        steps: [{ step_id: `${scenarioId}-step-${revision}`, instruction: `Verify ${requirementId}.`, requirement_ids: [requirementId] }],
+        confidence: 0.9,
+        provenance: { method: 'derived', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: refs },
+      });
+      const [firstRequirement, secondRequirement] = requirementIds;
+      assert(firstRequirement && secondRequirement, 'the review fixture has two extracted requirements');
+      const scenarios = generationCount === 1
+        ? [
+          makeScenario('scenario-targeted', firstRequirement, 1, 'Original targeted behavior', 'a'),
+          makeScenario('scenario-unaffected', secondRequirement, 1, 'Unaffected behavior', 'b'),
+        ]
+        : [
+          makeScenario('scenario-targeted', firstRequirement, 2, 'Revised targeted behavior', 'c'),
+          input.prior_scenarios.find(scenario => scenario.scenario_id === 'scenario-unaffected')!,
+        ];
+      const covered = new Set(scenarios.flatMap(scenario => scenario.requirement_ids));
+      const coveredIds = requirementIds.filter(id => covered.has(id));
+      const uncoveredIds = requirementIds.filter(id => !covered.has(id));
+      return success({
+        scenario_set_revision: `set:${generationCount}`,
+        scenarios,
+        coverage: {
+          total_requirements: requirementIds.length,
+          covered_requirement_ids: coveredIds,
+          uncovered_requirement_ids: uncoveredIds,
+          coverage_percent: Math.round(coveredIds.length * 10_000 / requirementIds.length) / 100,
+        },
+      });
+    },
+  };
+  const harness = await makeHarness({ generation });
+  try {
+    const started = harness.orchestrator.start(request('qa-24-targeted-preserve'));
+    await harness.scheduler.runNext();
+    const firstReview = harness.orchestrator.status(project, started.run_id);
+    assert.equal(firstReview.lifecycle.generation_status, 'awaiting_review');
+    assert.equal(firstReview.scenario_set_revision, 'set:1');
+    assert.equal(firstReview.coverage?.coverage_percent, 66.67);
+    assert.equal(Object.isFrozen(firstReview.scenarios), true);
+    assert.equal(Object.isFrozen(firstReview.scenarios[0]), true);
+    assert.equal(Object.isFrozen(firstReview.coverage), true);
+
+    const changeRequest = makeDecision(firstReview, 'request_changes', 'targeted-preserve');
+    changeRequest.selected_scenario_ids = ['scenario-targeted'];
+    changeRequest.feedback = [{
+      scenario_id: 'scenario-targeted',
+      requirement_id: firstReview.scenarios[0]!.requirement_ids[0],
+      comment: 'Clarify the confirmation behavior.',
+    }];
+    harness.orchestrator.review(project, started.run_id, changeRequest);
+    await harness.scheduler.runNext();
+
+    const revised = harness.orchestrator.status(project, started.run_id);
+    assert.equal(revised.lifecycle.generation_status, 'awaiting_review');
+    assert.equal(revised.scenario_set_revision, 'set:2');
+    assert.deepEqual(revised.coverage, firstReview.coverage, 'coverage is recalculated from the complete revised set');
+    assert.equal(revised.scenarios[0]?.revision, 2);
+    assert.equal(revised.scenarios[0]?.content_hash, 'c'.repeat(64));
+    assert.deepEqual(revised.scenarios[1], firstReview.scenarios[1]);
+
+    const approved = harness.orchestrator.review(project, started.run_id, makeDecision(revised, 'approve_and_execute', 'targeted-subset'));
+    assert.deepEqual(approved.handoff?.decision.selected_scenario_ids, ['scenario-targeted']);
+    assert.equal(approved.handoff?.scenario_set_revision, 'set:2');
+    assert.deepEqual(approved.handoff?.target, project);
+    assert.equal(Object.isFrozen(approved), true);
+    assert.equal(Object.isFrozen(approved.handoff), true);
+    assert.equal(Object.isFrozen(approved.handoff?.selected_scenario_revisions), true);
+    assert.equal(harness.scheduler.tasks.length, 0, 'approval prepares a handoff without starting browser execution');
+    assert.equal(harness.orchestrator.status(project, started.run_id).lifecycle.execution_status, 'not_started');
+    assert.equal((harness.store.db.prepare('SELECT count(*) count FROM qa_execution_attempts WHERE run_id=?').get(started.run_id) as { count: number }).count, 0);
+  } finally {
+    harness.store.close();
+    await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test('targeted revision fails closed when a provider changes an unrelated scenario or returns stale coverage', async () => {
+  for (const invalidMode of ['unrelated_scenario', 'coverage'] as const) {
+    let generationCount = 0;
+    const generation: GenerationCoordinatorPort = {
+      generate: async input => {
+        generationCount += 1;
+        const requirementIds = input.context.requirements.map(requirement => requirement.requirement_id);
+        const refs = input.context.source_refs;
+        const makeScenario = (scenarioId: string, requirementId: string, revision: number, title: string, hash: string): Scenario => ({
+          scenario_id: scenarioId,
+          revision,
+          content_hash: hash.repeat(64),
+          project,
+          title,
+          description: `Verify ${requirementId}.`,
+          requirement_ids: [requirementId],
+          source_refs: refs,
+          steps: [{ step_id: `${scenarioId}-step-${revision}`, instruction: `Verify ${requirementId}.`, requirement_ids: [requirementId] }],
+          confidence: 0.9,
+          provenance: { method: 'derived', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: refs },
+        });
+        const [firstRequirement, secondRequirement] = requirementIds;
+        assert(firstRequirement && secondRequirement, 'the review fixture has two extracted requirements');
+        const initial = [
+          makeScenario('scenario-targeted', firstRequirement, 1, 'Original targeted behavior', 'a'),
+          makeScenario('scenario-unaffected', secondRequirement, 1, 'Unaffected behavior', 'b'),
+        ];
+        const scenarios = generationCount === 1
+          ? initial
+          : [
+            makeScenario('scenario-targeted', firstRequirement, 2, 'Revised targeted behavior', 'c'),
+            invalidMode === 'unrelated_scenario'
+              ? makeScenario('scenario-unaffected', secondRequirement, 2, 'Changed unrelated behavior', 'd')
+              : input.prior_scenarios.find(scenario => scenario.scenario_id === 'scenario-unaffected')!,
+          ];
+        const covered = new Set(scenarios.flatMap(scenario => scenario.requirement_ids));
+        const coveredIds = requirementIds.filter(id => covered.has(id));
+        const uncoveredIds = requirementIds.filter(id => !covered.has(id));
+        return success({
+          scenario_set_revision: `set:${generationCount}`,
+          scenarios,
+          coverage: invalidMode === 'coverage' && generationCount > 1
+            ? { total_requirements: requirementIds.length, covered_requirement_ids: [firstRequirement], uncovered_requirement_ids: requirementIds.filter(id => id !== firstRequirement), coverage_percent: Math.round(10_000 / requirementIds.length) / 100 }
+            : { total_requirements: requirementIds.length, covered_requirement_ids: coveredIds, uncovered_requirement_ids: uncoveredIds, coverage_percent: Math.round(coveredIds.length * 10_000 / requirementIds.length) / 100 },
+        });
+      },
+    };
+    const harness = await makeHarness({ generation });
+    try {
+      const started = harness.orchestrator.start(request(`qa-24-invalid-targeted-${invalidMode}`));
+      await harness.scheduler.runNext();
+      const snapshot = harness.orchestrator.status(project, started.run_id);
+      const changeRequest = makeDecision(snapshot, 'request_changes', `invalid-${invalidMode}`);
+      changeRequest.selected_scenario_ids = ['scenario-targeted'];
+      changeRequest.feedback = [{ scenario_id: 'scenario-targeted', comment: 'Revise only this scenario.' }];
+      harness.orchestrator.review(project, started.run_id, changeRequest);
+      await harness.scheduler.runNext();
+
+      const failed = harness.orchestrator.status(project, started.run_id);
+      assert.equal(failed.lifecycle.generation_status, 'blocked');
+      assert.equal((failed.failure as { code: string }).code, 'invalid_output');
+      assert.equal(failed.scenario_set_revision, 'set:1', 'invalid output never replaces the immutable reviewed revision');
+      assert.throws(() => harness.orchestrator.review(project, started.run_id, makeDecision(failed, 'approve_and_execute', `blocked-${invalidMode}`)));
+    } finally {
+      harness.store.close();
+      await rm(harness.directory, { recursive: true, force: true });
+    }
   }
 });
 
@@ -255,10 +422,17 @@ test('QA-17 rejects stale approvals after revision and makes rejection terminal'
     const revised = harness.orchestrator.status(project, started.run_id);
 
     assert.throws(() => harness.orchestrator.review(project, started.run_id, makeDecision(first, 'approve_and_execute', 'stale-approval')), /stale|current|scenario/i);
-    const rejected = harness.orchestrator.review(project, started.run_id, makeDecision(revised, 'reject', 'state-reject'));
+    const rejection = makeDecision(revised, 'reject', 'state-reject');
+    const rejected = harness.orchestrator.review(project, started.run_id, rejection);
     assert.equal(rejected.handoff, undefined);
     assert.equal(harness.orchestrator.status(project, started.run_id).lifecycle.status, 'rejected');
     assert.equal(harness.scheduler.tasks.length, 0);
+    assert.equal(harness.orchestrator.review(project, started.run_id, rejection).created, false, 'the same rejection is safely idempotent after terminalization');
+    assert.throws(
+      () => harness.orchestrator.review(project, started.run_id, makeDecision(revised, 'approve_and_execute', 'late-approval')),
+      /not accepting/i,
+      'a new approval cannot revive a rejected run',
+    );
   } finally {
     harness.store.close();
     await rm(harness.directory, { recursive: true, force: true });
@@ -300,6 +474,7 @@ test('QA-17 gives missing-source, conflicting-evidence, and timeout outcomes the
     const snapshot = timeoutHarness.orchestrator.status(project, started.run_id);
     assert.equal(snapshot.lifecycle.status, 'blocked');
     assert.equal((snapshot.failure as { code: string }).code, 'timeout');
+    assert.equal(timeoutHarness.store.qa.getLatestDecision(project, started.run_id), null, 'a generation timeout cannot create approval');
   } finally {
     timeoutHarness.store.close();
     await rm(timeoutHarness.directory, { recursive: true, force: true });

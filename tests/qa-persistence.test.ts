@@ -299,9 +299,22 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
     const duplicateDecision = store.qa.recordDecision(project, prepared.runId, prepared.decision);
     assert.equal(duplicateDecision.created, false);
     assert.equal(duplicateDecision.decision.decision_id, prepared.decision.decision_id);
+    const decisionAudit = store.db.prepare(
+      'SELECT decision_json FROM qa_decisions WHERE project_id=? AND environment_id=? AND run_id=? AND decision_id=?',
+    ).get(project.project_id, project.environment_id, prepared.runId, prepared.decision.decision_id) as { decision_json: string };
+    const auditedDecision = JSON.parse(decisionAudit.decision_json) as Decision;
+    assert.equal(auditedDecision.host_authorization?.source, 'authenticated_host');
+    assert.equal(auditedDecision.host_authorization?.explicit_human_approval, true);
+    assert.equal(auditedDecision.host_authorization?.authorization_id, prepared.decision.host_authorization?.authorization_id);
 
     const claim = store.qa.claimExecution(project, prepared.runId, prepared.manifest, 'browser-worker');
     assert.equal(claim.created, true);
+    const claimAudit = store.db.prepare(
+      'SELECT status,manifest_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?',
+    ).get(project.project_id, project.environment_id, prepared.runId, claim.attempt_id) as { status: string; manifest_json: string };
+    assert.equal(claimAudit.status, 'claimed');
+    const auditedManifest = JSON.parse(claimAudit.manifest_json) as ExecutionHandoffManifest;
+    assert.equal(auditedManifest.decision.host_authorization?.authorization_id, prepared.decision.host_authorization?.authorization_id);
     const duplicateClaim = store.qa.claimExecution(project, prepared.runId, prepared.manifest, 'browser-worker');
     assert.equal(duplicateClaim.created, false);
     assert.equal(duplicateClaim.attempt_id, claim.attempt_id);
@@ -322,6 +335,22 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
     assert.equal(reportSnapshot.execution_attempts[0]?.results[0]?.outcome, 'passed');
     assert.deepEqual(reportSnapshot.execution_attempts[0]?.results[0]?.evidence_refs, [prepared.reference]);
     assertQaError(() => store!.qa.getReportSnapshot({ ...project, environment_id: 'production' }, prepared.runId), 'not_found');
+
+    const concurrent = await prepareApprovedRun(store, 'concurrent-claim');
+    const competingClaims = await Promise.allSettled([
+      Promise.resolve().then(() => store!.qa.claimExecution(project, concurrent.runId, { ...concurrent.manifest, idempotency_key: 'concurrent-claim-a' }, 'racer-a')),
+      Promise.resolve().then(() => store!.qa.claimExecution(project, concurrent.runId, { ...concurrent.manifest, idempotency_key: 'concurrent-claim-b' }, 'racer-b')),
+    ]);
+    const successfulClaims = competingClaims.filter(result => result.status === 'fulfilled');
+    const rejectedClaims = competingClaims.filter(result => result.status === 'rejected');
+    assert.equal(successfulClaims.length, 1, 'one concurrent handoff owns the execution attempt');
+    assert.equal(rejectedClaims.length, 1);
+    const losingClaim = rejectedClaims[0];
+    assert(losingClaim?.status === 'rejected');
+    assertQaError(() => { throw losingClaim.reason; }, 'active_owner_conflict');
+    assert.equal((store.db.prepare(
+      'SELECT count(*) count FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=?',
+    ).get(project.project_id, project.environment_id, concurrent.runId) as { count: number }).count, 1);
 
     const stale = await prepareApprovedRun(store, 'stale-approval');
     store.qa.claimGeneration(project, stale.runId, 'revision-worker');
