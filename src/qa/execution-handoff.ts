@@ -647,4 +647,3 @@ function countOutcomes(outcomes: ReadonlyMap<string, QaScenarioExecutionReport['
   for (const outcome of outcomes.values()) counts[outcome] += 1;
   return counts;
 }
-
