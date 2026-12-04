@@ -57,10 +57,12 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
   readonly #recordKeys = new Map<string, { hash: string; response: McpQaExecutionRecordResponse }>();
   readonly #cursors = new Map<string, { project: QaProjectIdentity; run_id: string; section: string; offset: number }>();
   readonly #scenarioSet: Scenario[];
+  readonly #finalizeOnComplete: boolean;
   readonly validEvidenceReference: ExecutionReference;
   #nextRun = 0;
 
-  constructor(readonly project: QaProjectIdentity, scenarios: readonly Scenario[] = [baseScenario]) {
+  constructor(readonly project: QaProjectIdentity, scenarios: readonly Scenario[] = [baseScenario], options: { finalizeOnComplete?: boolean } = {}) {
+    this.#finalizeOnComplete = options.finalizeOnComplete ?? false;
     this.#scenarioSet = scenarios.map(item => ({ ...structuredClone(item), project: structuredClone(project) }) as Scenario);
     this.validEvidenceReference = { ...structuredClone(baseReference), project: structuredClone(project) };
   }
@@ -250,15 +252,15 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
       if (previous.hash !== hash) throw new QaMcpError('conflict', 'Execution result request ID was reused with different data.');
       return { ...previous.response, created: false };
     }
-    if (run.lifecycle.execution_status !== 'executing') throw new QaMcpError('invalid_state', 'Execution attempt is not active in this project.');
     if (!run.approved_scenario_ids.includes(request.scenario_id)) throw new QaMcpError('invalid_request', 'Scenario is outside the approved selection.');
     for (const ref of request.evidence_refs ?? []) {
       if (!sameProject(ref.project, run.project) || ref.reference_id !== this.validEvidenceReference.reference_id || ref.revision !== this.validEvidenceReference.revision) throw new QaMcpError('invalid_reference', 'Execution result contains an unvalidated evidence reference.');
     }
     if (run.results.has(request.scenario_id)) throw new QaMcpError('conflict', 'Scenario outcome was already recorded.');
+    if (run.lifecycle.execution_status !== 'executing') throw new QaMcpError('invalid_state', 'Execution attempt is not active in this project.');
     const response: McpQaExecutionRecordResponse = { contract_version: 1, project: run.project, run_id: run.run_id, execution_id: request.execution_id, scenario_id: request.scenario_id, outcome: request.outcome, created: true, summary: 'Scenario execution outcome recorded.' };
     run.results.set(request.scenario_id, { request_id: request.request_id, outcome: request.outcome });
-    if (run.approved_scenario_ids.every(scenarioId => run.results.has(scenarioId))) {
+    if (this.#finalizeOnComplete && run.approved_scenario_ids.every(scenarioId => run.results.has(scenarioId))) {
       const allPassed = run.approved_scenario_ids.every(scenarioId => run.results.get(scenarioId)?.outcome === 'passed');
       const finalStatus = allPassed ? 'completed' as const : 'partial' as const;
       run.lifecycle = { status: finalStatus, generation_status: 'approved_for_execution', execution_status: finalStatus };
