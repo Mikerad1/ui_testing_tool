@@ -8,7 +8,10 @@ import { acquireProjectLock } from '../src/security/project-lock.js';
 
 test('lock gate is published only after owner metadata is complete', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-gate-write-'));
-  const gate = path.join(root, '.umb', '.memory.sqlite.umb-lock.gate');
+  // mkdtemp can return a path alias (for example, macOS /var -> /private/var
+  // or Windows' short temp path). The lock implementation resolves the root
+  // before building the gate path, so compare against that same canonical path.
+  const gate = path.join(await realpath(root), '.umb', '.memory.sqlite.umb-lock.gate');
   let ready!: () => void;
   let allowPublish!: () => void;
   const gateReady = new Promise<void>(resolve => { ready = resolve; });
@@ -17,7 +20,12 @@ test('lock gate is published only after owner metadata is complete', async () =>
     async beforeGatePublish(file) { if (file === gate) { ready(); await publishGate; } },
   });
   try {
-    await gateReady;
+    await Promise.race([
+      gateReady,
+      acquisition.then(() => {
+        throw new Error('Project lock acquisition completed without reaching the expected gate.');
+      }),
+    ]);
     await assert.rejects(readFile(gate), { code: 'ENOENT' }, 'an empty gate must not be visible while metadata is being prepared');
     allowPublish();
     const lock = await acquisition;

@@ -130,6 +130,15 @@ export const qaContractFixtureScenarios = {
     feedback: [{ scenario_id: 'scenario-checkout', requirement_id: 'req-checkout', comment: 'Add a failed payment case.' }],
     host_authorization: undefined,
   },
+  rejection: {
+    ...decision,
+    decision_id: 'decision-rejected-1',
+    decision: 'reject',
+    selected_scenario_ids: ['scenario-search'],
+    feedback: [],
+    rationale: 'The reviewed scenario set is not suitable for execution.',
+    host_authorization: undefined,
+  },
 };
 
 export const qaContractFixtureContext = {
