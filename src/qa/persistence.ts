@@ -83,7 +83,7 @@ export type QaExecutionResultInput = {
   evidence_refs?: readonly ExecutionReference[];
   reason?: string;
 };
-export type QaExecutionClaim = { attempt_id: string; attempt_number: number; created: boolean; manifest: ExecutionHandoffManifest };
+export type QaExecutionClaim = { attempt_id: string; attempt_number: number; created: boolean; started_at: string; manifest: ExecutionHandoffManifest };
 export type QaExecutionResolution = 'retry' | 'completed' | 'partial' | 'blocked' | 'cancelled';
 
 export class QaPersistenceError extends Error {
@@ -888,12 +888,12 @@ export class QaPersistence {
         throw new QaPersistenceError(code === 'invalid_reference' ? 'invalid_reference' : code === 'environment_mismatch' ? 'environment_mismatch' : 'stale_revision', 'QA execution handoff is stale or contains an unvalidated reference');
       }
       const existing = this.#database.prepare(
-        'SELECT attempt_id,attempt_number,status,manifest_hash,manifest_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND idempotency_key=?',
-      ).get(project.project_id, project.environment_id, runId, manifest.idempotency_key) as { attempt_id: string; attempt_number: number; status: string; manifest_hash: string; manifest_json: string } | undefined;
+        'SELECT attempt_id,attempt_number,status,manifest_hash,manifest_json,started_at FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND idempotency_key=?',
+      ).get(project.project_id, project.environment_id, runId, manifest.idempotency_key) as { attempt_id: string; attempt_number: number; status: string; manifest_hash: string; manifest_json: string; started_at: string } | undefined;
       if (existing) {
         if (existing.manifest_hash !== manifestHash) throw new QaPersistenceError('conflict', 'Execution start idempotency key was used with a different handoff');
         if (existing.status === 'interrupted') throw new QaPersistenceError('execution_reconciliation_required', 'Interrupted QA execution must be reconciled before retrying');
-        return { attempt_id: existing.attempt_id, attempt_number: existing.attempt_number, created: false, manifest };
+        return { attempt_id: existing.attempt_id, attempt_number: existing.attempt_number, created: false, started_at: existing.started_at, manifest };
       }
       const prior = this.#database.prepare(
         'SELECT status FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY attempt_number DESC LIMIT 1',
@@ -912,7 +912,7 @@ export class QaPersistence {
       this.#database.prepare(
         'UPDATE qa_runs SET execution_status=\'executing\',summary=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
       ).run('Approved QA execution was claimed.', now, project.project_id, project.environment_id, runId);
-      return { attempt_id: attemptId, attempt_number: attemptNumber, created: true, manifest };
+      return { attempt_id: attemptId, attempt_number: attemptNumber, created: true, started_at: now, manifest };
     }).immediate();
   }
 
