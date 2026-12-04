@@ -41,7 +41,8 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
     'Use the separately configured Jira MCP for ordinary comments',
   ]) assert.ok(CODEX_SKILL.includes(required), required);
   for(const removed of ['memory_propose','memory_verify','memory_add_edge','memory_candidates'])assert.equal(CODEX_SKILL.includes(removed),false,`${removed} is not part of the agent learning workflow`);
-  assert.ok(CODEX_SKILL.split('\n').length >= 35 && CODEX_SKILL.split('\n').length <= 55, 'keep the shared skill concise');
+  assert.ok(CODEX_SKILL.split('\n').length >= 45 && CODEX_SKILL.split('\n').length <= 75, 'keep the shared skill concise');
+  for(const required of ['qa_start({ issue_key, environment_id, idempotency_key, requested_at })','qa_status({ run_id, environment_id })','qa_result','qa_scenario_page','qa_review','qa_export','qa_report','No browser action is allowed before approval']) assert.ok(CODEX_SKILL.includes(required),required);
   assert.match(CODEX_SKILL, /^---\nname: umb-ui-testing\ndescription: .+\n---/);
 });
 
