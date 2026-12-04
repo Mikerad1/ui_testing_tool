@@ -332,11 +332,11 @@ export class QaReportingService {
     }
     const identity = safeRunSegment(runId);
     const digest = createHash('sha256').update(files.map(file => `${file.name}\0${file.content}`).join('\0')).digest('hex');
-    const relativeDirectory = path.join(this.#artifactDirectory, '.umb-managed', 'qa-reports', identity, digest.slice(0, 32));
-    const destination = await safePath(this.#root, path.resolve(this.#root, relativeDirectory));
+    const relativeDirectory = path.relative(this.#root, path.resolve(this.#root, this.#artifactDirectory, '.umb-managed', 'qa-reports', identity, digest.slice(0, 32)));
+    const destination = await safePath(this.#root, relativeDirectory);
     const parent = path.dirname(destination);
     await mkdir(parent, { recursive: true });
-    await safePath(this.#root, parent, false);
+    await safePath(this.#root, path.dirname(relativeDirectory), false);
     let existing = false;
     try {
       const info = await lstat(destination);
@@ -346,23 +346,23 @@ export class QaReportingService {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     if (existing) {
-      const same = await this.#existingMatches(destination, files);
+      const same = await this.#existingMatches(relativeDirectory, files);
       if (same) return { document: preview.document, artifact_refs: this.#artifactRefs(relativeDirectory, files), reused: true };
       if (!options.overwrite) throw new QaReportError('path_conflict', 'QA report files already exist with different content; pass overwrite: true to replace them.');
-      await this.#replaceExisting(destination, files);
+      await this.#replaceExisting(relativeDirectory, files);
       return { document: preview.document, artifact_refs: this.#artifactRefs(relativeDirectory, files), reused: false };
     }
-    const staging = path.join(parent, `.qa-report-${randomUUID()}`);
-    await safePath(this.#root, staging);
+    const stagingRelative = path.join(path.dirname(relativeDirectory), `.qa-report-${randomUUID()}`);
+    const staging = await safePath(this.#root, stagingRelative);
     await mkdir(staging, { recursive: false });
     try {
       for (const file of files) await writeFile(path.join(staging, file.name), file.content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      await safePath(this.#root, staging, false);
+      await safePath(this.#root, stagingRelative, false);
       await rename(staging, destination);
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' || (error as NodeJS.ErrnoException).code === 'ENOTEMPTY') {
-        const same = await this.#existingMatches(destination, files);
+        const same = await this.#existingMatches(relativeDirectory, files);
         if (same) return { document: preview.document, artifact_refs: this.#artifactRefs(relativeDirectory, files), reused: true };
         throw new QaReportError('path_conflict', 'QA report destination changed during export.');
       }
@@ -455,8 +455,8 @@ export class QaReportingService {
     return buildQaReportDocument(snapshot, supplement, this.#knownSecrets);
   }
 
-  async #existingMatches(destination: string, files: readonly RenderedFile[]): Promise<boolean> {
-    const safeDestination = await safePath(this.#root, destination, false);
+  async #existingMatches(relativeDirectory: string, files: readonly RenderedFile[]): Promise<boolean> {
+    const safeDestination = await safePath(this.#root, relativeDirectory, false);
     for (const file of files) {
       const filename = path.join(safeDestination, file.name);
       const info = await lstat(filename).catch(() => undefined);
@@ -467,9 +467,10 @@ export class QaReportingService {
     return true;
   }
 
-  async #replaceExisting(destination: string, files: readonly RenderedFile[]): Promise<void> {
-    const safeDestination = await safePath(this.#root, destination, false);
-    const staging = path.join(safeDestination, `.replace-${randomUUID()}`);
+  async #replaceExisting(relativeDirectory: string, files: readonly RenderedFile[]): Promise<void> {
+    const safeDestination = await safePath(this.#root, relativeDirectory, false);
+    const stagingRelative = path.join(relativeDirectory, `.replace-${randomUUID()}`);
+    const staging = await safePath(this.#root, stagingRelative);
     await mkdir(staging, { recursive: false });
     try {
       for (const file of files) await writeFile(path.join(staging, file.name), file.content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
@@ -490,9 +491,8 @@ export class QaReportingService {
 
   async #existingArtifactRefs(runId: string, files: readonly RenderedFile[]): Promise<QaReportArtifactRef[]> {
     const digest = createHash('sha256').update(files.map(file => `${file.name}\0${file.content}`).join('\0')).digest('hex');
-    const relativeDirectory = path.join(this.#artifactDirectory, '.umb-managed', 'qa-reports', safeRunSegment(runId), digest.slice(0, 32));
-    const destination = await safePath(this.#root, path.resolve(this.#root, relativeDirectory));
-    const same = await this.#existingMatches(destination, files).catch(() => false);
+    const relativeDirectory = path.relative(this.#root, path.resolve(this.#root, this.#artifactDirectory, '.umb-managed', 'qa-reports', safeRunSegment(runId), digest.slice(0, 32)));
+    const same = await this.#existingMatches(relativeDirectory, files).catch(() => false);
     return same ? this.#artifactRefs(relativeDirectory, files) : [];
   }
 }

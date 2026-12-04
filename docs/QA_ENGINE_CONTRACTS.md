@@ -144,6 +144,16 @@ Generation runs through collection, deterministic requirement extraction, contex
 
 Review remains a host action. `review()` persists the QA-01 decision, queues targeted revisions, and for an approved decision constructs and validates an `ExecutionHandoffManifest`. It does not call `ExecutionPort.execute()`; QA-21 owns that integration. The remaining integration dependencies are an implementation of `TicketCollectionPort`, a generation coordinator that understands review feedback, a scheduler/queue, and the QA-21 host wiring for programmatic or MCP exposure.
 
+## Approved browser execution handoff (QA-19)
+
+`src/qa/execution-handoff.ts` validates the persisted run, QA-01 manifest, host approval attestation, scenario revisions, selected IDs, configured safe test-data environment, and browser origin allowlist before claiming an execution attempt. It hands the existing `umb-ui-testing` skill immutable BDD scenario pages of at most 25 items, further bounded by `qa.limits.max_result_page_bytes`. `Then` steps are surfaced as expected assertions. Unselected scenarios remain visible in separate excluded pages.
+
+The bridge has no Playwright or browser MCP calls. The host skill resolves screen, action, and workflow targets using its existing UMB knowledge and safety policy; unresolved targets are reported as blocked. The injected lease port must use existing coordination tools and release its lease in `finally`; existing origin and high-risk approval gates remain enforced by UMB tools. Unsupported browser cases are recorded as `not_run` with a bounded reason.
+
+Each reported assertion includes the active QA execution ID, scenario and BDD step IDs, and actual UMB run/assertion/evidence IDs. `UmbQaExecutionEvidenceVerifier` checks the selected Store project/environment, session, run creation time, assertion outcome, and evidence identity before converting them to validated QA references. A scenario is recorded as passed only when every expected `Then` step has a matching PASS assertion and verified references. QA execution results are persisted as they arrive, so a later disconnect retains completed scenario outcomes. Unexpected interruption leaves the attempt claimed for restart recovery and explicit reconciliation; it is never replayed automatically.
+
+The skill, lease, and assertion-reference ports are injected. Per-scenario outcomes flow through the injected `QaExecutionRecordPort`; `QaPersistenceExecutionRecordAdapter` is the local QA-03 implementation, and QA-18 can wire the same port to `qa_execution_record`. QA-21 must wire these ports to the active host and existing UMB tools, including associating tool results with the claimed execution ID. No QA-01 wire contract, MCP tool, or browser behavior changes in QA-19.
+
 ## Local report export and publication (QA-20)
 
 `src/qa/reporting.ts` provides a provider-neutral `QaReportingService` for read-only previews, bounded result views, and project-confined Markdown/JSON/Gherkin exports. Its data port is adapter-local; `QaPersistence.getReportSnapshot()` supplies a consistent view of the run, latest review decision, execution attempts, per-scenario outcomes, and validated execution evidence refs without returning ContextPack evidence text. The reporter preserves execution attempts and reports generated, currently approved-only, and observed pass coverage separately.
