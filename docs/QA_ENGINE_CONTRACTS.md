@@ -55,7 +55,11 @@ The adapter calls only the exact `readIssue` and `readPage` methods supplied thr
 
 Returned excerpts preserve the link type, source revision through `source_ref`, trust classification, traversal depth, and UTF-8 byte count. The result also reports permission denial, missing sources, stale provider revisions, cycle detection, deduplication, and configured limit stops without exposing provider exceptions.
 
-This adapter intentionally does not change the v1 `RetrievalPort`: that shared port currently accepts requirements and source references but has no retrieval-plan field. The future policy/engine integration must pass the plan into this adapter and map its excerpts into the host's `ContextPack`; no Jira or Confluence network behavior is added when QA is disabled.
+`TicketCollectionPort` can return an optional `linked_context_plan`. QA-17 forwards it through the additive, optional `RetrievalPort.retrieve` input field; existing providers can ignore the field. `LinkedContextRetrievalAdapter` decorates an injected base retrieval provider and an injected `LinkedContextRetriever`. It validates the plan and its project/environment before making linked Jira or Confluence reads. With no plan, the base provider result is returned unchanged.
+
+Successful excerpts become QA-01 v1 evidence chunks. Their exact planned `SourceRef` and revision are retained in evidence provenance and `ContextPack.source_refs`; a derived `observed_evidence` ref is used for the evidence chunk's required QA-01 `source_ref`. Link type and trust classification are included as bounded labels in the evidence content. The adapter obeys the QA-01 evidence, source-reference, content, and warning limits. Linked permission, missing-source, stale-revision, provider, and traversal-limit failures become bounded `source_missing` or `source_unreadable` retrieval warnings. They do not discard a successful base result, which retains the ticket requirements collected from Jira.
+
+This is an additive TypeScript provider handoff only: QA-01 serialized schemas and `contract_version: 1` do not change. The adapter makes no writes, link discovery, or unrelated crawling. It is only invoked by an explicitly configured QA retrieval provider, so existing UMB behavior when QA is disabled is unchanged.
 
 ## Local UMB retrieval
 
