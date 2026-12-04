@@ -73,7 +73,7 @@ async function acquireOne(file: string, owner: Owner, created: OwnedFile[], test
     try { gateHandle = await open(gate, 'wx', 0o600); gateOwned = true; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const gateOwner = await readOwner(gate, 'Lock acquisition gate');
+      const gateOwner = await readGateOwner(gate);
       if (gateOwner.host !== owner.host) throw new Error(`Lock gate ${gate} is owned on remote host ${gateOwner.host}; manual recovery is required.`);
       if (!processIsAlive(gateOwner.pid)) throw new Error(`Lock gate ${gate} belongs to dead PID ${gateOwner.pid}; a crash during the short gate critical section may require manual gate cleanup after verifying no UMB process is active.`);
       throw new Error(`Lock gate ${gate} is busy (PID ${gateOwner.pid}); refusing concurrent recovery. A crash during the short gate critical section may require manual gate cleanup after verifying no UMB process is active.`);
@@ -139,6 +139,22 @@ async function readOwner(file: string, label: string): Promise<Owner> {
   } catch {
     throw new Error(`${label} ${file} has malformed or unsafe owner metadata; remove it manually only after verifying no UMB process is running. Stale/dead gates require manual recovery.`);
   }
+}
+
+async function readGateOwner(file: string): Promise<Owner> {
+  // A contender can observe the exclusive-created gate between open('wx') and
+  // the owner's metadata write. Give that short critical section time to finish
+  // before treating the gate as malformed; a persistent malformed gate still
+  // fails closed after the bounded retry window.
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try { return await readOwner(file, 'Lock acquisition gate'); }
+    catch (error) {
+      lastError = error;
+      if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  }
+  throw lastError;
 }
 
 async function removeOwned(owned: OwnedFile): Promise<void> {

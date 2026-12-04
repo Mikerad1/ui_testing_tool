@@ -59,6 +59,22 @@ test('concurrent lock acquisition has exactly one winner', async () => {
  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('in-progress lock gate metadata is retried before declaring the gate malformed', async () => {
+ const root = await mkdtemp(path.join(os.tmpdir(), 'umb-gate-write-'));
+ const gate = path.join(root, '.umb', '.memory.sqlite.umb-lock.gate');
+ try {
+  await mkdir(path.dirname(gate), { recursive: true });
+  await writeFile(gate, '');
+  const finishMetadataWrite = (async () => {
+   await new Promise(resolve => setTimeout(resolve, 20));
+   await writeFile(gate, JSON.stringify({ token: 'gate-owner', pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() }));
+  })();
+  const gateBusy = assert.rejects(acquireProjectLock(root, 'gate-write', './.umb/memory.sqlite'), /Lock gate .*busy/);
+  await finishMetadataWrite;
+  await gateBusy;
+ } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('dead same-host owner is recovered; malformed and foreign owners fail closed', async () => {
  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-stale-'));
  const lockDir = path.join(root, '.umb', 'locks'); await mkdir(lockDir, { recursive: true });
