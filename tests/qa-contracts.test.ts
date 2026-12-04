@@ -5,6 +5,25 @@ import {
   ContextPackSchema,
   CoverageReportSchema,
   DecisionSchema,
+  QaBehaviorImpactSignalSchema,
+  QaChangedCodeAnalysisSchema,
+  QaChangedCodeRequestSchema,
+  QaChangedCodeResultSchema,
+  QaChangedCodeSourceResultSchema,
+  QaDiffEvidenceStatusSchema,
+  QaDiffExclusionSchema,
+  QaDiffFileStatusSchema,
+  QaDiffFileInputSchema,
+  QaDiffFileSchema,
+  QaDiffHunkSchema,
+  QaDiffHunkInputSchema,
+  QaDiffImpactCategorySchema,
+  QaDiffLineRangeSchema,
+  QaDiffMissingEvidenceCodeSchema,
+  QaDiffSignalSourceSchema,
+  QaDiffTruncationReasonSchema,
+  QaDiffTruncationReportSchema,
+  QaChangedCodeProviderFileSchema,
   EmbeddingRequestSchema,
   EmbeddingResultSchema,
   EvidenceChunkSchema,
@@ -60,6 +79,7 @@ import {
   RerankingRequestSchema,
   RerankingResultSchema,
   validateExecutionHandoff,
+  validateQaChangedCodeResult,
   validateReviewDecision,
   type QaEngineProviders,
   type QaPortResult,
@@ -69,6 +89,10 @@ import {qaContractFixtureContext, qaContractFixtureExecutionHandoff, qaContractF
 
 const schemaRegistry = {
   QaProjectIdentitySchema, QaSourceTypeSchema, QaRetrievalStrategySchema, QaRetrievalFallbackReasonSchema, SourceRefSchema, ConfidenceSchema, ProvenanceSchema, EvidenceChunkSchema,
+  QaDiffFileStatusSchema, QaDiffLineRangeSchema, QaDiffImpactCategorySchema, QaDiffSignalSourceSchema, QaDiffEvidenceStatusSchema,
+  QaDiffMissingEvidenceCodeSchema, QaDiffTruncationReasonSchema, QaDiffTruncationReportSchema, QaDiffHunkInputSchema,
+  QaDiffFileInputSchema, QaDiffHunkSchema, QaDiffFileSchema, QaBehaviorImpactSignalSchema, QaDiffExclusionSchema,
+  QaChangedCodeAnalysisSchema, QaChangedCodeRequestSchema, QaChangedCodeProviderFileSchema, QaChangedCodeSourceResultSchema, QaChangedCodeResultSchema,
   QaSemanticCandidateSchema, QaRetrievalMetadataSchema, EmbeddingRequestSchema, EmbeddingResultSchema, RerankingRequestSchema, RerankingResultSchema,
   RequirementSchema, ContextPackSchema, QaScenarioRevisionSchema, DecisionSchema, ScenarioSchema,
   ScenarioStepKeywordSchema, ScenarioTestTypeSchema,
@@ -124,6 +148,65 @@ test('source refs preserve stable identity, immutable revision, and all four sou
   ]) assert.equal(SourceRefSchema.safeParse(invalid).success,false);
   assert.equal(EvidenceChunkSchema.safeParse({...qaContractFixtures.EvidenceChunkSchema.valid,confidence:0}).success,true);
   assert.equal(EvidenceChunkSchema.safeParse({...qaContractFixtures.EvidenceChunkSchema.valid,confidence:1}).success,true);
+});
+
+test('structured diff contracts retain rename, deletion, missing evidence and advisory signal metadata',()=>{
+  const analysis=QaChangedCodeAnalysisSchema.parse(qaContractFixtures.QaChangedCodeAnalysisSchema.valid);
+  assert.equal(analysis.contract_version,1);
+  assert.equal(analysis.files[0]?.hunks[0]?.old_range?.start,10);
+  assert.equal(analysis.signals[0]?.advisory,true);
+  assert.equal(analysis.signals[0]?.hunk_id,analysis.files[0]?.hunks[0]?.hunk_id);
+
+  const missingHunk={
+    hunk_id:'hunk-binary',path:'assets/logo.png',status:'deleted',revision_id:'rev-1',old_range:{start:1,count:1},new_range:null,
+    added_content:'',removed_content:'',is_binary:true,content_truncated:false,missing_evidence_code:'binary_file',missing_evidence_reason:'binary_file',
+  };
+  assert.equal(QaDiffHunkSchema.safeParse(missingHunk).success,true);
+  const missingSignal={
+    signal_id:'signal-binary',advisory:true,category:'security',summary:'Binary change may affect security behavior.',source:'path',
+    hunk_id:'hunk-binary',evidence_status:'missing',missing_evidence_code:'binary_file',missing_evidence_reason:'binary_file',confidence:0.8,
+  };
+  assert.equal(QaBehaviorImpactSignalSchema.safeParse(missingSignal).success,true);
+  assert.equal(QaDiffHunkSchema.safeParse({...missingHunk,missing_evidence_code:undefined}).success,false);
+  assert.equal(QaBehaviorImpactSignalSchema.safeParse({...missingSignal,advisory:false}).success,false);
+
+  const renamed={
+    path:'src/new-auth.ts',old_path:'src/old-auth.ts',status:'renamed',revision_id:'rev-2',is_binary:false,
+    hunks:[{...missingHunk,hunk_id:'hunk-rename',path:'src/new-auth.ts',old_path:'src/old-auth.ts',status:'renamed',revision_id:'rev-2',is_binary:false,evidence_id:'evidence-rename',missing_evidence_code:undefined,missing_evidence_reason:undefined}],
+  };
+  assert.equal(QaDiffFileSchema.safeParse(renamed).success,true);
+  assert.equal(QaDiffFileInputSchema.safeParse({...renamed,hunks:[{added_content:'newToken();'}]}).success,true);
+  const validInput=qaContractFixtures.QaDiffFileInputSchema.valid;
+  assert.equal(QaDiffFileInputSchema.safeParse({...validInput,missing_evidence_code:'binary_file'}).success,false);
+  assert.equal(QaDiffFileInputSchema.safeParse({...validInput,truncation_reasons:['provider_error','provider_error']}).success,false);
+});
+
+test('changed-code provider handoff is project-scoped, versioned, and rejects mismatched identities',()=>{
+  const request=QaChangedCodeRequestSchema.parse(qaContractFixtures.QaChangedCodeRequestSchema.valid);
+  const result=QaChangedCodeResultSchema.parse(qaContractFixtures.QaChangedCodeResultSchema.valid);
+  assert.deepEqual(result.project,request.project);
+  assert.deepEqual(validateQaChangedCodeResult(request,result),result);
+  assert.equal(result.sources[0]?.source_ref.source_type,'implementation');
+  assert.equal(QaChangedCodeSourceResultSchema.safeParse({
+    source_ref:{source_id:'github-pr-18',source_type:'implementation',revision:'f'.repeat(40)},
+    status:'missing',files:[],missing_evidence_code:'provider_unavailable',missing_evidence_reason:'Diff endpoint unavailable.',
+  }).success,true);
+  assert.equal(QaChangedCodeRequestSchema.safeParse({...request,project:{project_id:'storefront',environment_id:''}}).success,false);
+  assert.equal(QaChangedCodeRequestSchema.safeParse({...request,source_refs:[{...request.source_refs[0],source_type:'requirement'}]}).success,false);
+  assert.throws(
+    ()=>validateQaChangedCodeResult(request,{...result,project:{...result.project,environment_id:'production'}}),
+    (error:unknown)=>error instanceof QaContractValidationError&&error.code==='environment_mismatch',
+  );
+  assert.throws(
+    ()=>validateQaChangedCodeResult(request,{
+      ...result,
+      sources:[{
+        source_ref:{...result.sources[0]!.source_ref,source_id:'github-pr-other'},
+        status:'missing',files:[],missing_evidence_code:'provider_unavailable',missing_evidence_reason:'Provider did not return the requested source.',
+      }],
+    }),
+    (error:unknown)=>error instanceof QaContractValidationError&&error.code==='invalid_reference',
+  );
 });
 
 test('confidence, provenance, source roles, requirement criteria and coverage math reject invalid data',()=>{
@@ -248,11 +331,13 @@ test('provider ports accept dependency-injected fake providers without network a
   const lifecycle=QaRunLifecycleSchema.parse(qaContractFixtures.QaRunLifecycleSchema.valid);
   const request=QaRunRequestSchema.parse(qaContractFixtures.QaRunRequestSchema.valid);
   const result=QaRunResultSchema.parse(qaContractFixtures.QaRunResultSchema.valid);
+  const changedCodeResult=QaChangedCodeResultSchema.parse(qaContractFixtures.QaChangedCodeResultSchema.valid);
   let calls=0;
   const ok=<T>(value:T):QaPortResult<T>=>({ok:true,value});
   const providers:QaEngineProviders={
     jira:{getRequirements:async()=>{calls++;return ok([requirement]);}},
     pull_request:{getSourceRefs:async()=>{calls++;return ok([]);}},
+    changed_code:{getChangedCode:async input=>{calls++;assert.equal(input.project.project_id,'storefront');return ok(validateQaChangedCodeResult(input,changedCodeResult));}},
     retrieval:{retrieve:async()=>{calls++;return ok(context);}},
     decision:{review:async()=>{calls++;return ok(decision);}},
     generation:{generate:async()=>{calls++;return ok({scenario_set_revision:'set:7',scenarios:[scenario],coverage:context.requirements.length?CoverageReportSchema.parse({total_requirements:2,covered_requirement_ids:['req-search'],uncovered_requirement_ids:['req-checkout'],coverage_percent:50}):CoverageReportSchema.parse({total_requirements:0,covered_requirement_ids:[],uncovered_requirement_ids:[],coverage_percent:0})});}},
@@ -261,6 +346,7 @@ test('provider ports accept dependency-injected fake providers without network a
   };
   assert.deepEqual((await providers.jira.getRequirements({project:request.project,requirement_ids:request.requirement_ids})).ok,true);
   assert.equal((await providers.pull_request.getSourceRefs({project:request.project,pull_request_id:'18'})).ok,true);
+  assert.equal((await providers.changed_code!.getChangedCode(QaChangedCodeRequestSchema.parse(qaContractFixtures.QaChangedCodeRequestSchema.valid))).ok,true);
   assert.equal((await providers.retrieval.retrieve({project:request.project,requirements:[requirement],source_refs:[]})).ok,true);
   assert.equal((await providers.decision.review({project:request.project,generation_run_id:'qa-run-1',scenario_set_revision:'set:7',scenarios:[scenario]})).ok,true);
   assert.equal((await providers.generation.generate({request,context})).ok,true);
@@ -268,5 +354,5 @@ test('provider ports accept dependency-injected fake providers without network a
   assert.equal((await providers.execution.getStatus({project:request.project,run_id:'qa-run-1'})).ok,true);
   assert.equal((await providers.execution.cancel({project:request.project,run_id:'qa-run-1',idempotency_key:'cancel-1'})).ok,true);
   assert.equal((await providers.reporting.report({result:result as any})).ok,true);
-  assert.equal(calls,9);
+  assert.equal(calls,10);
 });

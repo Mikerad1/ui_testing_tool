@@ -25,6 +25,7 @@ export const SourceRefSchema = z.object({
   locator: z.string().min(1).max(2048).optional(),
 }).strict();
 export type SourceRef = z.infer<typeof SourceRefSchema>;
+const implementationSourceRefSchema = SourceRefSchema.refine(value => value.source_type === 'implementation', 'Changed-code handoffs require implementation source refs');
 
 export const ConfidenceSchema = z.number().min(0).max(1);
 
@@ -69,6 +70,280 @@ export const EvidenceChunkSchema = z.object({
   }
 });
 export type EvidenceChunk = z.infer<typeof EvidenceChunkSchema>;
+
+/** File change categories shared by changed-code providers and QA-10. */
+export const QaDiffFileStatusSchema = z.enum(['added', 'modified', 'deleted', 'renamed', 'copied', 'type_changed']);
+export type QaDiffFileStatus = z.infer<typeof QaDiffFileStatusSchema>;
+
+export const QaDiffLineRangeSchema = z.object({
+  start: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  count: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+}).strict();
+export type QaDiffLineRange = z.infer<typeof QaDiffLineRangeSchema>;
+
+export const QaDiffImpactCategorySchema = z.enum(['ui', 'api', 'auth', 'validation', 'persistence', 'tests', 'config', 'security', 'unknown']);
+export type QaDiffImpactCategory = z.infer<typeof QaDiffImpactCategorySchema>;
+
+export const QaDiffSignalSourceSchema = z.enum(['path', 'content', 'language_parser']);
+export type QaDiffSignalSource = z.infer<typeof QaDiffSignalSourceSchema>;
+
+export const QaDiffEvidenceStatusSchema = z.enum(['available', 'missing']);
+export type QaDiffEvidenceStatus = z.infer<typeof QaDiffEvidenceStatusSchema>;
+
+/** Stable normalized codes; provider-specific detail can be retained separately. */
+export const QaDiffMissingEvidenceCodeSchema = z.enum([
+  'binary_file', 'missing_at_revision', 'patch_unavailable', 'provider_unavailable',
+  'diff_budget_exceeded', 'explicitly_excluded', 'not_applicable',
+]);
+export type QaDiffMissingEvidenceCode = z.infer<typeof QaDiffMissingEvidenceCodeSchema>;
+
+export const QaDiffTruncationReasonSchema = z.enum([
+  'max_files', 'max_hunks', 'max_chunk_chars', 'max_total_chars', 'max_signals',
+  'max_warnings',
+  'provider_file_limit', 'provider_content_limit', 'provider_request_limit', 'provider_error',
+]);
+export type QaDiffTruncationReason = z.infer<typeof QaDiffTruncationReasonSchema>;
+
+export const QaDiffTruncationReportSchema = z.object({
+  truncated: z.boolean(),
+  omitted_files: z.number().int().min(0).max(100_000),
+  omitted_hunks: z.number().int().min(0).max(1_000_000),
+  reasons: z.array(QaDiffTruncationReasonSchema).max(20),
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.reasons, ['reasons'], 'Truncation reasons must be unique', ctx);
+  if (value.truncated !== (value.reasons.length > 0)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['truncated'], message: 'Truncation status must match the supplied reasons' });
+  }
+  if (value.omitted_files > 0 && !value.reasons.includes('max_files') && !value.reasons.includes('provider_file_limit')) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reasons'], message: 'Omitted files require a file-limit reason' });
+  }
+  if (value.omitted_hunks > 0 && !value.reasons.includes('max_hunks') && !value.reasons.includes('provider_file_limit')) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reasons'], message: 'Omitted hunks require a hunk-limit reason' });
+  }
+});
+export type QaDiffTruncationReport = z.infer<typeof QaDiffTruncationReportSchema>;
+
+const qaDiffReasonDetailSchema = z.string().min(1).max(1_024);
+
+/** Normalized provider hunk. Providers may supply patch text or already-separated changes. */
+export const QaDiffHunkInputSchema = z.object({
+  hunk_header: z.string().min(1).max(1_000_000).optional(),
+  old_range: QaDiffLineRangeSchema.optional(),
+  new_range: QaDiffLineRangeSchema.optional(),
+  added_content: z.string().min(1).max(1_000_000).optional(),
+  removed_content: z.string().min(1).max(1_000_000).optional(),
+  patch: z.string().min(1).max(1_000_000).optional(),
+  content_truncated: z.boolean().optional(),
+  missing_evidence_code: QaDiffMissingEvidenceCodeSchema.optional(),
+  missing_evidence_reason: qaDiffReasonDetailSchema.optional(),
+  truncation_reasons: z.array(QaDiffTruncationReasonSchema).max(20).optional(),
+}).strict().superRefine((value, ctx) => {
+  if ((value.missing_evidence_code === undefined) !== (value.missing_evidence_reason === undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['missing_evidence_reason'], message: 'Missing-evidence details must accompany a missing-evidence code' });
+  }
+  if (value.truncation_reasons) addDuplicateIssues(value.truncation_reasons, ['truncation_reasons'], 'Hunk truncation reasons must be unique', ctx);
+});
+export type QaDiffHunkInput = z.infer<typeof QaDiffHunkInputSchema>;
+
+/** Normalized provider file input. The immutable revision is the source revision, not a branch name. */
+const qaDiffFileInputBaseSchema = z.object({
+  path: z.string().min(1).max(1024),
+  old_path: z.string().min(1).max(1024).optional(),
+  status: QaDiffFileStatusSchema,
+  revision_id: revisionSchema,
+  source_ref: SourceRefSchema.optional(),
+  is_binary: z.boolean().optional(),
+  content_truncated: z.boolean().optional(),
+  missing_evidence_code: QaDiffMissingEvidenceCodeSchema.optional(),
+  missing_evidence_reason: qaDiffReasonDetailSchema.optional(),
+  truncation_reasons: z.array(QaDiffTruncationReasonSchema).max(20).optional(),
+  hunks: z.array(QaDiffHunkInputSchema).max(10_000),
+}).strict();
+
+function addDiffFileInputIssues(value: z.infer<typeof qaDiffFileInputBaseSchema>, ctx: z.RefinementCtx): void {
+  if ((value.missing_evidence_code === undefined) !== (value.missing_evidence_reason === undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['missing_evidence_reason'], message: 'Missing-evidence details must accompany a missing-evidence code' });
+  }
+  if (value.truncation_reasons) addDuplicateIssues(value.truncation_reasons, ['truncation_reasons'], 'File truncation reasons must be unique', ctx);
+}
+
+export const QaDiffFileInputSchema = qaDiffFileInputBaseSchema.superRefine(addDiffFileInputIssues);
+export type QaDiffFileInput = z.infer<typeof QaDiffFileInputSchema>;
+
+/** QA-10's normalized hunk record. Paths, ranges and revisions stay structured fields. */
+export const QaDiffHunkSchema = z.object({
+  hunk_id: stableIdSchema,
+  path: z.string().min(1).max(1024),
+  old_path: z.string().min(1).max(1024).optional(),
+  status: QaDiffFileStatusSchema,
+  revision_id: revisionSchema,
+  old_range: QaDiffLineRangeSchema.nullable(),
+  new_range: QaDiffLineRangeSchema.nullable(),
+  added_content: z.string().max(1_000_000),
+  removed_content: z.string().max(1_000_000),
+  is_binary: z.boolean(),
+  content_truncated: z.boolean(),
+  evidence_id: stableIdSchema.optional(),
+  missing_evidence_code: QaDiffMissingEvidenceCodeSchema.optional(),
+  missing_evidence_reason: qaDiffReasonDetailSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  const hasEvidence = value.evidence_id !== undefined;
+  const hasMissingCode = value.missing_evidence_code !== undefined;
+  if (hasEvidence === hasMissingCode) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence_id'], message: 'A hunk must have evidence or an explicit missing-evidence code' });
+  }
+  if (hasMissingCode !== (value.missing_evidence_reason !== undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['missing_evidence_reason'], message: 'Missing-evidence details must accompany a missing-evidence code' });
+  }
+});
+export type QaDiffHunk = z.infer<typeof QaDiffHunkSchema>;
+
+export const QaDiffFileSchema = z.object({
+  path: z.string().min(1).max(1024),
+  old_path: z.string().min(1).max(1024).optional(),
+  status: QaDiffFileStatusSchema,
+  revision_id: revisionSchema,
+  source_ref: implementationSourceRefSchema.optional(),
+  is_binary: z.boolean(),
+  excluded_reason: qaDiffReasonDetailSchema.optional(),
+  hunks: z.array(QaDiffHunkSchema).max(10_000),
+}).strict().superRefine((value, ctx) => {
+  if (value.source_ref && value.source_ref.revision !== value.revision_id) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['source_ref', 'revision'], message: 'Changed file revision must match its source ref' });
+  }
+  value.hunks.forEach((hunk, index) => {
+    if (hunk.path !== value.path || hunk.old_path !== value.old_path || hunk.status !== value.status || hunk.revision_id !== value.revision_id) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hunks', index], message: 'Hunk file metadata must match its parent file' });
+    }
+  });
+});
+export type QaDiffFile = z.infer<typeof QaDiffFileSchema>;
+
+export const QaBehaviorImpactSignalSchema = z.object({
+  signal_id: stableIdSchema,
+  advisory: z.literal(true),
+  category: QaDiffImpactCategorySchema,
+  summary: z.string().min(1).max(500),
+  source: QaDiffSignalSourceSchema,
+  hunk_id: stableIdSchema,
+  evidence_status: QaDiffEvidenceStatusSchema,
+  evidence_id: stableIdSchema.optional(),
+  missing_evidence_code: QaDiffMissingEvidenceCodeSchema.optional(),
+  missing_evidence_reason: qaDiffReasonDetailSchema.optional(),
+  confidence: ConfidenceSchema,
+}).strict().superRefine((value, ctx) => {
+  if (value.evidence_status === 'available') {
+    if (!value.evidence_id || value.missing_evidence_code || value.missing_evidence_reason) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence_id'], message: 'Available signals must cite evidence and cannot carry a missing reason' });
+    }
+  } else if (value.evidence_id || !value.missing_evidence_code || !value.missing_evidence_reason) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['missing_evidence_code'], message: 'Missing signals require a reason and cannot cite available evidence' });
+  }
+});
+export type QaBehaviorImpactSignal = z.infer<typeof QaBehaviorImpactSignalSchema>;
+
+export const QaDiffExclusionSchema = z.object({
+  path: z.string().min(1).max(1024),
+  old_path: z.string().min(1).max(1024).optional(),
+  status: QaDiffFileStatusSchema,
+  reason: z.string().min(1).max(500),
+}).strict();
+export type QaDiffExclusion = z.infer<typeof QaDiffExclusionSchema>;
+
+/** Shared QA-10 output contract; it contains evidence and advisory analysis only. */
+export const QaChangedCodeAnalysisSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  files: z.array(QaDiffFileSchema).max(500),
+  evidence_chunks: z.array(EvidenceChunkSchema).max(2_000),
+  signals: z.array(QaBehaviorImpactSignalSchema).max(5_000),
+  exclusions: z.array(QaDiffExclusionSchema).max(500),
+  warnings: z.array(z.string().min(1).max(500)).max(5_000),
+  truncation: QaDiffTruncationReportSchema,
+}).strict().superRefine((value, ctx) => {
+  const hunks = new Map<string, QaDiffHunk>();
+  const evidence = new Map(value.evidence_chunks.map(item => [item.evidence_id, item]));
+  addDuplicateIssues(value.evidence_chunks.map(item => item.evidence_id), ['evidence_chunks'], 'Evidence IDs must be unique', ctx);
+  value.files.forEach((file, fileIndex) => file.hunks.forEach((hunk, hunkIndex) => {
+    if (hunks.has(hunk.hunk_id)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['files', fileIndex, 'hunks', hunkIndex, 'hunk_id'], message: 'Hunk IDs must be unique' });
+    }
+    hunks.set(hunk.hunk_id, hunk);
+    if (hunk.evidence_id) {
+      const chunk = evidence.get(hunk.evidence_id);
+      if (!chunk) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['files', fileIndex, 'hunks', hunkIndex, 'evidence_id'], message: 'Hunk evidence ID must resolve to an evidence chunk' });
+      else if (chunk.source_ref.revision !== hunk.revision_id) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['files', fileIndex, 'hunks', hunkIndex, 'revision_id'], message: 'Evidence and hunk revisions must match' });
+      }
+    }
+  }));
+  addDuplicateIssues(value.signals.map(item => item.signal_id), ['signals'], 'Signal IDs must be unique', ctx);
+  value.signals.forEach((signal, index) => {
+    const hunk = hunks.get(signal.hunk_id);
+    if (!hunk) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['signals', index, 'hunk_id'], message: 'Signals must reference a hunk in the analysis' });
+      return;
+    }
+    if (signal.evidence_status === 'available' && signal.evidence_id !== hunk.evidence_id) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['signals', index, 'evidence_id'], message: 'Signal evidence must match its hunk evidence' });
+    }
+    if (signal.evidence_status === 'missing' && signal.missing_evidence_code !== hunk.missing_evidence_code) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['signals', index, 'missing_evidence_code'], message: 'Signal missing-evidence code must match its hunk' });
+    }
+  });
+});
+export type QaChangedCodeAnalysis = z.infer<typeof QaChangedCodeAnalysisSchema>;
+
+/** Project-scoped request used by a host to ask an injected provider for immutable PR diffs. */
+export const QaChangedCodeRequestSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  source_refs: z.array(implementationSourceRefSchema).min(1).max(100),
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.source_refs.map(item => `${item.source_id}\u0000${item.revision}`), ['source_refs'], 'Changed-code source refs must be unique', ctx);
+});
+export type QaChangedCodeRequest = z.infer<typeof QaChangedCodeRequestSchema>;
+
+/** Provider file result explicitly binds normalized hunks to their immutable source revision. */
+export const QaChangedCodeProviderFileSchema = qaDiffFileInputBaseSchema.extend({ source_ref: implementationSourceRefSchema }).strict().superRefine((value, ctx) => {
+  addDiffFileInputIssues(value, ctx);
+  if (value.revision_id !== value.source_ref.revision) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['revision_id'], message: 'Changed file revision must match its source ref' });
+  }
+});
+export type QaChangedCodeProviderFile = z.infer<typeof QaChangedCodeProviderFileSchema>;
+
+export const QaChangedCodeSourceResultSchema = z.object({
+  source_ref: implementationSourceRefSchema,
+  status: z.enum(['available', 'missing']),
+  files: z.array(QaChangedCodeProviderFileSchema).max(500),
+  missing_evidence_code: QaDiffMissingEvidenceCodeSchema.optional(),
+  missing_evidence_reason: qaDiffReasonDetailSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.status === 'available') {
+    if (value.missing_evidence_code || value.missing_evidence_reason) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['missing_evidence_code'], message: 'Available sources cannot carry a missing-evidence reason' });
+    }
+    value.files.forEach((file, index) => {
+      if (file.source_ref.source_id !== value.source_ref.source_id || file.source_ref.revision !== value.source_ref.revision) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['files', index, 'source_ref'], message: 'File source refs must match the containing source result' });
+      }
+    });
+  } else if (value.files.length > 0 || !value.missing_evidence_code || !value.missing_evidence_reason) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['status'], message: 'Missing sources require a reason and cannot contain files' });
+  }
+});
+export type QaChangedCodeSourceResult = z.infer<typeof QaChangedCodeSourceResultSchema>;
+
+/** Project-scoped provider handoff for QA-05/06 to supply QA-10 with structured diff data. */
+export const QaChangedCodeResultSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  sources: z.array(QaChangedCodeSourceResultSchema).min(1).max(100),
+  truncation: QaDiffTruncationReportSchema,
+}).strict().superRefine((value, ctx) => {
+  addDuplicateIssues(value.sources.map(item => `${item.source_ref.source_id}\u0000${item.source_ref.revision}`), ['sources'], 'Changed-code source results must be unique', ctx);
+});
+export type QaChangedCodeResult = z.infer<typeof QaChangedCodeResultSchema>;
 
 export const QaSemanticCandidateSchema = z.object({
   candidate_id: stableIdSchema,
@@ -778,6 +1053,19 @@ export class QaContractValidationError extends Error {
   }
 }
 
+/** Validate that a provider echoed the requested project and every requested immutable source. */
+export function validateQaChangedCodeResult(requestInput: unknown, resultInput: unknown): QaChangedCodeResult {
+  const request = QaChangedCodeRequestSchema.parse(requestInput);
+  const result = QaChangedCodeResultSchema.parse(resultInput);
+  assertSameEnvironment(result.project, request.project);
+  const requestedRefs = new Set(request.source_refs.map(item => `${item.source_id}\u0000${item.revision}`));
+  const resultRefs = new Set(result.sources.map(item => `${item.source_ref.source_id}\u0000${item.source_ref.revision}`));
+  if (requestedRefs.size !== resultRefs.size || [...requestedRefs].some(reference => !resultRefs.has(reference))) {
+    throw new QaContractValidationError('invalid_reference', 'Changed-code result must include exactly the requested implementation source revisions');
+  }
+  return result;
+}
+
 export type ReviewValidationContext = {
   project: QaProjectIdentity;
   generation_run_id: string;
@@ -848,6 +1136,10 @@ export interface JiraPort {
 export interface PullRequestPort {
   getSourceRefs(input: { project: QaProjectIdentity; pull_request_id: string; revision?: string }): Promise<QaPortResult<SourceRef[]>>;
 }
+/** Optional provider seam for immutable, structured pull-request diff evidence. */
+export interface QaChangedCodePort {
+  getChangedCode(input: QaChangedCodeRequest): Promise<QaPortResult<QaChangedCodeResult>>;
+}
 export interface RetrievalPort {
   retrieve(input: {
     project: QaProjectIdentity;
@@ -887,6 +1179,7 @@ export interface ReportingPort {
 export type QaEngineProviders = {
   jira: JiraPort;
   pull_request: PullRequestPort;
+  changed_code?: QaChangedCodePort;
   retrieval: RetrievalPort;
   embedding?: EmbeddingPort;
   reranking?: RerankingPort;

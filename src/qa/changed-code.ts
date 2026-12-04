@@ -1,89 +1,47 @@
 import {createHash} from 'node:crypto';
 
-import type {EvidenceChunk, SourceRef} from './contracts/index.js';
+import {QaDiffFileStatusSchema, QaDiffImpactCategorySchema, QaDiffTruncationReasonSchema, SourceRefSchema} from './contracts/index.js';
+import type {
+  EvidenceChunk,
+  SourceRef,
+  QaBehaviorImpactSignal,
+  QaChangedCodeAnalysis,
+  QaDiffEvidenceStatus,
+  QaDiffExclusion,
+  QaDiffFile,
+  QaDiffFileInput,
+  QaDiffFileStatus,
+  QaDiffHunk,
+  QaDiffHunkInput,
+  QaDiffImpactCategory,
+  QaDiffLineRange,
+  QaDiffMissingEvidenceCode,
+  QaDiffSignalSource,
+  QaDiffTruncationReason,
+  QaDiffTruncationReport,
+} from './contracts/index.js';
 
-export type DiffFileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'type_changed';
-export type ImpactCategory = 'ui' | 'api' | 'auth' | 'validation' | 'persistence' | 'tests' | 'config' | 'security' | 'unknown';
-export type SignalSource = 'path' | 'content' | 'language_parser';
-export type EvidenceStatus = 'available' | 'missing';
+type DeepReadonly<T> = T extends (...args: never[]) => unknown ? T
+  : T extends readonly (infer U)[] ? readonly DeepReadonly<U>[]
+    : T extends object ? {readonly [K in keyof T]: DeepReadonly<T[K]>}
+      : T;
 
-export interface DiffLineRange {
-  start: number;
-  count: number;
-}
+export type DiffFileStatus = QaDiffFileStatus;
+export type ImpactCategory = QaDiffImpactCategory;
+export type SignalSource = QaDiffSignalSource;
+export type EvidenceStatus = QaDiffEvidenceStatus;
+export type DiffLineRange = QaDiffLineRange;
 
 /** Normalized diff input supplied by a PR adapter or a local test double. */
-export interface ChangedCodeHunkInput {
-  hunk_header?: string;
-  old_range?: DiffLineRange;
-  new_range?: DiffLineRange;
-  added_content?: string;
-  removed_content?: string;
-  patch?: string;
-}
+export type ChangedCodeHunkInput = DeepReadonly<QaDiffHunkInput>;
 
-export interface ChangedCodeFileInput {
-  path: string;
-  old_path?: string;
-  status: DiffFileStatus;
-  revision_id: string;
-  is_binary?: boolean;
-  hunks: readonly ChangedCodeHunkInput[];
-}
-
-export interface ChangedCodeHunk {
-  hunk_id: string;
-  path: string;
-  old_path?: string;
-  status: DiffFileStatus;
-  revision_id: string;
-  old_range: DiffLineRange | null;
-  new_range: DiffLineRange | null;
-  added_content: string;
-  removed_content: string;
-  is_binary: boolean;
-  content_truncated: boolean;
-  evidence_id?: string;
-  missing_evidence_reason?: string;
-}
-
-export interface ChangedCodeFile {
-  path: string;
-  old_path?: string;
-  status: DiffFileStatus;
-  revision_id: string;
-  is_binary: boolean;
-  excluded_reason?: string;
-  hunks: readonly ChangedCodeHunk[];
-}
-
-export interface BehaviorImpactSignal {
-  signal_id: string;
-  category: ImpactCategory;
-  summary: string;
-  source: SignalSource;
-  hunk_id: string;
-  evidence_status: EvidenceStatus;
-  evidence_id?: string;
-  missing_evidence_reason?: string;
-  confidence: number;
-}
-
-export interface DiffExclusion {
-  path: string;
-  old_path?: string;
-  status: DiffFileStatus;
-  reason: string;
-}
-
-export type DiffTruncationReason = 'max_files' | 'max_hunks' | 'max_chunk_chars' | 'max_total_chars' | 'max_signals';
-
-export interface DiffTruncationReport {
-  truncated: boolean;
-  omitted_files: number;
-  omitted_hunks: number;
-  reasons: readonly DiffTruncationReason[];
-}
+export type ChangedCodeFileInput = DeepReadonly<QaDiffFileInput>;
+export type ChangedCodeHunk = QaDiffHunk;
+export type ChangedCodeFile = QaDiffFile;
+export type BehaviorImpactSignal = QaBehaviorImpactSignal;
+export type DiffExclusion = QaDiffExclusion;
+export type DiffTruncationReason = QaDiffTruncationReason;
+export type DiffTruncationReport = DeepReadonly<QaDiffTruncationReport>;
 
 export interface LanguageParserImpact {
   category: ImpactCategory;
@@ -106,14 +64,7 @@ export interface DiffChunkLimits {
   max_signals: number;
 }
 
-export interface ChangedCodeAnalysis {
-  files: readonly ChangedCodeFile[];
-  evidence_chunks: readonly EvidenceChunk[];
-  signals: readonly BehaviorImpactSignal[];
-  exclusions: readonly DiffExclusion[];
-  warnings: readonly string[];
-  truncation: DiffTruncationReport;
-}
+export type ChangedCodeAnalysis = DeepReadonly<QaChangedCodeAnalysis>;
 
 export interface ChangedCodeOptions {
   limits?: Partial<DiffChunkLimits>;
@@ -138,8 +89,8 @@ const defaultLimits: DiffChunkLimits = {
   max_signals: 5_000,
 };
 
-const validStatuses = new Set<DiffFileStatus>(['added', 'modified', 'deleted', 'renamed', 'copied', 'type_changed']);
-const validCategories = new Set<ImpactCategory>(['ui', 'api', 'auth', 'validation', 'persistence', 'tests', 'config', 'security', 'unknown']);
+const validStatuses = new Set<DiffFileStatus>(QaDiffFileStatusSchema.options);
+const validCategories = new Set<ImpactCategory>(QaDiffImpactCategorySchema.options);
 const maxInputTextChars = 1_000_000;
 
 /**
@@ -187,7 +138,13 @@ export function analyzeChangedCode(
       const rawParts = extractContent(inputHunk);
       const isBinary = file.is_binary === true;
       const excluded = Boolean(exclusionReason);
-      const contentAvailable = !isBinary && !excluded && rawParts.evidenceText.length > 0;
+      const inputMissingCode = inputHunk.missing_evidence_code ?? file.missing_evidence_code;
+      const inputMissingReason = inputHunk.missing_evidence_reason ?? file.missing_evidence_reason;
+      const contentAvailable = !isBinary && !excluded && !inputMissingCode && rawParts.evidenceText.length > 0;
+      const providerContentTruncated = inputHunk.content_truncated === true || file.content_truncated === true;
+      const providerTruncationReasons = [...(file.truncation_reasons ?? []), ...(inputHunk.truncation_reasons ?? [])];
+      providerTruncationReasons.forEach(reason => reasons.add(reason));
+      if (providerContentTruncated && providerTruncationReasons.length === 0) reasons.add('provider_content_limit');
       const hunk: ChangedCodeHunk = {
         hunk_id: hunkId,
         path: file.path,
@@ -199,22 +156,24 @@ export function analyzeChangedCode(
         added_content: boundedText(rawParts.added, limits.max_chunk_chars),
         removed_content: boundedText(rawParts.removed, limits.max_chunk_chars),
         is_binary: isBinary,
-        content_truncated: rawParts.truncated,
+        content_truncated: rawParts.truncated || providerContentTruncated,
       };
 
       if (rawParts.truncated) reasons.add('max_chunk_chars');
 
-      const missingReason = excluded
-        ? `explicitly_excluded:${exclusionReason}`
+      const missingCode = excluded
+        ? 'explicitly_excluded'
         : isBinary
           ? 'binary_file'
-          : !contentAvailable
-            ? 'patch_unavailable'
-            : remainingChars <= 0
-              ? 'diff_budget_exceeded'
-              : undefined;
+          : inputMissingCode ?? (!contentAvailable ? 'patch_unavailable' : remainingChars <= 0 ? 'diff_budget_exceeded' : undefined);
+      const missingReason = excluded
+        ? `explicitly_excluded:${exclusionReason}`
+        : inputMissingCode
+          ? inputMissingReason ?? inputMissingCode
+          : missingCode;
 
       if (missingReason) {
+        hunk.missing_evidence_code = missingCode ?? getMissingEvidenceCode(missingReason);
         hunk.missing_evidence_reason = missingReason;
         if (missingReason === 'diff_budget_exceeded') reasons.add('max_total_chars');
       } else {
@@ -223,7 +182,7 @@ export function analyzeChangedCode(
         hunk.content_truncated ||= evidenceText.length < rawParts.evidenceText.length;
         if (hunk.content_truncated) reasons.add('max_total_chars');
         remainingChars -= evidenceText.length;
-        const sourceRef = makeSourceRef(hunk, file.path);
+        const sourceRef = makeSourceRef(hunk);
         const evidence: EvidenceChunk = {
           evidence_id: makeId('evidence', hunk.hunk_id),
           source_ref: sourceRef,
@@ -240,7 +199,7 @@ export function analyzeChangedCode(
       }
 
       normalizedHunks.push(hunk);
-      appendSignals(signals, classifyHunk(file, hunk, rawParts.evidenceText, options.parser_hooks, warnings), limits.max_signals, reasons);
+      appendSignals(signals, classifyHunk(file, hunk, rawParts.evidenceText, options.parser_hooks, warnings, reasons), limits.max_signals, reasons);
     }
 
     normalizedFiles.push({
@@ -248,6 +207,7 @@ export function analyzeChangedCode(
       old_path: file.old_path,
       status: file.status,
       revision_id: file.revision_id,
+      source_ref: file.source_ref,
       is_binary: file.is_binary === true,
       excluded_reason: exclusionReason,
       hunks: normalizedHunks,
@@ -256,6 +216,7 @@ export function analyzeChangedCode(
 
   if (omittedHunks > 0) reasons.add('max_hunks');
   return {
+    contract_version: 1,
     files: normalizedFiles,
     evidence_chunks: evidenceChunks,
     signals,
@@ -284,9 +245,21 @@ function validateFileInput(file: ChangedCodeFileInput): void {
   validateText(file.revision_id, 'revision_id', 256);
   if (!validStatuses.has(file.status)) throw new ChangedCodeInputError(`Unsupported diff status: ${String(file.status)}`);
   if (file.is_binary !== undefined && typeof file.is_binary !== 'boolean') throw new ChangedCodeInputError('is_binary must be a boolean');
+  if (file.content_truncated !== undefined && typeof file.content_truncated !== 'boolean') throw new ChangedCodeInputError('content_truncated must be a boolean');
+  validateMissingEvidence(file.missing_evidence_code, file.missing_evidence_reason);
+  validateTruncationReasons(file.truncation_reasons);
+  if (file.source_ref !== undefined) {
+    const sourceRef = SourceRefSchema.safeParse(file.source_ref);
+    if (!sourceRef.success || sourceRef.data.source_type !== 'implementation' || sourceRef.data.revision !== file.revision_id) {
+      throw new ChangedCodeInputError('source_ref must identify the same implementation revision as the changed file');
+    }
+  }
   for (const hunk of file.hunks) {
     validateRange(hunk.old_range, 'old_range');
     validateRange(hunk.new_range, 'new_range');
+    if (hunk.content_truncated !== undefined && typeof hunk.content_truncated !== 'boolean') throw new ChangedCodeInputError('hunk content_truncated must be a boolean');
+    validateMissingEvidence(hunk.missing_evidence_code, hunk.missing_evidence_reason);
+    validateTruncationReasons(hunk.truncation_reasons);
     for (const [name, value] of Object.entries({
       hunk_header: hunk.hunk_header,
       added_content: hunk.added_content,
@@ -295,6 +268,18 @@ function validateFileInput(file: ChangedCodeFileInput): void {
     })) {
       if (value !== undefined) validateText(value, name, maxInputTextChars);
     }
+  }
+}
+
+function validateMissingEvidence(code: string | undefined, reason: string | undefined): void {
+  if ((code === undefined) !== (reason === undefined)) throw new ChangedCodeInputError('Missing-evidence details must accompany a missing-evidence code');
+  if (reason !== undefined) validateText(reason, 'missing_evidence_reason', 1_024);
+}
+
+function validateTruncationReasons(reasons: readonly string[] | undefined): void {
+  if (reasons === undefined) return;
+  if (reasons.length > 20 || new Set(reasons).size !== reasons.length || reasons.some(reason => !QaDiffTruncationReasonSchema.options.includes(reason as DiffTruncationReason))) {
+    throw new ChangedCodeInputError('truncation_reasons must contain at most 20 unique supported reasons');
   }
 }
 
@@ -352,6 +337,7 @@ function classifyHunk(
   evidenceText: string,
   parserHooks: readonly LanguageParserHook[] | undefined,
   warnings: string[],
+  truncationReasons: Set<DiffTruncationReason>,
 ): BehaviorImpactSignal[] {
   const classifications = new Map<ImpactCategory, {source: SignalSource; summary?: string; confidence: number}>();
   for (const category of classifyPath(file.path, file.old_path, evidenceText)) {
@@ -363,24 +349,24 @@ function classifyHunk(
     try {
       supported = parser.supports(file.path);
     } catch {
-      warnings.push(`Language parser ${parser.name} failed to select ${file.path}`);
+      appendWarning(warnings, `Language parser ${parser.name} failed to select ${file.path}`, truncationReasons);
       continue;
     }
     if (!supported) continue;
     try {
       for (const impact of parser.analyze({file, hunk, content: evidenceText})) {
         if (!validCategories.has(impact.category)) {
-          warnings.push(`Language parser ${parser.name} returned an unknown category for ${file.path}`);
+          appendWarning(warnings, `Language parser ${parser.name} returned an unknown category for ${file.path}`, truncationReasons);
           continue;
         }
         classifications.set(impact.category, {
           source: 'language_parser',
-          summary: impact.summary,
+          summary: impact.summary ? boundedText(impact.summary, 500) : undefined,
           confidence: clampConfidence(impact.confidence ?? 0.9),
         });
       }
     } catch {
-      warnings.push(`Language parser ${parser.name} failed while inspecting ${file.path}`);
+      appendWarning(warnings, `Language parser ${parser.name} failed while inspecting ${file.path}`, truncationReasons);
     }
   }
 
@@ -392,15 +378,27 @@ function classifyHunk(
     return {
       signal_id: signalId,
       category,
-      summary: classification.summary ?? `Changed code may affect ${category} behavior; classification is advisory only.`,
+      summary: classification.summary || `Changed code may affect ${category} behavior; classification is advisory only.`,
       source: classification.source,
       hunk_id: hunk.hunk_id,
+      advisory: true,
       evidence_status: signalEvidenceStatus,
       evidence_id: hunk.evidence_id,
+      missing_evidence_code: signalEvidenceStatus === 'missing'
+        ? hunk.missing_evidence_code ?? getMissingEvidenceCode(missingReason ?? 'patch_unavailable')
+        : undefined,
       missing_evidence_reason: missingReason,
       confidence: classification.confidence,
     };
   });
+}
+
+function appendWarning(target: string[], warning: string, reasons: Set<DiffTruncationReason>): void {
+  if (target.length >= 5_000) {
+    reasons.add('max_warnings');
+    return;
+  }
+  target.push(boundedText(warning, 500));
 }
 
 function classifyPath(path: string, oldPath: string | undefined, content: string): ImpactCategory[] {
@@ -431,18 +429,19 @@ function appendSignals(
   if (candidates.length > Math.max(0, remaining)) reasons.add('max_signals');
 }
 
-function makeSourceRef(hunk: ChangedCodeHunk, path: string): SourceRef {
-  const range = `${formatRange(hunk.old_range)}:${formatRange(hunk.new_range)}`;
+function makeSourceRef(hunk: ChangedCodeHunk): SourceRef {
   return {
     source_id: makeId('diff-source', hunk.hunk_id),
     source_type: 'observed_evidence',
     revision: hunk.revision_id,
-    locator: `diff:${path}:${range}:${hunk.hunk_id}`.slice(0, 2048),
   };
 }
 
-function formatRange(range: DiffLineRange | null): string {
-  return range ? `${range.start},${range.count}` : 'none';
+function getMissingEvidenceCode(reason: string): QaDiffMissingEvidenceCode {
+  if (reason.startsWith('explicitly_excluded:')) return 'explicitly_excluded';
+  if (reason === 'binary_file') return 'binary_file';
+  if (reason === 'diff_budget_exceeded') return 'diff_budget_exceeded';
+  return 'patch_unavailable';
 }
 
 function makeId(prefix: string, value: string): string {

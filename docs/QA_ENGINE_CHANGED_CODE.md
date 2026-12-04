@@ -6,4 +6,6 @@ The module does not call Git, load repository files, execute changed code, regis
 
 Signals are informational. They identify possible UI, API, auth, validation, persistence, test, config, security, or unknown impact and always point to a hunk. Signals with unavailable evidence retain the hunk ID and an explicit reason such as `binary_file`, `patch_unavailable`, `diff_budget_exceeded`, or `explicitly_excluded:<reason>`. They do not create expected behavior, requirements, scenarios, or execution decisions.
 
-The output reuses the existing QA-01 `EvidenceChunk` shape without changing QA-01 contracts. The structured hunk and signal fields needed by downstream adapters are tracked separately in the follow-up contract ticket because they do not fit the current v1 wire shapes.
+QA-10's exported file, hunk, impact-signal, and truncation types use the shared structured changed-code schemas. Its result carries `contract_version: 1` and can be validated with `QaChangedCodeAnalysisSchema`. QA-01 `EvidenceChunk` remains unchanged; paths, statuses, revisions, ranges, and hunk IDs live on their structured records, not in `SourceRef.locator`.
+
+`QaChangedCodePort` is an optional dependency-injected seam on `QaEngineProviders`. It requests a versioned, project-scoped provider result from implementation source refs. The port is not wired to GitHub or Azure DevOps here, and no downstream retrieval behavior is added. Existing pull-request providers can adopt the handoff in their assigned integration work.
