@@ -17,6 +17,19 @@ import { reconcile } from '../knowledge/reconcile.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules } from '../security/coordination.js';
+import {
+  McpQaCancelRequestSchema, McpQaCancelResponseSchema,
+  McpQaErrorSchema,
+  ExecutionReferenceSchema,
+  McpQaExecutionRecordRequestSchema, McpQaExecutionRecordResponseSchema,
+  McpQaExecutionStartRequestSchema, McpQaExecutionStartResponseSchema,
+  McpQaResultRequestSchema, McpQaResultResponseSchema,
+  McpQaReviewRequestSchema, McpQaReviewResponseSchema,
+  McpQaStartRequestSchema, McpQaStartResponseSchema,
+  McpQaStatusRequestSchema, McpQaStatusResponseSchema,
+  type QaProjectIdentity,
+} from '../qa/contracts/index.js';
+import { QaMcpError, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
 
 export function originAllowed(origin: string | undefined, tokenMode: boolean, port: number): boolean {
   if (!origin) return true;
@@ -49,7 +62,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>};
 export async function serve(config: Config, store: Store, browser: BrowserController, options: ServeOptions = {}) {
   const sharedBrowser=browser;
   const token = !options.stdio && config.server.auth.mode === 'token' ? process.env[config.server.auth.token_env] : undefined;
@@ -122,18 +135,31 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         if (schema !== CallToolRequestSchema || !result?.isError || result.structuredContent) return result;
         const text = result.content?.find((item: any) => item.type === 'text')?.text ?? 'Invalid tool input';
         if (!/input validation error/i.test(text)) return result;
-        const envelope = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code: 'invalid_input', message: text }, state_revision: session.sessionBrowser?.revision??0 };
+        const qaTool = typeof request?.params?.name === 'string' && request.params.name.startsWith('qa_');
+        const envelope = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code: qaTool ? 'invalid_request' : 'invalid_input', message: qaTool ? 'QA tool arguments are invalid.' : text }, state_revision: session.sessionBrowser?.revision??0 };
         return { ...result, isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }] };
       });
-     const invokeTool = (fn: (args: any) => unknown | Promise<unknown>, memorySearch=false) => (args: any) => {
+     const invokeTool = (fn: (args: any) => unknown | Promise<unknown>, memorySearch=false, responseLimit?:()=>number, qaOperation=false) => (args: any) => {
        const execute=async()=>{
         activeToolCalls++;
         let result: any;
-         try { const value:any=await fn(args);result={ok:true,project_id:session.selectedProject?.config.project.id??null,session_id:session.id,...(value&&Array.isArray(value.data)&&value.pagination?{data:value.data,pagination:value.pagination}:{data:value}),state_revision:session.sessionBrowser?.revision??0}; }
+         try {
+           const value:any=await fn(args);
+           result={ok:true,project_id:session.selectedProject?.config.project.id??null,session_id:session.id,...(value&&Array.isArray(value.data)&&value.pagination?{data:value.data,pagination:value.pagination}:{data:value}),state_revision:session.sessionBrowser?.revision??0};
+           if(responseLimit){
+             const wrapped={structuredContent:result,content:[{type:'text' as const,text:JSON.stringify(result)}]};
+             if(Buffer.byteLength(JSON.stringify(wrapped),'utf8')>responseLimit())throw new QaMcpError('capacity_exceeded','QA response exceeds the configured serialized-size limit.');
+           }
+         }
         catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-           const code = error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal';
-          result = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code, message, ...(error instanceof CoordinationConflictError?error.conflict:{}) }, state_revision: session.sessionBrowser?.revision??0 };
+          const qaError = error instanceof QaMcpError ? error : undefined;
+          const code = qaOperation && !qaError ? 'internal_error' : qaError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
+          const safeMessage = qaOperation && !qaError ? 'QA operation failed.' : qaError?.message ?? message;
+          const errorContent = qaOperation
+            ? McpQaErrorSchema.parse({ code, message: safeMessage, ...(qaError?.retryable === undefined ? {} : { retryable: qaError.retryable }) })
+            : { code, message: safeMessage, ...(error instanceof CoordinationConflictError?error.conflict:{}) };
+          result = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: errorContent, state_revision: session.sessionBrowser?.revision??0 };
            return { isError: true, structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } finally {
           activeToolCalls--;
@@ -144,7 +170,86 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
        return multiProject?enqueueSession(session,execute):execute();
        };
       const tool = (name: string, description: string, schema: any, fn: (args: any) => unknown | Promise<unknown>) => mcp.tool(name, description, schema, invokeTool(fn,name==='memory_search'));
-     const strictTool = (name: string, description: string, schema: z.ZodTypeAny, fn: (args: any) => unknown | Promise<unknown>) => mcp.registerTool(name, { description, inputSchema: schema instanceof z.ZodObject ? schema.strict() : schema }, invokeTool(fn));
+      const strictTool = (name: string, description: string, schema: z.ZodTypeAny, fn: (args: any) => unknown | Promise<unknown>, responseLimit?:()=>number, qaOperation=false) => mcp.registerTool(name, { description, inputSchema: schema instanceof z.ZodObject ? schema.strict() : schema }, invokeTool(fn,false,responseLimit,qaOperation));
+      const qaProjectsEnabled=projects.some(project=>project.config.qa?.enabled===true);
+      function qaError(code:import('../qa/contracts/index.js').McpQaError['code'],message:string):never { throw new QaMcpError(code,message); }
+      const requireQaProject=():ServeProject=>{
+        const project=session.selectedProject;
+        if(!project)qaError('project_selection_required','Select a project before using QA tools.');
+        if(!project.config.qa?.enabled)qaError('qa_disabled','QA is not enabled for the selected project.');
+        return project;
+      };
+      const qaIdentity=(project:ServeProject):QaProjectIdentity=>({project_id:project.config.project.id,environment_id:project.store.memoryEnvironment});
+      const requireQaPort=(project:ServeProject):QaMcpWorkflowPort=>{
+        const port=options.qaWorkflowProvider?.(project);
+        if(!port)qaError('provider_unavailable','QA workflow providers are not wired for this project.');
+        return port;
+      };
+      const qaHostAuthorization=async(project:ServeProject,runId:string,action:'review'|'evidence_read')=>{
+        if(!options.qaHostAuthorization)return undefined;
+        try{return await options.qaHostAuthorization({project:qaIdentity(project),session_id:session.id,run_id:runId,action});}
+        catch{qaError('unauthorized','Trusted host authorization is unavailable.');}
+      };
+      const qaContext=(project:ServeProject,host_authorization?:import('../qa/mcp.js').QaMcpHostAuthorization):QaMcpOperationContext=>({
+        session_id:session.id,
+        max_response_bytes:project.config.qa!.limits.max_result_page_bytes,
+        max_page_size:Math.min(25,project.config.qa!.limits.max_result_page_size),
+        ...(host_authorization?{host_authorization}:{}),
+      });
+      const qaResponse=<T extends {project:QaProjectIdentity;run_id?:string}>(schema:z.ZodType<T>,value:unknown,project:ServeProject,runId?:string):T=>{
+        let result:T|undefined;
+        try{result=schema.parse(value);}
+        catch{throw new QaMcpError('internal_error','QA provider returned an invalid response.');}
+        if(!result)throw new QaMcpError('internal_error','QA provider returned an invalid response.');
+        const expected=qaIdentity(project);
+        if(result.project.project_id!==expected.project_id||result.project.environment_id!==expected.environment_id)qaError('environment_mismatch','QA provider response belongs to a different project or environment.');
+        if(runId&&result.run_id!==runId)qaError('internal_error','QA provider response referenced a different run.');
+        return result;
+      };
+      const qaPageLimit=(project:ServeProject,requested:number|undefined)=>Math.min(requested??10,25,project.config.qa!.limits.max_result_page_size);
+      const qaByteLimit=(project:ServeProject)=>()=>project.config.qa!.limits.max_result_page_bytes;
+      const qaStartToolSchema=z.object({issue_key:z.string().min(1).max(25).refine(value=>value===value.trim()&&/^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),'Expected a Jira issue key in PROJECT-123 form'),request_id:z.string().min(1).max(256).optional()}).strict();
+      if(qaProjectsEnabled){
+        strictTool('qa_start','Start an asynchronous QA draft for one exact Jira issue key. Repeating a supplied request_id is idempotent.',qaStartToolSchema,async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
+          const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,issue_key:a.issue_key,...(a.request_id?{request_id:a.request_id}:{})});
+          return qaResponse(McpQaStartResponseSchema,await port.start(request,qaContext(project)),project);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_status','Read the current QA stage, lifecycle, counts and blockers without advancing or restarting the run.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaStatusRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id});
+          return qaResponse(McpQaStatusResponseSchema,await port.status(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_result','Read the compact QA summary or a bounded scenario, evidence, or approved execution-handoff page. Evidence pages require trusted-host authorization.',z.object({run_id:z.string().min(1).max(128),section:z.enum(['summary','scenarios','evidence','execution_handoff']).optional(),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),section=a.section??'summary';
+          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,'evidence_read'):undefined;
+          if(section==='evidence'&&!auth?.evidence_read_authorized)qaError('unauthorized','Evidence excerpts require explicit user authorization from the trusted host.');
+          const request=McpQaResultRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,section,limit:qaPageLimit(project,a.limit),...(a.cursor?{cursor:a.cursor}:{})});
+          return qaResponse(McpQaResultResponseSchema,await port.result(request,qaContext(project,auth)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_cancel','Cancel generation/revision or request a cooperative stop for active QA execution.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaCancelRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,idempotency_key:`qa-cancel:${a.run_id}`});
+          return qaResponse(McpQaCancelResponseSchema,await port.cancel(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_review','Submit an explicit review decision bound to the exact scenario-set revision. Review authorization comes from the trusted host, not tool arguments.',z.object({run_id:z.string().min(1).max(128),revision:z.string().min(1).max(256),decision:z.enum(['approve_and_execute','request_changes','reject']),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100).optional(),feedback:z.array(z.object({scenario_id:z.string().min(1).max(128),requirement_id:z.string().min(1).max(128).optional(),comment:z.string().min(1).max(2000)}).strict()).max(100).optional(),request_id:z.string().min(1).max(256)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaReviewRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,revision:a.revision,decision:a.decision,...(a.scenario_ids?{scenario_ids:a.scenario_ids}:{}),...(a.feedback?{feedback:a.feedback}:{}),request_id:a.request_id});
+          const auth=await qaHostAuthorization(project,a.run_id,'review');
+          if(!auth)qaError('unauthorized','Review requires explicit authorization from the trusted host.');
+          if(!auth.review_authorized)qaError('unauthorized','Review requires explicit authorization from the trusted host.');
+          const executionAuthorization=auth.execution_authorization;
+          if(a.decision==='approve_and_execute'&&(!executionAuthorization||executionAuthorization.source!=='authenticated_host'||executionAuthorization.explicit_human_approval!==true))qaError('unauthorized','Approval requires a trusted-host attestation of explicit human approval.');
+          return qaResponse(McpQaReviewResponseSchema,await port.review(request,qaContext(project,auth)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_execution_start','Atomically claim the approved QA manifest and return a bounded scenario handoff. This does not launch a browser.',z.object({run_id:z.string().min(1).max(128),revision:z.string().min(1).max(256),request_id:z.string().min(1).max(256)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaExecutionStartRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,revision:a.revision,request_id:a.request_id,limit:qaPageLimit(project,undefined)});
+          return qaResponse(McpQaExecutionStartResponseSchema,await port.executionStart(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_execution_record','Record one validated per-scenario execution outcome and its same-project evidence references.',z.object({run_id:z.string().min(1).max(128),execution_id:z.string().min(1).max(128),scenario_id:z.string().min(1).max(128),outcome:z.enum(['passed','failed','blocked','not_run']),evidence_refs:z.array(ExecutionReferenceSchema).max(100).optional(),reason:z.string().max(2000).optional(),request_id:z.string().min(1).max(256)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
+          if(a.evidence_refs?.some((reference:z.infer<typeof ExecutionReferenceSchema>)=>reference.project.project_id!==identity.project_id||reference.project.environment_id!==identity.environment_id))qaError('environment_mismatch','Execution evidence belongs to a different project or environment.');
+          const request=McpQaExecutionRecordRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,execution_id:a.execution_id,scenario_id:a.scenario_id,outcome:a.outcome,...(a.evidence_refs?{evidence_refs:a.evidence_refs}:{}),...(a.reason!==undefined?{reason:a.reason}:{}),request_id:a.request_id});
+          return qaResponse(McpQaExecutionRecordResponseSchema,await port.executionRecord(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+      }
        if(multiProject){
          tool('project_list','List the projects hosted by this UMB instance',{},()=>projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name})));
          tool('project_select','Select a project and create an isolated browser context for this MCP session',{project_id:z.string().min(1).max(120)},a=>selectProject(a.project_id));
