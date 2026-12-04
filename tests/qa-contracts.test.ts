@@ -97,6 +97,22 @@ test('published QA v1 fixtures exercise every exported wire schema',()=>{
   }
 });
 
+test('scenario detail pages carry a revision and full same-project scenarios while legacy result shapes remain valid',()=>{
+  const base=qaContractFixtures.McpQaResultResponseSchema.valid as any;
+  assert.equal(McpQaResultResponseSchema.safeParse(base).success,true,'existing compact summary response remains unchanged');
+  assert.equal(McpQaResultRequestSchema.safeParse({contract_version:1,project:qaContractFixtures.QaProjectIdentitySchema.valid,run_id:'qa-run-1',section:'scenarios',limit:1}).success,true,'existing scenario-summary requests remain valid');
+  assert.equal(McpQaResultRequestSchema.safeParse({contract_version:1,project:qaContractFixtures.QaProjectIdentitySchema.valid,run_id:'qa-run-1',section:'scenario_details',limit:25}).success,true);
+
+  const scenario=qaContractFixtures.ScenarioSchema.valid as Scenario;
+  const page={...base,section:'scenario_details',scenario_set_revision:'set:7',scenario_details:[scenario],next_cursor:'opaque-next'};
+  assert.equal(McpQaResultResponseSchema.safeParse(page).success,true);
+  assert.equal(McpQaResultResponseSchema.safeParse({...page,scenario_set_revision:undefined}).success,false,'details without the current scenario-set revision fail closed');
+  assert.equal(McpQaResultResponseSchema.safeParse({...page,scenario_details:[]}).success,false,'empty detail pages are not accepted');
+  assert.equal(McpQaResultResponseSchema.safeParse({...page,scenario_details:[{...scenario,project:{...scenario.project,environment_id:'production'}}]}).success,false,'cross-environment scenarios are rejected');
+  assert.equal(McpQaResultResponseSchema.safeParse({...page,scenarios:[{scenario_id:scenario.scenario_id,revision:scenario.revision,title:scenario.title,summary:'duplicate representation',confidence:scenario.confidence}]}).success,false,'a detail page cannot mix summary and full scenario records');
+  assert.equal(McpQaResultResponseSchema.safeParse({...page,scenario_details:Array.from({length:26},(_,index)=>({...scenario,scenario_id:`scenario-${index}`}))}).success,false,'pages stay within the 25-item maximum');
+});
+
 test('source refs preserve stable identity, immutable revision, and all four source categories',()=>{
   for(const source_type of ['requirement','implementation','documentation','observed_evidence']){
     assert.equal(SourceRefSchema.safeParse({source_id:'source-1',source_type,revision:'immutable:42'}).success,true);

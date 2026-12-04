@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, symlink, lstat, readdir, rm, rename, realpath } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { CODEX_SKILL, agentDoctor, codexDoctor, installAgentSkill, installCodexSkill, inspectAgentSkill, inspectCodexSkill, uninstallAgentSkill, uninstallCodexSkill } from '../src/agent/codex.js';
+import { CODEX_SKILL, QA_WORKFLOW_SKILL, agentDoctor, codexDoctor, installAgentSkill, installCodexSkill, inspectAgentSkill, inspectCodexSkill, uninstallAgentSkill, uninstallCodexSkill } from '../src/agent/codex.js';
 
 async function fixture(fn: (cwd: string, home: string) => Promise<void>): Promise<void> {
   const base = await mkdtemp(path.join(await realpath(os.tmpdir()), 'umb-agent-'));
@@ -45,6 +45,54 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
   for(const required of ['qa_start({ issue_key, environment_id, idempotency_key, requested_at })','qa_status({ run_id, environment_id })','qa_result','qa_scenario_page','qa_review','qa_export','qa_report','No browser action is allowed before approval']) assert.ok(CODEX_SKILL.includes(required),required);
   assert.match(CODEX_SKILL, /^---\nname: umb-ui-testing\ndescription: .+\n---/);
 });
+
+test('QA workflow skill defines bounded MCP flow, revision-bound approval, and same-host runner handoff',()=>{
+  assert.match(QA_WORKFLOW_SKILL,/^---\nname: umb-qa-workflow\ndescription: .+\n---/);
+  for(const required of [
+    'explicitly supplied Jira issue','one uppercase Jira key','project_list','project_select','qa_start({ issue_key, request_id })',
+    'at most five more times','waiting 1, 2, 4, 8, and 15 seconds','scenario_details','scenario_set_revision',
+    'complete proposed scenarios (including BDD steps)','vague response such as “looks good”','decision: \'approve_and_execute\'',
+    'decision: \'request_changes\'','decision: \'reject\'','qa_execution_start','umb-ui-testing','same host session',
+    'If the skill is unavailable, request `qa_cancel({ run_id })`','report blocked','qa_execution_record','actual validated evidence references','Do not publish Jira comments',
+  ]) assert.ok(QA_WORKFLOW_SKILL.includes(required),required);
+  for(const forbidden of ['jira_get_issue','github_pull_request_get','generate_scenarios_locally']) assert.equal(QA_WORKFLOW_SKILL.includes(forbidden),false,`${forbidden} is not an allowed fallback`);
+});
+
+test('QA workflow skill installs independently at every runtime and scope while the old default remains byte-for-byte unchanged',async()=>fixture(async(cwd,home)=>{
+  const runtimes=['codex','copilot'] as const;const scopes=['project','user'] as const;
+  const rootFor=(scope:'project'|'user')=>scope==='project'?cwd:home;
+  for(const runtime of runtimes)for(const scope of scopes){
+    const root=rootFor(scope);
+    const oldTarget=path.join(root,runtime==='codex'?'.agents/skills/umb-ui-testing/SKILL.md':scope==='project'?'.github/skills/umb-ui-testing/SKILL.md':'.copilot/skills/umb-ui-testing/SKILL.md');
+    const qaTarget=path.join(root,runtime==='codex'?'.agents/skills/umb-qa-workflow/SKILL.md':scope==='project'?'.github/skills/umb-qa-workflow/SKILL.md':'.copilot/skills/umb-qa-workflow/SKILL.md');
+    await installAgentSkill({runtime,scope,cwd,home});
+    assert.equal(await readFile(oldTarget,'utf8'),CODEX_SKILL);
+    await installAgentSkill({runtime,scope,skill:'umb-qa-workflow',cwd,home,dryRun:true});
+    await assert.rejects(readFile(qaTarget));
+    await installAgentSkill({runtime,scope,skill:'umb-qa-workflow',cwd,home});
+    assert.equal(await readFile(qaTarget,'utf8'),QA_WORKFLOW_SKILL);
+    assert.equal((await inspectAgentSkill(runtime,scope,{cwd,home,skill:'umb-qa-workflow'})).status,'installed');
+    const diagnosis=await agentDoctor(runtime,scope,{cwd,home,skill:'umb-qa-workflow'});
+    assert.equal(diagnosis.checks.find(check=>check.id===`${runtime}.skill.umb-qa-workflow.${scope}`)?.status,'ok');
+    assert.match(await uninstallAgentSkill({runtime,scope,skill:'umb-qa-workflow',cwd,home,dryRun:true}),/Would uninstall/);
+    assert.equal(await readFile(qaTarget,'utf8'),QA_WORKFLOW_SKILL);
+    await uninstallAgentSkill({runtime,scope,skill:'umb-qa-workflow',cwd,home});
+    assert.equal((await inspectAgentSkill(runtime,scope,{cwd,home,skill:'umb-qa-workflow'})).status,'absent');
+    assert.equal(await readFile(oldTarget,'utf8'),CODEX_SKILL);
+  }
+}));
+
+test('QA workflow force install preserves conflicts and safe uninstall rejects edits',async()=>fixture(async(cwd,home)=>{
+  const target=path.join(cwd,'.agents/skills/umb-qa-workflow/SKILL.md');await mkdir(path.dirname(target),{recursive:true});
+  const original=Buffer.from('user-owned skill content');await writeFile(target,original);
+  await assert.rejects(installAgentSkill({runtime:'codex',scope:'project',skill:'umb-qa-workflow',cwd,home}),/different file/);
+  await installAgentSkill({runtime:'codex',scope:'project',skill:'umb-qa-workflow',cwd,home,force:true});
+  const backup=(await readdir(path.dirname(target))).find(name=>name.startsWith('SKILL.md.backup-'));
+  assert.ok(backup);assert.deepEqual(await readFile(path.join(path.dirname(target),backup!)),original);
+  await writeFile(target,`${QA_WORKFLOW_SKILL}\nlocal edit`);
+  await assert.rejects(uninstallAgentSkill({runtime:'codex',scope:'project',skill:'umb-qa-workflow',cwd,home}),/was changed/);
+  assert.match(await readFile(target,'utf8'),/local edit/);
+}));
 
 test('project and user locations stay separate; install is idempotent and dry run is inert', async () => fixture(async (cwd, home) => {
   const cfg = path.join(home, '.codex', 'config.toml'); await mkdir(path.dirname(cfg)); await writeFile(cfg, 'mcp_servers = "unchanged"\n');

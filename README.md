@@ -222,12 +222,18 @@ umb agent install --runtime codex --scope project
 umb agent install --runtime codex --scope user
 umb agent install --runtime copilot --scope project
 umb agent install --runtime copilot --scope user
+# Optional QA Engine workflow skill, installable alongside the UI testing skill
+umb agent install --runtime codex --scope project --skill umb-qa-workflow
+umb agent list --skill umb-qa-workflow
+umb agent doctor --runtime codex --skill umb-qa-workflow
 umb agent list
 umb agent doctor --runtime codex
 umb agent doctor --runtime copilot
 ```
 
-Codex paths are `<project>/.agents/skills/umb-ui-testing/SKILL.md` and `~/.agents/skills/umb-ui-testing/SKILL.md`. Copilot CLI and VS Code Copilot share `<project>/.github/skills/umb-ui-testing/SKILL.md` and `~/.copilot/skills/umb-ui-testing/SKILL.md`. The installer only installs the skill; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up those MCP servers separately in your client. `agent doctor` validates local installation/runtime diagnostics, not host recognition. In the implementation environment, Copilot CLI was absent and VS Code 1.133.0 was present without the Copilot extension; Copilot host recognition was not tested, and the minimum Copilot CLI version is undocumented.
+Omitting `--skill` keeps managing the existing `umb-ui-testing` skill. Use `--skill umb-qa-workflow` with install/list/doctor/uninstall to select the QA workflow skill explicitly. Codex paths are `<project>/.agents/skills/<skill>/SKILL.md` and `~/.agents/skills/<skill>/SKILL.md`. Copilot CLI and VS Code Copilot share `<project>/.github/skills/<skill>/SKILL.md` and `~/.copilot/skills/<skill>/SKILL.md`. Install `umb-qa-workflow` separately from `umb-ui-testing`; the QA skill loads the existing UI testing skill only after a reviewed execution handoff.
+
+The installer only installs skill files; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up UMB MCP and any separate Jira MCP in the host yourself. For QA, configure the project's `qa` section, provider allowlist, repository mapping, safe test environment, and provider credentials as described in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md) and [CLI reference](docs/CLI_CONFIG_MCP_REFERENCE.md). `agent doctor` checks local installation/runtime diagnostics, not host recognition. For a real-host smoke, start a fresh Codex or Copilot session, explicitly invoke `umb-qa-workflow` with a synthetic ticket key, verify project selection and the bounded QA tool sequence, then verify that the already-installed `umb-ui-testing` instructions load after an approved claim. Copilot offers `/skills get umb-qa-workflow` and `/umb-qa-workflow`; Codex can explicitly reference the skill with `$umb-qa-workflow`. Fixture transcripts do not prove host recognition; report recognition only after observing it in each host.
 
 ## Memory, YAML seeds, and spaCy
 

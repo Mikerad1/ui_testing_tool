@@ -136,13 +136,23 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
       offset = cursor.offset;
     }
     const coverage = { total_requirements: 1, covered_count: 1, uncovered_count: 0, coverage_percent: 100 };
+    const recordedOutcomes = [...run.results.values()].map(result => result.outcome);
+    const unrecorded = Math.max(0, run.approved_scenario_ids.length - recordedOutcomes.length);
     const summary = {
       summary: 'Draft QA scenarios are available.', scenario_count: run.scenarios.length,
       scenario_preview: run.scenarios.slice(0, 5).map(item => ({ scenario_id: item.scenario_id, revision: item.revision, title: item.title, summary: item.description.slice(0, 160), confidence: item.confidence })),
       coverage, token_usage: { input_tokens: 120, output_tokens: 80 }, unresolved_questions: [],
       references: [{ reference_id: 'evidence-1', kind: 'evidence' as const, label: 'Validated fixture evidence', revision: 'run:qa-1' }],
       ...(run.decision ? { review: { decision: run.decision, scenario_set_revision: run.scenario_set_revision, selected_count: run.approved_scenario_ids.length, feedback_count: 0, decided_at: now } } : {}),
-      execution: { status: run.lifecycle.execution_status === 'executing' ? 'executing' as const : run.lifecycle.execution_status, ...(run.execution_id ? { execution_id: run.execution_id } : {}), passed: 0, failed: 0, blocked: 0, not_run: run.approved_scenario_ids.length, summary: 'No scenario outcomes have been recorded.' },
+      execution: {
+        status: run.lifecycle.execution_status === 'executing' ? 'executing' as const : run.lifecycle.execution_status,
+        ...(run.execution_id ? { execution_id: run.execution_id } : {}),
+        passed: recordedOutcomes.filter(outcome => outcome === 'passed').length,
+        failed: recordedOutcomes.filter(outcome => outcome === 'failed').length,
+        blocked: recordedOutcomes.filter(outcome => outcome === 'blocked').length,
+        not_run: recordedOutcomes.filter(outcome => outcome === 'not_run').length + unrecorded,
+        summary: recordedOutcomes.length ? 'Recorded scenario outcomes are available.' : 'No scenario outcomes have been recorded.',
+      },
     };
     if (request.section === 'summary') return { contract_version: 1, project: run.project, run_id: run.run_id, section: 'summary', result: summary };
     const items = request.section === 'evidence'
@@ -155,6 +165,7 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
     const nextOffset = offset + page.length;
     const nextCursor = nextOffset < items.length ? this.#newCursor(run, request.section, nextOffset) : undefined;
     if (request.section === 'scenarios') return { contract_version: 1, project: run.project, run_id: run.run_id, section: 'scenarios', result: summary, scenarios: page.map(item => ({ scenario_id: item.scenario_id, revision: item.revision, title: item.title, summary: item.description.slice(0, 160), confidence: item.confidence })), ...(nextCursor ? { next_cursor: nextCursor } : {}) };
+    if (request.section === 'scenario_details') return { contract_version: 1, project: run.project, run_id: run.run_id, section: 'scenario_details', result: summary, scenario_set_revision: run.scenario_set_revision, scenario_details: page as Scenario[], ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     if (request.section === 'evidence') return { contract_version: 1, project: run.project, run_id: run.run_id, section: 'evidence', result: summary, evidence: page as McpQaResultResponse['evidence'], ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     if (!run.execution_id) throw new QaMcpError('invalid_state', 'No approved execution handoff is active.');
     return { contract_version: 1, project: run.project, run_id: run.run_id, section: 'execution_handoff', result: summary, handoff_scenarios: page as Scenario[], ...(nextCursor ? { next_cursor: nextCursor } : {}) };
@@ -246,6 +257,11 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
     if (run.results.has(request.scenario_id)) throw new QaMcpError('conflict', 'Scenario outcome was already recorded.');
     const response: McpQaExecutionRecordResponse = { contract_version: 1, project: run.project, run_id: run.run_id, execution_id: request.execution_id, scenario_id: request.scenario_id, outcome: request.outcome, created: true, summary: 'Scenario execution outcome recorded.' };
     run.results.set(request.scenario_id, { request_id: request.request_id, outcome: request.outcome });
+    if (run.approved_scenario_ids.every(scenarioId => run.results.has(scenarioId))) {
+      const allPassed = run.approved_scenario_ids.every(scenarioId => run.results.get(scenarioId)?.outcome === 'passed');
+      const finalStatus = allPassed ? 'completed' as const : 'partial' as const;
+      run.lifecycle = { status: finalStatus, generation_status: 'approved_for_execution', execution_status: finalStatus };
+    }
     this.#recordKeys.set(key, { hash, response });
     return response;
   }
