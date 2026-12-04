@@ -383,6 +383,16 @@ export class QaPersistence {
     };
   }
 
+  /** Resolve a durable start idempotency key inside one project/environment. */
+  getRunByIdempotencyKey(projectInput: unknown, idempotencyKeyInput: string): QaRunSnapshot | null {
+    const project = this.#assertProject(projectInput);
+    const idempotencyKey = ensureString(idempotencyKeyInput, 'idempotency key', 256);
+    const row = this.#database.prepare(
+      'SELECT run_id FROM qa_runs WHERE project_id=? AND environment_id=? AND idempotency_key=?',
+    ).get(project.project_id, project.environment_id, idempotencyKey) as { run_id: string } | undefined;
+    return row ? this.getRun(project, row.run_id) : null;
+  }
+
   /** Read one consistent, project-scoped report snapshot without exposing ContextPack evidence. */
   getReportSnapshot(projectInput: unknown, runId: string): QaReportRunSnapshot {
     const project = this.#assertProject(projectInput);
@@ -895,6 +905,16 @@ export class QaPersistence {
     return row ? (DecisionSchema.parse(parseJson(row.decision_json, 'QA decision')) as Decision) : null;
   }
 
+  getDecisionByIdempotencyKey(projectInput: unknown, runId: string, idempotencyKey: string): Decision | null {
+    const project = this.#assertProject(projectInput);
+    const key = ensureString(idempotencyKey, 'decision idempotency key', 256);
+    this.#findRun(project, runId);
+    const row = this.#database.prepare(
+      'SELECT decision_json FROM qa_decisions WHERE project_id=? AND environment_id=? AND run_id=? AND idempotency_key=?',
+    ).get(project.project_id, project.environment_id, runId, key) as { decision_json: string } | undefined;
+    return row ? (DecisionSchema.parse(parseJson(row.decision_json, 'QA decision')) as Decision) : null;
+  }
+
   recordValidatedReference(projectInput: unknown, runId: string, referenceInput: unknown): ExecutionReference {
     const project = this.#assertProject(projectInput);
     let reference: ExecutionReference;
@@ -997,6 +1017,25 @@ export class QaPersistence {
       ).run('Approved QA execution was claimed.', now, project.project_id, project.environment_id, runId);
       return { attempt_id: attemptId, attempt_number: attemptNumber, created: true, started_at: now, manifest };
     }).immediate();
+  }
+
+  assertExecutionOwner(projectInput: unknown, runId: string, attemptId: string, ownerInput: string, requestIdInput: string): void {
+    const project = this.#assertProject(projectInput);
+    const owner = stableOwner(ownerInput);
+    const requestId = ensureString(requestIdInput, 'execution result request ID', 256);
+    this.#findRun(project, runId);
+    const attempt = this.#database.prepare(
+      'SELECT owner_id,status FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?',
+    ).get(project.project_id, project.environment_id, runId, attemptId) as { owner_id: string; status: string } | undefined;
+    if (!attempt) throw new QaPersistenceError('not_found', 'QA execution attempt was not found in this project and environment');
+    if (attempt.owner_id !== owner) {
+      throw new QaPersistenceError('active_owner_conflict', 'QA execution result is not owned by the active execution worker');
+    }
+    if (attempt.status !== 'claimed' && !this.#database.prepare(
+      'SELECT 1 FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND request_id=?',
+    ).get(project.project_id, project.environment_id, runId, attemptId, requestId)) {
+      throw new QaPersistenceError('active_owner_conflict', 'QA execution result is not owned by an active execution worker');
+    }
   }
 
   recordExecutionResult(projectInput: unknown, runId: string, attemptId: string, ownerInput: string, resultInput: QaExecutionResultInput): { created: boolean; result: QaExecutionResultInput } {

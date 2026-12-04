@@ -101,7 +101,7 @@ test('authenticated HTTP MCP runs the approved QA workflow before handing off to
   try {
     await mkdir(path.join(root, '.umb'), { recursive: true });
     await browser.start();
-    stop = await serve(config, store, browser, { projectRoot: root, knowledgeRoot: config.knowledge.path, qaRuntimeOverrides: qaFixtureOverrides({ bridge }) });
+    stop = await serve(config, store, browser, { projectRoot: root, knowledgeRoot: config.knowledge.path, qaRuntimeOverrides: qaFixtureOverrides({ bridge }), qaProfile: 'legacy' });
     const endpoint = `http://127.0.0.1:${mcpPort}/mcp`;
     const unauthorized = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: '{}' });
     assert.equal(unauthorized.status, 401, 'HTTP fixture requires the configured Bearer token');
@@ -189,10 +189,10 @@ test('stdio MCP fixture exposes the same QA tools and completes an asynchronous 
     await client.connect(transport);
     phase = 'list tools';
     const listed = await client.listTools();
-    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_scenario_page', 'qa_cancel', 'qa_review', 'qa_export', 'qa_report']) {
+    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_cancel', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_export', 'qa_report', 'qa_publish_report']) {
       assert(listed.tools.some(tool => tool.name === name), `${name} is registered over stdio`);
     }
-    const args = { issue_key: 'DEMO-1', environment_id: QA_ENVIRONMENT, idempotency_key: 'stdio-start-key', requested_at: '2026-12-03T10:00:00.000Z' };
+    const args = { issue_key: 'DEMO-1', request_id: 'stdio-start-key' };
     phase = 'start run';
     const started = await client.callTool({ name: 'qa_start', arguments: args }) as any;
     assert.equal(started.structuredContent.data.lifecycle.status, 'generating');
@@ -202,7 +202,7 @@ test('stdio MCP fixture exposes the same QA tools and completes an asynchronous 
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       phase = 'poll status';
-      status = await client.callTool({ name: 'qa_status', arguments: { run_id: started.structuredContent.data.run_id, environment_id: QA_ENVIRONMENT } }) as any;
+      status = await client.callTool({ name: 'qa_status', arguments: { run_id: started.structuredContent.data.run_id } }) as any;
       if (status.structuredContent.data.lifecycle.status !== 'generating') break;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
@@ -239,7 +239,7 @@ test('multi-project QA runtime derives identity from selection and isolates enab
     { config: configB, store: storeB, projectRoot: roots[1]!, knowledgeRoot: configB.knowledge.path, createBrowser: browserStub },
     { config: configDisabled, store: storeDisabled, projectRoot: roots[2]!, knowledgeRoot: configDisabled.knowledge.path, createBrowser: browserStub },
   ];
-  const stop = await serve(configA, storeA, browserStub(), { projects, qaRuntimeOverrides: () => qaFixtureOverrides() });
+  const stop = await serve(configA, storeA, browserStub(), { projects, qaRuntimeOverrides: () => qaFixtureOverrides(), qaProfile: 'legacy' });
   let transport: StreamableHTTPClientTransport | undefined;
   let client: Client | undefined;
   try {

@@ -13,7 +13,7 @@ import type { JiraProviderConfig } from '../src/qa/jira/rest.js';
 import type { QaReportArtifactRef } from '../src/qa/reporting.js';
 
 const project: QaProjectIdentity = { project_id: 'storefront', environment_id: 'staging' };
-const site = 'https://example.atlassian.net';
+const site = 'https://jira.example.atlassian.net';
 const provider: JiraProviderConfig = { id: 'jira', endpoint: site, credential_env: 'JIRA_TOKEN' };
 const refs: QaReportArtifactRef[] = [
   { format: 'markdown', path: '.umb/artifacts/.umb-managed/qa-reports/qa-run-1/report.md', sha256: 'a'.repeat(64), byte_length: 100 },
@@ -70,6 +70,7 @@ test('default publication is local dry-run and performs no authorization or netw
   assert.equal(result.status, 'dry_run');
   assert.equal(harness.calls.length, 0);
   assert.equal(harness.authIds.length, 0);
+  await assert.rejects(harness.publisher.publish(request({ site: 'https://example.atlassian.net.evil.com' })), (error: unknown) => error instanceof QaReportPublicationError && error.code === 'invalid_request');
 });
 
 test('write requires fresh exact issue, site, and operation authorization before network activity', async () => {

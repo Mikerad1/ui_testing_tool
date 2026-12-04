@@ -1146,6 +1146,8 @@ export interface RetrievalPort {
     requirements: readonly Requirement[];
     source_refs: readonly SourceRef[];
     changed_symbols?: readonly string[];
+    /** Normalized, bounded implementation diff evidence from QA-10. */
+    changed_code_analysis?: QaChangedCodeAnalysis;
     /** Adapter-local policy output; providers that do not support linked context may ignore it. */
     linked_context_plan?: unknown;
   }): Promise<QaPortResult<ContextPack>>;

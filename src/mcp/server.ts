@@ -32,6 +32,7 @@ import {
 } from '../qa/contracts/index.js';
 import { QaMcpError, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
 import { QaProjectRuntime, QaRuntimeError, type QaRuntimeOverrides } from '../qa/runtime.js';
+import { QA_REPORT_PUBLICATION_OPERATION } from '../qa/jira-report-publisher.js';
 
 export function originAllowed(origin: string | undefined, tokenMode: boolean, port: number): boolean {
   if (!origin) return true;
@@ -64,7 +65,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides)};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy'};
 export async function serve(config: Config, store: Store, browser: BrowserController, options: ServeOptions = {}) {
   const sharedBrowser=browser;
   const token = !options.stdio && config.server.auth.mode === 'token' ? process.env[config.server.auth.token_env] : undefined;
@@ -190,13 +191,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       };
       const qaIdentity=(project:ServeProject):QaProjectIdentity=>({project_id:project.config.project.id,environment_id:project.store.memoryEnvironment});
       const requireQaPort=(project:ServeProject):QaMcpWorkflowPort=>{
-        const port=options.qaWorkflowProvider?.(project);
+        const port=options.qaWorkflowProvider?.(project) ?? qaRuntimes.get(project.config.project.id)?.workflowPort;
         if(!port)qaError('provider_unavailable','QA workflow providers are not wired for this project.');
         return port;
       };
-      const qaHostAuthorization=async(project:ServeProject,runId:string,action:'review'|'evidence_read')=>{
+      const qaHostAuthorization=async(project:ServeProject,runId:string,request:Omit<QaMcpHostAuthorizationRequest,'project'|'session_id'|'run_id'>)=>{
         if(!options.qaHostAuthorization)return undefined;
-        try{return await options.qaHostAuthorization({project:qaIdentity(project),session_id:session.id,run_id:runId,action});}
+        try{return await options.qaHostAuthorization({project:qaIdentity(project),session_id:session.id,run_id:runId,...request});}
         catch{qaError('unauthorized','Trusted host authorization is unavailable.');}
       };
       const qaContext=(project:ServeProject,host_authorization?:import('../qa/mcp.js').QaMcpHostAuthorization):QaMcpOperationContext=>({
@@ -218,7 +219,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       const qaPageLimit=(project:ServeProject,requested:number|undefined)=>Math.min(requested??10,25,project.config.qa!.limits.max_result_page_size);
       const qaByteLimit=(project:ServeProject)=>()=>project.config.qa!.limits.max_result_page_bytes;
       const qaStartToolSchema=z.object({issue_key:z.string().min(1).max(25).refine(value=>value===value.trim()&&/^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),'Expected a Jira issue key in PROJECT-123 form'),request_id:z.string().min(1).max(256).optional()}).strict();
-      if(qaProjectsEnabled&&options.qaWorkflowProvider){
+      if(qaProjectsEnabled&&(options.qaWorkflowProvider||qaRuntimes.size>0)&&options.qaProfile!=='legacy'){
         strictTool('qa_start','Start an asynchronous QA draft for one exact Jira issue key. Repeating a supplied request_id is idempotent.',qaStartToolSchema,async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
           const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,issue_key:a.issue_key,...(a.request_id?{request_id:a.request_id}:{})});
@@ -230,7 +231,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_result','Read the compact QA summary or a bounded scenario-summary, full review-scenario, evidence, or approved execution-handoff page. Evidence pages require trusted-host authorization.',z.object({run_id:z.string().min(1).max(128),section:z.enum(['summary','scenarios','scenario_details','evidence','execution_handoff']).optional(),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),section=a.section??'summary';
-          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,'evidence_read'):undefined;
+          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,{action:'evidence_read'}):undefined;
           if(section==='evidence'&&!auth?.evidence_read_authorized)qaError('unauthorized','Evidence excerpts require explicit user authorization from the trusted host.');
           const request=McpQaResultRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,section,limit:qaPageLimit(project,a.limit),...(a.cursor?{cursor:a.cursor}:{})});
           return qaResponse(McpQaResultResponseSchema,await port.result(request,qaContext(project,auth)),project,a.run_id);
@@ -241,7 +242,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_review','Submit an explicit review decision bound to the exact scenario-set revision. Review authorization comes from the trusted host, not tool arguments.',z.object({run_id:z.string().min(1).max(128),revision:z.string().min(1).max(256),decision:z.enum(['approve_and_execute','request_changes','reject']),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100).optional(),feedback:z.array(z.object({scenario_id:z.string().min(1).max(128),requirement_id:z.string().min(1).max(128).optional(),comment:z.string().min(1).max(2000)}).strict()).max(100).optional(),request_id:z.string().min(1).max(256)}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaReviewRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,revision:a.revision,decision:a.decision,...(a.scenario_ids?{scenario_ids:a.scenario_ids}:{}),...(a.feedback?{feedback:a.feedback}:{}),request_id:a.request_id});
-          const auth=await qaHostAuthorization(project,a.run_id,'review');
+          const auth=await qaHostAuthorization(project,a.run_id,{action:'review'});
           if(!auth)qaError('unauthorized','Review requires explicit authorization from the trusted host.');
           if(!auth.review_authorized)qaError('unauthorized','Review requires explicit authorization from the trusted host.');
           const executionAuthorization=auth.execution_authorization;
@@ -258,6 +259,28 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const request=McpQaExecutionRecordRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,execution_id:a.execution_id,scenario_id:a.scenario_id,outcome:a.outcome,...(a.evidence_refs?{evidence_refs:a.evidence_refs}:{}),...(a.reason!==undefined?{reason:a.reason}:{}),request_id:a.request_id});
           return qaResponse(McpQaExecutionRecordResponseSchema,await port.executionRecord(request,qaContext(project)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_report','Read a bounded project-scoped QA report page. This operation is read-only.',z.object({run_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
+          const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
+          if(!runtime)qaError('provider_unavailable','QA reporting is not wired for this project.');
+          return runtime.reportView(qaIdentity(project),a.run_id,a.cursor,qaPageLimit(project,a.limit));
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_export','Export Markdown, JSON, and Gherkin QA report files under the configured project artifact directory. Existing files are reused only when their content matches.',z.object({run_id:z.string().min(1).max(128),overwrite:z.boolean().default(false)}).strict(),async a=>{
+          const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
+          if(!runtime)qaError('provider_unavailable','QA reporting is not wired for this project.');
+          const result=await runtime.exportReport(qaIdentity(project),a.run_id,a.overwrite);
+          return{project:result.document.project,run_id:result.document.run_id,reused:result.reused,artifact_refs:result.artifact_refs};
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_publish_report','Prepare a Jira QA report publication. Dry-run is the default; a write requires fresh trusted-host authorization for the exact issue, Jira site, and publish_qa_report operation.',z.object({run_id:z.string().min(1).max(128),issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),site:z.string().url().max(300),write:z.boolean().default(false)}).strict(),async a=>{
+          const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
+          if(!runtime)qaError('provider_unavailable','QA report publication is not wired for this project.');
+          let auth:import('../qa/mcp.js').QaMcpHostAuthorization|undefined;
+          if(a.write){
+            auth=await qaHostAuthorization(project,a.run_id,{action:'publish_report',issue_key:a.issue_key,site:a.site,operation:QA_REPORT_PUBLICATION_OPERATION});
+            const publication=auth?.report_publication_authorization;
+            if(!publication||publication.issue_key!==a.issue_key||publication.site!==a.site||publication.operation!==QA_REPORT_PUBLICATION_OPERATION)qaError('unauthorized','Jira publication requires fresh trusted-host authorization for this exact issue, site, and operation.');
+          }
+          return runtime.publishReport(qaIdentity(project),a.run_id,{issue_key:a.issue_key,site:a.site,write:a.write},qaContext(project,auth));
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
       }
        if(multiProject){
          tool('project_list','List the projects hosted by this UMB instance',{},()=>projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name})));
@@ -268,7 +291,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
          if(!runtime)throw new QaRuntimeError('invalid_state','QA is disabled for the selected project.');
          return runtime;
        };
-       if(qaRuntimes.size>0){
+       if(qaRuntimes.size>0&&options.qaProfile==='legacy'){
          strictTool('qa_start','Start a durable QA run for exactly one Jira issue key. Reuse the same requested_at and idempotency_key when retrying the same request.',z.object({issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),requested_at:z.string().datetime({offset:true}),max_scenarios:z.number().int().min(1).max(100).optional(),max_evidence_chunks:z.number().int().min(0).max(500).optional()}).strict(),a=>qaRuntime().start(a,'umb-mcp'));
          strictTool('qa_status','Read bounded lifecycle and progress summary for a project-scoped QA run.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128)}).strict(),a=>qaRuntime().status(a));
          strictTool('qa_result','Read one bounded page of QA scenario summaries and coverage.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(25).optional()}).strict(),a=>qaRuntime().result(a));
