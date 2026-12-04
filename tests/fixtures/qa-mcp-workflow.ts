@@ -242,17 +242,18 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
   async executionRecord(request: McpQaExecutionRecordRequest, _context: QaMcpOperationContext): Promise<McpQaExecutionRecordResponse> {
     this.calls.executionRecord += 1;
     const run = this.#run(request);
-    if (run.execution_id !== request.execution_id || run.lifecycle.execution_status !== 'executing') throw new QaMcpError('invalid_state', 'Execution attempt is not active in this project.');
-    if (!run.approved_scenario_ids.includes(request.scenario_id)) throw new QaMcpError('invalid_request', 'Scenario is outside the approved selection.');
-    for (const ref of request.evidence_refs ?? []) {
-      if (!sameProject(ref.project, run.project) || ref.reference_id !== this.validEvidenceReference.reference_id || ref.revision !== this.validEvidenceReference.revision) throw new QaMcpError('invalid_reference', 'Execution result contains an unvalidated evidence reference.');
-    }
+    if (run.execution_id !== request.execution_id) throw new QaMcpError('invalid_state', 'Execution attempt is not active in this project.');
     const key = `${run.execution_id}:${request.request_id}`;
     const hash = stable(request);
     const previous = this.#recordKeys.get(key);
     if (previous) {
       if (previous.hash !== hash) throw new QaMcpError('conflict', 'Execution result request ID was reused with different data.');
       return { ...previous.response, created: false };
+    }
+    if (run.lifecycle.execution_status !== 'executing') throw new QaMcpError('invalid_state', 'Execution attempt is not active in this project.');
+    if (!run.approved_scenario_ids.includes(request.scenario_id)) throw new QaMcpError('invalid_request', 'Scenario is outside the approved selection.');
+    for (const ref of request.evidence_refs ?? []) {
+      if (!sameProject(ref.project, run.project) || ref.reference_id !== this.validEvidenceReference.reference_id || ref.revision !== this.validEvidenceReference.revision) throw new QaMcpError('invalid_reference', 'Execution result contains an unvalidated evidence reference.');
     }
     if (run.results.has(request.scenario_id)) throw new QaMcpError('conflict', 'Scenario outcome was already recorded.');
     const response: McpQaExecutionRecordResponse = { contract_version: 1, project: run.project, run_id: run.run_id, execution_id: request.execution_id, scenario_id: request.scenario_id, outcome: request.outcome, created: true, summary: 'Scenario execution outcome recorded.' };

@@ -144,18 +144,24 @@ test('fake host transcript selects project, reviews a complete revision, loads t
   assert.ok(CODEX_SKILL.includes('coordination_acquire') && CODEX_SKILL.includes('test_assert'));
 
   const outcomes = ['passed', 'failed'] as const;
+  let lastRecordRequest: Record<string, unknown> | undefined;
   for (let index = 0; index < claimed.handoff_scenarios.length; index++) {
     const approvedScenario = claimed.handoff_scenarios[index]!;
     events.push({ role: 'browser', name: 'test_assert', detail: approvedScenario.scenario_id });
-    await host.call('qa_execution_record', {
+    const recordRequest = {
       run_id: started.run_id,
       execution_id: claimed.execution_id,
       scenario_id: approvedScenario.scenario_id,
       outcome: outcomes[index] ?? 'not_run',
       evidence_refs: [port.validEvidenceReference],
       request_id: `record-${approvedScenario.scenario_id}`,
-    });
+    };
+    await host.call('qa_execution_record', recordRequest);
+    lastRecordRequest = recordRequest;
   }
+  assert.ok(lastRecordRequest);
+  const replayedRecord = await host.call('qa_execution_record', lastRecordRequest);
+  assert.equal(replayedRecord.created, false, 'an exact idempotent record retry remains valid after the run completes');
   const final = await host.call('qa_result', { run_id: started.run_id, section: 'summary' });
   assert.equal(final.result.execution.status, 'partial');
   assert.equal(final.result.execution.passed, 1);
@@ -163,7 +169,7 @@ test('fake host transcript selects project, reviews a complete revision, loads t
   assert.equal(port.calls.start, 1, 'the request starts exactly one QA run');
   assert.equal(port.calls.review, 1);
   assert.equal(port.calls.executionStart, 1);
-  assert.equal(port.calls.executionRecord, 2);
+  assert.equal(port.calls.executionRecord, 3);
   assert.ok(events.findIndex(event => event.name === 'qa_review') < events.findIndex(event => event.role === 'browser'), 'browser actions happen only after explicit review');
   assert.ok(events.findIndex(event => event.name === 'qa_execution_start') < events.findIndex(event => event.role === 'skill'));
   assert.ok(events.findIndex(event => event.role === 'skill') < events.findIndex(event => event.role === 'browser'));
