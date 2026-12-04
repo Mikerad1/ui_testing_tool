@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import {
   ContextPackSchema,
   CoverageReportSchema,
@@ -82,6 +83,29 @@ export type QaExecutionResultInput = {
   outcome: 'passed' | 'failed' | 'blocked' | 'not_run';
   evidence_refs?: readonly ExecutionReference[];
   reason?: string;
+};
+const QaExecutionResultInputSchema = z.object({
+  request_id: z.string().min(1).max(256),
+  scenario_id: z.string().min(1).max(128),
+  outcome: z.enum(['passed', 'failed', 'blocked', 'not_run']),
+  evidence_refs: z.array(ExecutionReferenceSchema).max(100).optional(),
+  reason: z.string().max(2000).optional(),
+}).strict();
+export type QaExecutionAttemptSnapshot = {
+  attempt_id: string;
+  attempt_number: number;
+  status: 'claimed' | 'interrupted' | 'completed' | 'partial' | 'blocked' | 'cancelled' | 'reconciled_retry';
+  started_at: string;
+  finished_at?: string;
+  summary?: string;
+  scenario_set_revision: string;
+  selected_scenario_revisions: ExecutionHandoffManifest['selected_scenario_revisions'];
+  results: QaExecutionResultInput[];
+};
+export type QaReportRunSnapshot = {
+  run: QaRunSnapshot;
+  latest_decision?: Decision;
+  execution_attempts: QaExecutionAttemptSnapshot[];
 };
 export type QaExecutionClaim = { attempt_id: string; attempt_number: number; created: boolean; manifest: ExecutionHandoffManifest };
 export type QaExecutionResolution = 'retry' | 'completed' | 'partial' | 'blocked' | 'cancelled';
@@ -357,6 +381,65 @@ export class QaPersistence {
       updated_at: row.updated_at,
       ...(row.finished_at ? { finished_at: row.finished_at } : {}),
     };
+  }
+
+  /** Read one consistent, project-scoped report snapshot without exposing ContextPack evidence. */
+  getReportSnapshot(projectInput: unknown, runId: string): QaReportRunSnapshot {
+    const project = this.#assertProject(projectInput);
+    return this.#database.transaction(() => {
+      const run = this.getRun(project, runId);
+      const latestDecision = this.getLatestDecision(project, runId) ?? undefined;
+      const attempts = this.#database.prepare(
+        'SELECT attempt_id,attempt_number,status,started_at,finished_at,summary,manifest_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY attempt_number ASC',
+      ).all(project.project_id, project.environment_id, runId) as Array<{
+        attempt_id: string;
+        attempt_number: number;
+        status: QaExecutionAttemptSnapshot['status'];
+        started_at: string;
+        finished_at: string | null;
+        summary: string | null;
+        manifest_json: string;
+      }>;
+      const resultRows = this.#database.prepare(
+        'SELECT attempt_id,result_json FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY created_at ASC,request_id ASC',
+      ).all(project.project_id, project.environment_id, runId) as Array<{ attempt_id: string; result_json: string }>;
+      const resultsByAttempt = new Map<string, QaExecutionResultInput[]>();
+      for (const row of resultRows) {
+        let result: QaExecutionResultInput;
+        try {
+          result = QaExecutionResultInputSchema.parse(parseJson(row.result_json, 'QA execution result')) as QaExecutionResultInput;
+        } catch {
+          throw new QaPersistenceError('internal_error', 'Stored QA execution result is invalid');
+        }
+        for (const reference of result.evidence_refs ?? []) {
+          if (!compareProject(reference.project, project)) throw new QaPersistenceError('environment_mismatch', 'Stored QA execution evidence belongs to a different project or environment');
+        }
+        const items = resultsByAttempt.get(row.attempt_id) ?? [];
+        items.push(result);
+        resultsByAttempt.set(row.attempt_id, items);
+      }
+      const executionAttempts = attempts.map(attempt => {
+        let manifest: ExecutionHandoffManifest;
+        try {
+          manifest = ExecutionHandoffManifestSchema.parse(parseJson(attempt.manifest_json, 'execution handoff')) as ExecutionHandoffManifest;
+        } catch {
+          throw new QaPersistenceError('internal_error', 'Stored QA execution handoff is invalid');
+        }
+        if (manifest.run_id !== runId || !compareProject(manifest.project, project)) throw new QaPersistenceError('environment_mismatch', 'Stored QA execution handoff belongs to a different project or run');
+        return {
+          attempt_id: attempt.attempt_id,
+          attempt_number: attempt.attempt_number,
+          status: attempt.status,
+          started_at: attempt.started_at,
+          ...(attempt.finished_at ? { finished_at: attempt.finished_at } : {}),
+          ...(attempt.summary ? { summary: attempt.summary } : {}),
+          scenario_set_revision: manifest.scenario_set_revision,
+          selected_scenario_revisions: manifest.selected_scenario_revisions,
+          results: resultsByAttempt.get(attempt.attempt_id) ?? [],
+        };
+      });
+      return { run, ...(latestDecision ? { latest_decision: latestDecision } : {}), execution_attempts: executionAttempts };
+    })();
   }
 
   claimGeneration(projectInput: unknown, runId: string, ownerInput: string, leaseMs = 60_000): { claimed: boolean; owner_id: string; lease_expires_at: string } {
@@ -921,21 +1004,26 @@ export class QaPersistence {
     const owner = stableOwner(ownerInput);
     const requestId = ensureString(resultInput.request_id, 'execution result request ID', 256);
     const scenarioId = ensureString(resultInput.scenario_id, 'execution result scenario ID', 128);
-    if (!['passed', 'failed', 'blocked', 'not_run'].includes(resultInput.outcome)) throw new QaPersistenceError('invalid_request', 'QA execution result outcome is invalid');
-    const refs = (resultInput.evidence_refs ?? []).map(reference => {
+    let validatedResult: QaExecutionResultInput;
+    try {
+      validatedResult = QaExecutionResultInputSchema.parse(resultInput) as QaExecutionResultInput;
+    } catch {
+      throw new QaPersistenceError('invalid_request', 'QA execution result does not match its bounded local schema');
+    }
+    const refs = (validatedResult.evidence_refs ?? []).map(reference => {
       const parsed = ExecutionReferenceSchema.parse(reference) as ExecutionReference;
       if (!compareProject(parsed.project, project)) throw new QaPersistenceError('environment_mismatch', 'QA execution evidence belongs to a different project or environment');
       return parsed;
     });
-    if (refs.length > 100 || (resultInput.reason !== undefined && Buffer.byteLength(resultInput.reason, 'utf8') > 2000)) {
+    if (refs.length > 100 || (validatedResult.reason !== undefined && Buffer.byteLength(validatedResult.reason, 'utf8') > 2000)) {
       throw new QaPersistenceError('capacity_exceeded', 'QA execution result exceeds the contract limit');
     }
     const normalized: QaExecutionResultInput = {
       request_id: requestId,
       scenario_id: scenarioId,
-      outcome: resultInput.outcome,
+      outcome: validatedResult.outcome,
       evidence_refs: refs,
-      ...(resultInput.reason !== undefined ? { reason: resultInput.reason } : {}),
+      ...(validatedResult.reason !== undefined ? { reason: validatedResult.reason } : {}),
     };
     const resultJson = boundedJson(normalized, 500_000, 'QA execution result');
     const resultHash = hashText(resultJson);
