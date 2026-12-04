@@ -144,6 +144,10 @@ Generation runs through collection, deterministic requirement extraction, contex
 
 Review remains a host action. `review()` persists the QA-01 decision, queues targeted revisions, and for an approved decision constructs and validates an `ExecutionHandoffManifest`. It does not call `ExecutionPort.execute()`; QA-21 owns that integration. The remaining integration dependencies are an implementation of `TicketCollectionPort`, a generation coordinator that understands review feedback, a scheduler/queue, and the QA-21 host wiring for programmatic or MCP exposure.
 
+## Benchmark methodology (QA-22)
+
+`src/qa/benchmark.ts` compares full-context, lexical, and explicitly injected semantic and decision selection against authored expected coverage. The standalone CLI runs only synthetic fixtures by default; optional providers are injected through existing retrieval, decision, generation, and execution seams. It emits a versioned JSON report and accepts versioned manual-agent traces. See [QA-22 benchmark methodology](QA_ENGINE_BENCHMARK.md) for metrics, trace format, decision rollout criteria, and limitations. QA-22 does not add or change QA-01 wire contracts, register MCP tools, or implement QA-21 execution wiring.
+
 ## Approved browser execution handoff (QA-19)
 
 `src/qa/execution-handoff.ts` validates the persisted run, QA-01 manifest, host approval attestation, scenario revisions, selected IDs, configured safe test-data environment, and browser origin allowlist before claiming an execution attempt. It hands the existing `umb-ui-testing` skill immutable BDD scenario pages of at most 25 items, further bounded by `qa.limits.max_result_page_bytes`. `Then` steps are surfaced as expected assertions. Unselected scenarios remain visible in separate excluded pages.
