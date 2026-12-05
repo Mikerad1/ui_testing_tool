@@ -34,7 +34,7 @@ function qaConfig(projectId:string,root:string,mcpPort:number,tokenEnv:string,en
     browser:{headless:true,viewport:{width:800,height:600},allowed_origins:[]},
     memory:{database:path.join(root,`${projectId}.sqlite`),environment:'staging'},
     knowledge:{path:path.join(root,'knowledge')},
-    qa:enabled?{enabled:true,limits:{max_active_runs:4,per_run_deadline_ms:120_000,max_result_page_size:20,max_result_page_bytes:64*1024}}: {enabled:false,limits:{max_active_runs:4,per_run_deadline_ms:120_000,max_result_page_size:20,max_result_page_bytes:64*1024}},
+    qa:enabled?{enabled:true,sources:{allowed_providers:['jira','azure_devops'],providers:[{id:'jira',endpoint:'https://jira.example.test'},{id:'azure_devops',endpoint:'https://dev.azure.com/fabrikam'}],project_repository_mappings:[{project_id:'DEMO',repositories:[{provider:'azure_devops',project_id:'ADO Project',repository:'checkout'}]}]},limits:{max_active_runs:4,per_run_deadline_ms:120_000,max_result_page_size:20,max_result_page_bytes:64*1024}}: {enabled:false,limits:{max_active_runs:4,per_run_deadline_ms:120_000,max_result_page_size:20,max_result_page_bytes:64*1024}},
   } as unknown as Config;
 }
 
@@ -89,6 +89,8 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     client=new Client({name:'qa-http-test',version:'1'});await client.connect(clientTransport);
     const tools=await client.listTools();
     assert.deepEqual(tools.tools.filter(tool=>qaToolNames.includes(tool.name)).map(tool=>tool.name).sort(),[...qaToolNames].sort());
+    const listedProjects=data(await client.callTool({name:'project_list',arguments:{}}) as any);
+    assert.equal(listedProjects.find((item:any)=>item.project_id==='qa-alpha').qa_source_requirements[0].azure_devops_work_item_id_required,true);
 
     const noSelection=await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18'}}) as any;
     assert.equal(errCode(noSelection),'project_selection_required');
@@ -99,6 +101,18 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
 
     const invalidKey=await client.callTool({name:'qa_start',arguments:{issue_key:'not an issue'}}) as any;
     assert.equal(errCode(invalidKey),'invalid_request');
+    const startsBeforeRequiredInput=ports.get('qa-alpha')!.calls.start;
+    const missingWorkItem=await client.callTool({name:'qa_start',arguments:{issue_key:'DEMO-1',request_id:'demo-missing-work-item'}}) as any;
+    assert.equal(errCode(missingWorkItem),'invalid_request');
+    assert.match(missingWorkItem.structuredContent.error.message,/azure_devops_work_item_id/i);
+    assert.equal(ports.get('qa-alpha')!.calls.start,startsBeforeRequiredInput,'missing work item validation happens before evidence collection');
+    const invalidWorkItem=await client.callTool({name:'qa_start',arguments:{issue_key:'DEMO-1',azure_devops_work_item_id:0,request_id:'demo-invalid-work-item'}}) as any;
+    assert.equal(errCode(invalidWorkItem),'invalid_request');
+    assert.match(invalidWorkItem.structuredContent.error.message,/positive|minimum|greater than 0/i);
+    const adoStarted=data(await client.callTool({name:'qa_start',arguments:{issue_key:'DEMO-1',azure_devops_work_item_id:12345,request_id:'demo-ado-start'}}) as any);
+    assert.equal(adoStarted.created,true);
+    const adoConflict=await client.callTool({name:'qa_start',arguments:{issue_key:'DEMO-1',azure_devops_work_item_id:54321,request_id:'demo-ado-start'}}) as any;
+    assert.equal(errCode(adoConflict),'conflict');
     const started=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'request-18'}}) as any);
     assert.equal(started.created,true);assert.equal(started.lifecycle.status,'generating');
     const repeated=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'request-18'}}) as any);
@@ -216,7 +230,7 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     const rejectedExec=await client.callTool({name:'qa_execution_start',arguments:{run_id:rejectRun.run_id,revision:'set:1',request_id:'rejected-execution'}}) as any;
     assert.equal(errCode(rejectedExec),'invalid_state');
 
-    assert.equal(portA.calls.start,5);assert.equal(portA.calls.review>=5,true);assert.equal(portA.calls.executionStart>=3,true);
+    assert.equal(portA.calls.start,7);assert.equal(portA.calls.review>=5,true);assert.equal(portA.calls.executionStart>=3,true);
     assert.equal(JSON.stringify({started,summary,approval,claimed,record}).includes(secret),false,'HTTP bearer credentials never enter QA tool data');
     assert.equal(browserActionCount,0,'QA generation and handoff do not call the browser');
   }finally{
@@ -234,6 +248,8 @@ test('QA-18 tools work over stdio with the same schemas and no token or stdout d
   try{
     await client.connect(transport);
     const tools=await client.listTools();assert.deepEqual(tools.tools.filter(tool=>qaToolNames.includes(tool.name)).map(tool=>tool.name).sort(),[...qaToolNames].sort());
+    const projects=data(await client.callTool({name:'project_list',arguments:{}}) as any);
+    assert.deepEqual(projects,[{project_id:'qa-stdio-project',name:'qa-stdio-project',qa_source_requirements:[]}],'single-project mode exposes source requirements too');
     const started=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'stdio-request'}}) as any);
     assert.equal(started.created,true);assert.equal(started.project.project_id,'qa-stdio-project');
     const status=data(await client.callTool({name:'qa_status',arguments:{run_id:started.run_id}}) as any);assert.equal(status.lifecycle.status,'generating');

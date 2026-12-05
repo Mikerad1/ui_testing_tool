@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig, loadInstanceManifest, permittedQaExecutionEnvironment } from '../src/config/config.js';
+import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../src/config/qa.js';
 import { runDoctor } from '../src/cli/doctor.js';
 
 const base = 'version: 1\nproject: {id: qa-demo, name: QA Demo, base_url: http://127.0.0.1:3000}\n';
@@ -61,6 +62,23 @@ test('QA can be enabled with explicit source, provider, project, and repository 
     assert.equal(config.qa?.enabled, true);
     assert.deepEqual(config.qa?.sources?.allowed_providers, ['jira', 'github']);
     assert.equal(config.qa?.sources?.project_repository_mappings[0]?.repositories[0]?.repository, 'ui_testing_tool');
+  });
+});
+
+test('work-item requirement follows the effective Jira project repository mapping', async () => {
+  const adoConfig = sourceConfig
+    .replace('allowed_providers: [jira, github]', 'allowed_providers: [jira, github, azure_devops]')
+    .replace('      - {id: github, endpoint: https://github.example.test, credential_env: QA_GITHUB_TOKEN}', '      - {id: github, endpoint: https://github.example.test, credential_env: QA_GITHUB_TOKEN}\n      - {id: azure_devops, endpoint: https://dev.azure.com/fabrikam, credential_env: QA_ADO_TOKEN}')
+    .replace('          - {provider: github, project_id: Mikerad1, repository: ui_testing_tool}', '          - {provider: github, project_id: Mikerad1, repository: ui_testing_tool}\n          - {provider: azure_devops, project_id: ADO Project, repository: checkout}');
+  await withConfig(`${base}${adoConfig}`, async configPath => {
+    const { config } = await loadConfig(configPath);
+    assert.equal(requiresAzureDevOpsWorkItemId(config.qa, 'QA'), true);
+    assert.equal(requiresAzureDevOpsWorkItemId(config.qa, 'OTHER'), false);
+    assert.deepEqual(qaSourceRequirements(config.qa), [{ jira_project_key: 'QA', azure_devops_work_item_id_required: true }]);
+  });
+  await withConfig(`${base}${sourceConfig}`, async configPath => {
+    const { config } = await loadConfig(configPath);
+    assert.equal(requiresAzureDevOpsWorkItemId(config.qa, 'QA'), false, 'GitHub-only Jira projects do not require an Azure DevOps ID');
   });
 });
 

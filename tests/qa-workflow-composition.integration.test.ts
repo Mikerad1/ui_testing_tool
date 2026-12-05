@@ -125,9 +125,9 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
       assert(toolNames.has(name), `${name} is exposed by the normal QA-enabled server composition`);
     }
 
-    const started = await call('qa_start', { issue_key: 'DEMO-1', request_id: 'default-composition-start' });
+    const started = await call('qa_start', { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'default-composition-start' });
     assert.notEqual(started.structuredContent.data.lifecycle.generation_status, 'blocked');
-    const duplicate = await call('qa_start', { issue_key: 'DEMO-1', request_id: 'default-composition-start' });
+    const duplicate = await call('qa_start', { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'default-composition-start' });
     assert.equal(duplicate.structuredContent.data.run_id, started.structuredContent.data.run_id);
     assert.equal(duplicate.structuredContent.data.created, false);
     const runId = started.structuredContent.data.run_id as string;
@@ -347,7 +347,7 @@ test('default stdio composition uses host-generated scenarios and completes brow
       assert(tools.has(name), `${name} is exposed over stdio by the normal QA-enabled server composition`);
     }
 
-    const started = await call('qa_start', { issue_key: 'DEMO-1', request_id: 'stdio-composition-start' });
+    const started = await call('qa_start', { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'stdio-composition-start' });
     assert.equal(started.structuredContent.ok, true, JSON.stringify(started.structuredContent));
     const runId = started.structuredContent.data.run_id as string;
     await waitForStatus(call, runId, 'awaiting_generation');

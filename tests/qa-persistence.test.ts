@@ -216,7 +216,13 @@ test('start and stage writes are idempotent, source revisions invalidate depende
     const duplicateStart = store.qa.startRun(request('start-cache-one'));
     assert.equal(duplicateStart.created, false);
     assert.equal(duplicateStart.run_id, run1.run_id);
+    assert.equal(store.qa.getRun(project, run1.run_id).request.azure_devops_work_item_id, undefined, 'persisted requests from before the optional field remain readable without fabricated IDs');
     assertQaError(() => store!.qa.startRun({ ...request('start-cache-one'), requested_by: 'different-user' }), 'conflict');
+    const adoBound = { ...request('start-ado-bound'), azure_devops_work_item_id: 12345 };
+    const adoRun = store.qa.startRun(adoBound);
+    assert.equal(store.qa.startRun(adoBound).created, false);
+    assert.equal(store.qa.getRun(project, adoRun.run_id).request.azure_devops_work_item_id, 12345);
+    assertQaError(() => store!.qa.startRun({ ...adoBound, azure_devops_work_item_id: 54321 }), 'conflict');
 
     const owner1 = 'worker-cache-one';
     store.qa.claimGeneration(project, run1.run_id, owner1);

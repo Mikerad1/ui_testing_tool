@@ -50,9 +50,10 @@ function projectConfig(): Config {
   } as Config;
 }
 
-function fakeFetch(options: { noMergedPullRequest?: boolean } = {}) {
+function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean } = {}) {
   const calls: string[] = [];
-  const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', mergeRevision: revisions.squash });
+  const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', sourceRefName: 'refs/heads/feature/DEMO-1-checkout', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }], mergeRevision: revisions.squash });
+  const unmergedPullRequest = pullRequestFixture({ id: 102, title: 'DEMO-1: pending checkout', description: 'Exact linked change for DEMO-1', status: 'active', sourceRefName: 'refs/heads/feature/DEMO-1-pending', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }] });
   const fetcher: typeof fetch = async (input, init) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const url = new URL(raw);
@@ -72,6 +73,22 @@ function fakeFetch(options: { noMergedPullRequest?: boolean } = {}) {
     if (url.hostname === 'dev.azure.com') {
       const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
       const apiIndex = segments.indexOf('_apis');
+      const apiRoute = segments.slice(apiIndex + 1);
+      if (apiRoute[0] === 'wit' && apiRoute[1] === 'workitems' && apiRoute[2]) {
+        return json({
+          id: Number(apiRoute[2]),
+          fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': 'Implementation for DEMO-1.' },
+          relations: options.noMergedPullRequest ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${options.unmergedPullRequest ? '102' : '101'}` }],
+        });
+      }
+      if (apiRoute[0] === 'git' && apiRoute[1] === 'repositories' && apiRoute[2] === 'repo-guid' && apiRoute[3] === 'pullRequests' && ['101', '102'].includes(apiRoute[4] ?? '')) {
+        const pr = apiRoute[4] === '102' ? unmergedPullRequest : pullRequest;
+        return json({
+          ...pr,
+          repository: { id: 'repo-guid', name: 'sample-repo', project: { id: 'project-guid', name: 'ADO Project' } },
+          workItemRefs: [{ id: 12345 }],
+        });
+      }
       const route = segments.slice(apiIndex + 4);
       if (route[0] === 'pullrequests' && route.length === 1) return json({ value: options.noMergedPullRequest ? [] : [pullRequest] });
       if (route[0] === 'pullrequests' && route[1] && route[2] === 'iterations' && route.length === 3) {
@@ -138,7 +155,7 @@ function decisionFor(input: { project: QaProjectIdentity; run_id: string; revisi
   };
 }
 
-async function fixture(overrides: { noMergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean } = {}) {
+async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
   const store = new Store(':memory:', 'qa-runtime', 'staging');
   const config = projectConfig();
@@ -148,7 +165,7 @@ async function fixture(overrides: { noMergedPullRequest?: boolean; bridge?: QaEx
     config.qa!.limits.max_input_tokens_per_run = 6_000;
   }
   const scheduler = new ManualScheduler();
-  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest });
+  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest });
   let generationCalls = 0;
   const generation = {
     async generate(input: { project: QaProjectIdentity; request: any; context: any; context_batches?: any[]; prior_scenarios: Scenario[]; feedback: Array<{ scenario_id: string }> }) {
@@ -192,10 +209,30 @@ test('host-generated runs accept legacy qa.model configuration without calling i
   const f = await fixture({ hostGenerated: true });
   try {
     assert.equal(f.config.qa?.model?.endpoint, 'http://127.0.0.1:9124/generate', 'older configuration remains parseable');
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'host-no-model', requested_at: '2026-12-03T12:00:00.000Z' });
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'host-no-model', requested_at: '2026-12-03T12:00:00.000Z' });
     await f.scheduler.runAll();
     assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.generation_status, 'awaiting_generation');
     assert.equal(f.providers.calls.filter(call => call.includes('/generate')).length, 0, 'the configured legacy endpoint is never called in host-generation mode');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('MCP start validates the Azure DevOps work item before persistence and binds it to request identity', async () => {
+  const f = await fixture();
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const context = { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    await assert.rejects(f.runtime.workflowPort.start({ contract_version: 1, project, issue_key: 'DEMO-1', request_id: 'mcp-ado-start' }, context), /azure_devops_work_item_id/i);
+    assert.equal(f.store.qa.getRunByIdempotencyKey(project, 'mcp-ado-start'), null, 'missing ID is rejected before a run is persisted');
+
+    const request = { contract_version: 1 as const, project, issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'mcp-ado-start' };
+    const started = await f.runtime.workflowPort.start(request, context);
+    const repeated = await f.runtime.workflowPort.start(request, context);
+    assert.equal(repeated.run_id, started.run_id);
+    assert.equal(repeated.created, false);
+    await assert.rejects(f.runtime.workflowPort.start({ ...request, azure_devops_work_item_id: 54321 }, context), /different Jira issue or Azure DevOps work item/i);
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });
@@ -212,7 +249,7 @@ test('QA runtime composes fake Jira, verified Azure DevOps and fake generation p
   const f = await fixture({ bridge });
   try {
     const learningNodeCount = f.store.stats().nodes;
-    const request = { issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'start-demo-1', requested_at: '2026-12-03T12:00:00.000Z', max_scenarios: 20, max_evidence_chunks: 50 };
+    const request = { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'start-demo-1', requested_at: '2026-12-03T12:00:00.000Z', max_scenarios: 20, max_evidence_chunks: 50 };
     const started = f.runtime.start(request);
     assert.equal(started.created, true);
     assert.equal(f.runtime.start(request).created, false, 'same start request returns the persisted run');
@@ -300,7 +337,7 @@ test('QA runtime composes fake Jira, verified Azure DevOps and fake generation p
 test('an injected coordinator receives all bounded context batches, merges coverage, and retains token usage', async () => {
   const f = await fixture({ contextLimit: 2_700 });
   try {
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'batch-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'batch-start', requested_at: '2026-12-03T12:00:00.000Z' });
     await f.scheduler.runAll();
 
     const project = { project_id: 'qa-runtime', environment_id: 'staging' };
@@ -336,7 +373,7 @@ test('an injected coordinator receives all bounded context batches, merges cover
 test('host workflow blocks when mandatory context exceeds its budget and never calls the configured model', async () => {
   const f = await fixture({ contextLimit: 700, hostGenerated: true });
   try {
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'host-budget-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'host-budget-start', requested_at: '2026-12-03T12:00:00.000Z' });
     await f.scheduler.runAll();
     const project = { project_id: 'qa-runtime', environment_id: 'staging' };
     const run = f.store.qa.getRun(project, started.run_id);
@@ -353,14 +390,18 @@ test('host workflow blocks when mandatory context exceeds its budget and never c
 test('QA runtime fails closed for missing merge evidence, invalid identity, and bridge absence', async () => {
   const f = await fixture({ noMergedPullRequest: true });
   try {
-    assert.throws(() => f.runtime.start({ issue_key: 'demo-1', environment_id: 'staging', idempotency_key: 'invalid-key', requested_at: '2026-12-03T12:00:00.000Z' }), /uppercase Jira issue key/i);
+    assert.throws(() => f.runtime.start({ issue_key: 'demo-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'invalid-key', requested_at: '2026-12-03T12:00:00.000Z' }), /uppercase Jira issue key/i);
     const permittedBase = f.config.qa!.execution.environments[0]!.base_url;
     f.config.qa!.execution.environments[0]!.base_url = 'https://wrong-environment.example.test';
-    assert.throws(() => f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'wrong-origin', requested_at: '2026-12-03T12:00:00.000Z' }), /origin must match/i);
+    assert.throws(() => f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'wrong-origin', requested_at: '2026-12-03T12:00:00.000Z' }), /origin must match/i);
     f.config.qa!.execution.environments[0]!.base_url = permittedBase;
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'missing-pr', requested_at: '2026-12-03T12:00:00.000Z' });
+    assert.throws(() => f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'missing-work-item', requested_at: '2026-12-03T12:00:00.000Z' }), /azure_devops_work_item_id/i);
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'missing-pr', requested_at: '2026-12-03T12:00:00.000Z' });
     await f.scheduler.runAll();
     assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.status, 'blocked');
+    assert.equal(f.generationCalls(), 0, 'failed Azure DevOps collection never proceeds to scenario generation');
+    const noLinksStatus = await f.runtime.workflowPort.status({ contract_version: 1, project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id }, { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 });
+    assert.deepEqual(noLinksStatus.blocker_codes, ['no_linked_pull_requests']);
     assert.throws(() => f.runtime.status({ run_id: started.run_id, environment_id: 'production' }), /not configured and permitted/i);
     assert.throws(() => f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: ['not-a-scenario'] }), /not part of this QA run/i);
     const rejected = decisionFor({ project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id, revision: 'unknown', scenarios: [scenarioFrom('scenario-1', { project_id: 'qa-runtime', environment_id: 'staging' }, ['req-1'], [], 1, 'x')], decision: 'approve_and_execute', key: 'blocked' });
@@ -372,10 +413,24 @@ test('QA runtime fails closed for missing merge evidence, invalid identity, and 
   }
 });
 
+test('QA runtime reports linked but unmerged Azure DevOps PRs as ineligible', async () => {
+  const f = await fixture({ unmergedPullRequest: true });
+  try {
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'linked-unmerged', requested_at: '2026-12-03T12:00:00.000Z' });
+    await f.scheduler.runAll();
+    const status = await f.runtime.workflowPort.status({ contract_version: 1, project: { project_id: 'qa-runtime', environment_id: 'staging' }, run_id: started.run_id }, { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 });
+    assert.equal(status.lifecycle.status, 'blocked');
+    assert.deepEqual(status.blocker_codes, ['no_eligible_merged_pull_request']);
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test('QA cancellation is repeatable and conflicting idempotency reuse is rejected', async () => {
   const f = await fixture();
   try {
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'cancel-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'cancel-start', requested_at: '2026-12-03T12:00:00.000Z' });
     const cancel = { run_id: started.run_id, environment_id: 'staging', idempotency_key: 'cancel-operation', reason: 'User cancelled.' };
     assert.deepEqual(f.runtime.cancel(cancel), f.runtime.cancel(cancel));
     assert.throws(() => f.runtime.cancel({ ...cancel, reason: 'Different request.' }), /different request/i);
@@ -392,7 +447,7 @@ test('QA review rejection is persisted and never prepares an execution handoff',
   const bridge: QaExecutionBridge = { prepare: () => { prepared += 1; return { handoff_id: 'unexpected-handoff' }; } };
   const f = await fixture({ bridge });
   try {
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'reject-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    const started = f.runtime.start({ issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging', idempotency_key: 'reject-start', requested_at: '2026-12-03T12:00:00.000Z' });
     await f.scheduler.runAll();
     const generatedIds = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 25 }).scenarios.map(item => item.scenario_id);
     const details = f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: generatedIds });

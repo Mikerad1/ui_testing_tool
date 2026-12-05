@@ -119,7 +119,7 @@ test('authenticated HTTP MCP runs the approved QA workflow before handing off to
 
     const invalidKey = await call('qa_start', { issue_key: 'demo-1', environment_id: QA_ENVIRONMENT, idempotency_key: 'bad-key', requested_at: '2026-12-03T10:00:00.000Z' });
     assert.equal(invalidKey.isError, true, 'lowercase and inexact Jira keys are rejected by the adapter-local MCP schema');
-    const args = { issue_key: 'DEMO-1', environment_id: QA_ENVIRONMENT, idempotency_key: 'qa21-start-key', requested_at: '2026-12-03T10:00:00.000Z', max_scenarios: 5, max_evidence_chunks: 10 };
+    const args = { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: QA_ENVIRONMENT, idempotency_key: 'qa21-start-key', requested_at: '2026-12-03T10:00:00.000Z', max_scenarios: 5, max_evidence_chunks: 10 };
     const started = await call('qa_start', args);
     assert.equal(started.structuredContent.data.lifecycle.status, 'generating', 'start returns without awaiting generation');
     const duplicate = await call('qa_start', args);
@@ -192,7 +192,7 @@ test('stdio MCP fixture exposes the same QA tools and completes an asynchronous 
     for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_validate', 'qa_cancel', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_export', 'qa_report', 'qa_publish_report', 'qa_xray_create_tests']) {
       assert(listed.tools.some(tool => tool.name === name), `${name} is registered over stdio`);
     }
-    const args = { issue_key: 'DEMO-1', request_id: 'stdio-start-key' };
+    const args = { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'stdio-start-key' };
     phase = 'start run';
     const started = await client.callTool({ name: 'qa_start', arguments: args }) as any;
     assert.equal(started.structuredContent.data.lifecycle.status, 'generating');
@@ -250,7 +250,7 @@ test('multi-project QA runtime derives identity from selection and isolates enab
     const projectsList = await call('project_list');
     assert.deepEqual(projectsList.structuredContent.data.map((project: any) => project.project_id), ['qa21-project-a', 'qa21-project-b', 'qa21-project-disabled']);
     await call('project_select', { project_id: configA.project.id });
-    const args = { issue_key: 'DEMO-1', environment_id: QA_ENVIRONMENT, idempotency_key: 'same-project-scoped-key', requested_at: '2026-12-03T10:00:00.000Z' };
+    const args = { issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: QA_ENVIRONMENT, idempotency_key: 'same-project-scoped-key', requested_at: '2026-12-03T10:00:00.000Z' };
     const runA = await call('qa_start', args);
     await waitForReview(call, runA.structuredContent.data.run_id);
     await call('project_select', { project_id: configB.project.id });

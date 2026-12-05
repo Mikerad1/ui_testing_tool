@@ -9,6 +9,7 @@ import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
+import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
 import type { LearningWriter } from '../memory/learning-writer.js';
 import type { BrowserController } from '../browser/controller.js';
@@ -30,6 +31,7 @@ import {
   McpQaReviewRequestSchema, McpQaReviewResponseSchema,
   McpQaStartRequestSchema, McpQaStartResponseSchema,
   McpQaStatusRequestSchema, McpQaStatusResponseSchema,
+  AzureDevOpsWorkItemIdSchema,
   type QaProjectIdentity,
 } from '../qa/contracts/index.js';
 import { QaMcpError, qaMcpAuthorizationScopeHash, qaMcpFeedbackHash, type QaMcpHostAuthorization, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
@@ -46,6 +48,13 @@ export function originAllowed(origin: string | undefined, tokenMode: boolean, po
 }
 
 export type ServeProject={config:Config;store:Store;projectRoot:string;knowledgeRoot:string;learningWriter?:LearningWriter;createBrowser:()=>BrowserController};
+function projectListing(project: ServeProject) {
+  return {
+    project_id: project.config.project.id,
+    name: project.config.project.name,
+    qa_source_requirements: qaSourceRequirements(project.config.qa),
+  };
+}
 type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
@@ -130,13 +139,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     };
     const selectProject=async(projectId:string)=>{
       const project=projectById.get(projectId);if(!project)throw Error('invalid_input: unknown project id');
-      if(session.selectedProject?.config.project.id===projectId&&session.sessionBrowser)return{project_id:projectId,name:project.config.project.name};
+      if(session.selectedProject?.config.project.id===projectId&&session.sessionBrowser)return{...projectListing(project),browser_ready:session.applicationReady};
       coordination.releaseSession(session.id);
       if(session.ownsBrowser&&session.sessionBrowser){const previous=session.sessionBrowser;session.sessionBrowser=undefined;session.ownsBrowser=false;session.selectedProject=undefined;await previous.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}
       if(activeBrowserContexts>=maxBrowserContexts)throw Error(`capacity_exceeded: all ${maxBrowserContexts} browser contexts are in use`);
       activeBrowserContexts++;
       let nextBrowser:BrowserController|undefined;
-      try{nextBrowser=project.createBrowser();await nextBrowser.start();session.selectedProject=project;session.sessionBrowser=nextBrowser;session.ownsBrowser=true;session.applicationReady=false;return{project_id:projectId,name:project.config.project.name,browser_ready:false};}
+      try{nextBrowser=project.createBrowser();await nextBrowser.start();session.selectedProject=project;session.sessionBrowser=nextBrowser;session.ownsBrowser=true;session.applicationReady=false;return{...projectListing(project),browser_ready:false};}
       catch(error){await nextBrowser?.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);throw error;}
     };
     const setRequestHandler = mcp.server.setRequestHandler.bind(mcp.server);
@@ -147,7 +156,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         const text = result.content?.find((item: any) => item.type === 'text')?.text ?? 'Invalid tool input';
         if (!/input validation error/i.test(text)) return result;
         const qaTool = typeof request?.params?.name === 'string' && request.params.name.startsWith('qa_');
-        const envelope = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code: qaTool ? 'invalid_request' : 'invalid_input', message: qaTool ? 'QA tool arguments are invalid.' : text }, state_revision: session.sessionBrowser?.revision??0 };
+        const validationMessage = text.replace(/^Input validation error:\s*/i, '').slice(0, 500);
+        const envelope = { ok: false, project_id: session.selectedProject?.config.project.id??null, session_id: session.id, error: { code: qaTool ? 'invalid_request' : 'invalid_input', message: validationMessage || (qaTool ? 'QA tool arguments are invalid.' : text) }, state_revision: session.sessionBrowser?.revision??0 };
         return { ...result, isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }] };
       });
      const invokeTool = (fn: (args: any) => unknown | Promise<unknown>, memorySearch=false, responseLimit?:()=>number, qaOperation=false) => (args: any) => {
@@ -280,11 +290,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       };
       const qaPageLimit=(project:ServeProject,requested:number|undefined)=>Math.min(requested??10,25,project.config.qa!.limits.max_result_page_size);
       const qaByteLimit=(project:ServeProject)=>()=>project.config.qa!.limits.max_result_page_bytes;
-      const qaStartToolSchema=z.object({issue_key:z.string().min(1).max(25).refine(value=>value===value.trim()&&/^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),'Expected a Jira issue key in PROJECT-123 form'),request_id:z.string().min(1).max(256).optional()}).strict();
+      const qaStartToolSchema=z.object({issue_key:z.string().min(1).max(25).refine(value=>value===value.trim()&&/^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),'Expected a Jira issue key in PROJECT-123 form'),azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),request_id:z.string().min(1).max(256).optional()}).strict();
       if(qaProjectsEnabled&&(options.qaWorkflowProvider||qaRuntimes.size>0)&&options.qaProfile!=='legacy'){
-        strictTool('qa_start','Start an asynchronous QA draft for one exact Jira issue key. Repeating a supplied request_id is idempotent.',qaStartToolSchema,async a=>{
+        strictTool('qa_start','Start an asynchronous QA draft for one exact Jira issue key. Projects mapped to Azure DevOps require azure_devops_work_item_id. Repeating a supplied request_id with identical inputs is idempotent.',qaStartToolSchema,async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
-          const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,issue_key:a.issue_key,...(a.request_id?{request_id:a.request_id}:{})});
+          const jiraProjectKey=a.issue_key.slice(0,a.issue_key.lastIndexOf('-'));
+          if(requiresAzureDevOpsWorkItemId(project.config.qa,jiraProjectKey)&&a.azure_devops_work_item_id===undefined)qaError('invalid_request',`Jira project ${jiraProjectKey} uses Azure DevOps. Provide azure_devops_work_item_id as a positive 32-bit integer before starting QA.`);
+          const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,issue_key:a.issue_key,...(a.azure_devops_work_item_id===undefined?{}:{azure_devops_work_item_id:a.azure_devops_work_item_id}),...(a.request_id?{request_id:a.request_id}:{})});
           return qaResponse(McpQaStartResponseSchema,await port.start(request,qaContext(project)),project);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_status','Read the current QA stage, lifecycle, counts and blockers without advancing or restarting the run.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
@@ -371,8 +383,10 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           return qaResponse(McpQaXrayCreateTestsResponseSchema,await port.createXrayTests(request,qaContext(project,auth)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
       }
+       if(multiProject || qaProjectsEnabled){
+         tool('project_list','List hosted projects and their Jira-project QA source requirements',{},()=>projects.map(projectListing));
+       }
        if(multiProject){
-         tool('project_list','List the projects hosted by this UMB instance',{},()=>projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name})));
          tool('project_select','Select a project and create an isolated browser context for this MCP session',{project_id:z.string().min(1).max(120)},a=>selectProject(a.project_id));
        }
        const qaRuntime=()=>{
@@ -381,7 +395,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
          return runtime;
        };
        if(qaRuntimes.size>0&&options.qaProfile==='legacy'){
-         strictTool('qa_start','Start a durable QA run for exactly one Jira issue key. Reuse the same requested_at and idempotency_key when retrying the same request.',z.object({issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),requested_at:z.string().datetime({offset:true}),max_scenarios:z.number().int().min(1).max(100).optional(),max_evidence_chunks:z.number().int().min(0).max(500).optional()}).strict(),a=>qaRuntime().start(a,'umb-mcp'));
+         strictTool('qa_start','Start a durable QA run for exactly one Jira issue key. Projects mapped to Azure DevOps require azure_devops_work_item_id. Reuse the same request fields when retrying.',z.object({issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),requested_at:z.string().datetime({offset:true}),max_scenarios:z.number().int().min(1).max(100).optional(),max_evidence_chunks:z.number().int().min(0).max(500).optional()}).strict(),a=>qaRuntime().start(a,'umb-mcp'));
          strictTool('qa_status','Read bounded lifecycle and progress summary for a project-scoped QA run.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128)}).strict(),a=>qaRuntime().status(a));
          strictTool('qa_result','Read one bounded page of QA scenario summaries and coverage.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(25).optional()}).strict(),a=>qaRuntime().result(a));
          strictTool('qa_scenario_page','Read a bounded page of selected, validated BDD scenarios and its immutable scenario-set revision. Context packs and source text are never returned.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(5).optional()}).strict(),a=>qaRuntime().scenarioPage(a));

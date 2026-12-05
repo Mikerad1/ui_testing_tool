@@ -6,7 +6,7 @@ The older `QaProjectRuntime` argument shape remains available to programmatic ho
 
 ## Configuration
 
-Enabled QA requires an exact Jira issue source and an explicit provider/repository allowlist. One or both of Azure DevOps and GitHub can supply a merged pull request. If both providers are enabled, ambiguous or incomplete discovery fails closed. Changed-code evidence is normalized and bounded before it is added to the context pack. Jira links are followed only for same-project Jira issues through the configured Jira origin. Local UMB knowledge retrieval always remains available as the base context source.
+Enabled QA requires an exact Jira issue source and an explicit provider/repository allowlist. One or both of Azure DevOps and GitHub can supply a merged pull request. For Jira projects mapped to Azure DevOps, `qa_start` also requires the positive 32-bit `azure_devops_work_item_id`; that work item's linked pull request relations are the only Azure DevOps discovery source. UMB validates each reference against the configured organization, project, and repository allowlist and never scans repository history. The work item or linked PR metadata must contain the exact Jira key, with no contradictory Jira-key association. Missing or incomplete evidence fails closed. Changed-code evidence is normalized and bounded before it is added to the context pack. Jira links are followed only for same-project Jira issues through the configured Jira origin. Local UMB knowledge retrieval always remains available as the base context source.
 
 ```yaml
 qa:
@@ -59,6 +59,7 @@ Put credentials in the process environment or adjacent `.env` file, never in YAM
 export JIRA_EMAIL='qa-reader@example.test'
 export QA_JIRA_TOKEN='...'
 export QA_GITHUB_TOKEN='...'
+export QA_ADO_TOKEN='...'
 export XRAY_CLIENT_ID='...'
 export XRAY_API_KEY='...'
 export UMB_MCP_TOKEN='...'
@@ -71,7 +72,7 @@ The HTTP endpoint remains `/mcp`; stdio uses `umb mcp --stdio --config ./umb.con
 
 The default tool profile is the one expected by `umb-qa-workflow`:
 
-1. `qa_start({ issue_key, request_id })` starts a durable run for exactly one supplied Jira key. Reusing a request ID with the same issue returns the original run; reusing it for another issue conflicts. The worker collects evidence and budgeted context batches, then pauses at `awaiting_generation`.
+1. `project_list` and `project_select` expose `qa_source_requirements`; use the Jira project prefix to determine whether an Azure DevOps work item ID is required. `qa_start({ issue_key, azure_devops_work_item_id?, request_id })` starts a durable run for exactly one supplied Jira key and, when required, its Azure DevOps work item. The ID is part of request idempotency: a request ID can be retried only with the same Jira key and work item ID. The worker collects evidence and budgeted context batches, then pauses at `awaiting_generation`.
 2. `qa_status({ run_id })` reads progress without restarting work. Read `qa_result({ run_id, section: 'summary' })` and keep its `context_revision`. Before returning any source context, the default server asks once for MCP elicitation bound to the exact project, session, run, and revision. A decline, cancellation, or unsupported elicitation fails closed.
 3. Read every bounded page with `qa_result({ run_id, section: 'context', context_revision, cursor? })`. The calling agent generates BDD scenarios and calls `qa_validate({ run_id, context_revision, scenario_set_revision, scenarios, token_usage? })`. UMB returns bounded diagnostics for invalid submissions and leaves the run open. A valid set is immutable at `awaiting_review`. Host token usage is omitted unless the caller supplied actual counts.
 4. The host presents the complete scenario revision, coverage, assumptions, and target environment. `qa_review` can reject, request targeted changes, or approve the exact revision and selected scenarios. A change request returns the run to `awaiting_generation`; the host agent revises the selected scenarios and submits the full set again for validation. Approval uses MCP form elicitation bound to the exact project, environment, session, run, decision, revision, and selected scenario IDs. Tool arguments cannot create authorization.

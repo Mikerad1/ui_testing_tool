@@ -214,6 +214,28 @@ export type QaConfig = z.infer<typeof qaSchema>;
 export type QaExecutionEnvironment = QaConfig['execution']['environments'][number];
 export const qaConfigSchema = qaSchema;
 
+export type QaSourceRequirement = {
+  jira_project_key: string;
+  azure_devops_work_item_id_required: boolean;
+};
+
+/** Requirements are keyed by Jira project, not by the containing UMB project. */
+export function qaSourceRequirements(qa: QaConfig | undefined): QaSourceRequirement[] {
+  if (!qa?.enabled || !qa.sources) return [];
+  return qa.sources.project_repository_mappings.map(mapping => ({
+    jira_project_key: mapping.project_id,
+    azure_devops_work_item_id_required: qa.sources!.allowed_providers.includes('azure_devops')
+      && mapping.repositories.some(repository => repository.provider === 'azure_devops'),
+  }));
+}
+
+export function requiresAzureDevOpsWorkItemId(qa: QaConfig | undefined, jiraProjectKey: string): boolean {
+  if (!qa?.enabled || !qa.sources?.allowed_providers.includes('azure_devops')) return false;
+  const mapping = qa.sources.project_repository_mappings.find(candidate =>
+    candidate.project_id.toLowerCase() === jiraProjectKey.toLowerCase());
+  return Boolean(mapping?.repositories.some(repository => repository.provider === 'azure_devops'));
+}
+
 export function requireQaExecutionEnvironment(qa: QaConfig | undefined, environmentId: string): QaExecutionEnvironment {
   if (!qa?.enabled) throw new Error('QA is not enabled for this project');
   const environment = qa.execution.environments.find(candidate => candidate.id === environmentId);

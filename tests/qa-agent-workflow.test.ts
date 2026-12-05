@@ -52,11 +52,11 @@ function createFakeHost(port: FakeQaMcpWorkflowPort, events: TranscriptEvent[], 
   return {
     async call(name: string, args: Record<string, unknown> = {}): Promise<any> {
       events.push({ role: 'tool', name });
-      if (name === 'project_list') return [{ project_id: 'other-project', name: 'Other' }, { project_id: project.project_id, name: 'Storefront' }];
+      if (name === 'project_list') return [{ project_id: 'other-project', name: 'Other', qa_source_requirements: [] }, { project_id: project.project_id, name: 'Storefront', qa_source_requirements: [{ jira_project_key: 'SHOP', azure_devops_work_item_id_required: false }] }];
       if (name === 'project_select') {
         assert.equal(args.project_id, project.project_id);
         selected = project;
-        return { project_id: project.project_id, name: 'Storefront', browser_ready: false };
+        return { project_id: project.project_id, name: 'Storefront', browser_ready: false, qa_source_requirements: [{ jira_project_key: 'SHOP', azure_devops_work_item_id_required: false }] };
       }
       assert.deepEqual(selected, project, 'project-scoped QA tools require explicit project selection in this fixture');
       if (name === 'qa_start') {

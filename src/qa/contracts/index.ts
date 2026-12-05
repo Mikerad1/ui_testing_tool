@@ -6,6 +6,7 @@ export const QA_CONTRACT_VERSION = 1 as const;
 const stableIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const revisionSchema = z.string().min(1).max(256);
 const idempotencyKeySchema = z.string().min(1).max(256);
+export const AzureDevOpsWorkItemIdSchema = z.number().int().positive().max(2_147_483_647);
 const boundedSummarySchema = z.string().max(500);
 const timestampSchema = z.string().datetime({ offset: true });
 
@@ -610,6 +611,9 @@ export const QaFailureSchema = z.object({
     'invalid_request', 'not_found', 'conflict', 'stale_revision', 'invalid_scenario',
     'environment_mismatch', 'invalid_reference', 'provider_unavailable', 'generation_failed',
     'execution_failed', 'capacity_exceeded', 'cancelled', 'internal_error',
+    'missing_azure_devops_work_item_id', 'azure_devops_work_item_unavailable',
+    'no_linked_pull_requests', 'no_eligible_merged_pull_request', 'out_of_scope_pull_request',
+    'incomplete_evidence', 'conflicting_evidence',
   ]),
   message: z.string().min(1).max(1000),
   retryable: z.boolean(),
@@ -651,6 +655,7 @@ export const QaRunRequestSchema = z.object({
   requested_by: stableIdSchema,
   requested_at: timestampSchema,
   idempotency_key: idempotencyKeySchema,
+  azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
   limits: z.object({ max_scenarios: z.number().int().min(1).max(100), max_evidence_chunks: z.number().int().min(0).max(500) }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
@@ -851,6 +856,7 @@ export const McpQaStartRequestSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
   issue_key: mcpQaIssueKeySchema,
+  azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
   request_id: idempotencyKeySchema.optional(),
 }).strict();
 export type McpQaStartRequest = z.infer<typeof McpQaStartRequestSchema>;
@@ -880,6 +886,9 @@ export const McpQaStatusResponseSchema = z.object({
   blocker_codes: z.array(z.enum([
     'missing_source', 'no_merged_pull_request', 'conflicting_evidence', 'timeout', 'cancelled',
     'retry_exhausted', 'interrupted_execution', 'provider_failure', 'invalid_output',
+    'missing_azure_devops_work_item_id', 'azure_devops_work_item_unavailable',
+    'no_linked_pull_requests', 'no_eligible_merged_pull_request', 'out_of_scope_pull_request',
+    'incomplete_evidence',
   ])).max(20),
   summary: boundedSummarySchema,
 }).strict();
