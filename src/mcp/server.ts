@@ -25,6 +25,8 @@ import {
   McpQaExecutionRecordRequestSchema, McpQaExecutionRecordResponseSchema,
   McpQaExecutionStartRequestSchema, McpQaExecutionStartResponseSchema,
   McpQaResultRequestSchema, McpQaResultResponseSchema,
+  McpQaValidateRequestSchema, McpQaValidateResponseSchema,
+  McpQaXrayCreateTestsRequestSchema, McpQaXrayCreateTestsResponseSchema,
   McpQaReviewRequestSchema, McpQaReviewResponseSchema,
   McpQaStartRequestSchema, McpQaStartResponseSchema,
   McpQaStatusRequestSchema, McpQaStatusResponseSchema,
@@ -80,7 +82,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   for(const project of projects){
     if(!project.config.qa?.enabled||options.qaWorkflowProvider)continue;
     const overrides=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
-    qaRuntimes.set(project.config.project.id,new QaProjectRuntime({config:project.config,store:project.store,projectRoot:project.projectRoot},overrides));
+    qaRuntimes.set(project.config.project.id,new QaProjectRuntime({config:project.config,store:project.store,projectRoot:project.projectRoot,host_generated:options.qaProfile!=='legacy'},overrides));
   }
   const coordinationEntries=await Promise.all(projects.map(async project=>({projectId:project.config.project.id,rules:await CoordinationRules.load(project)})));
   const coordination=new CoordinationManager(coordinationEntries,multiProject);
@@ -190,14 +192,19 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         return project;
       };
       const qaIdentity=(project:ServeProject):QaProjectIdentity=>({project_id:project.config.project.id,environment_id:project.store.memoryEnvironment});
+      const contextAuthorizationCache=new Map<string,QaMcpHostAuthorization>();
       const requireQaPort=(project:ServeProject):QaMcpWorkflowPort=>{
         const port=options.qaWorkflowProvider?.(project) ?? qaRuntimes.get(project.config.project.id)?.workflowPort;
         if(!port)qaError('provider_unavailable','QA workflow providers are not wired for this project.');
         return port;
       };
-      const qaHostAuthorization=async(project:ServeProject,runId:string,request:Omit<QaMcpHostAuthorizationRequest,'project'|'session_id'|'run_id'>)=>{
+      const qaHostAuthorization=async(project:ServeProject,runId:string,request:Omit<QaMcpHostAuthorizationRequest,'project'|'session_id'|'run_id'>):Promise<QaMcpHostAuthorization|undefined>=>{
         const scopedRequest:QaMcpHostAuthorizationRequest={project:qaIdentity(project),session_id:session.id,run_id:runId,...request};
         const scope_hash=qaMcpAuthorizationScopeHash(scopedRequest);
+        if(request.action==='context_read'){
+          const cached=contextAuthorizationCache.get(scope_hash);
+          if(cached)return cached;
+        }
         if(options.qaHostAuthorization){
           try{
             const authorization=await options.qaHostAuthorization(scopedRequest);
@@ -205,7 +212,10 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(request.action==='review'&&authorization.review_authorized&&authorization.review_authorization_scope_hash!==scope_hash)return undefined;
             if(request.action==='review'&&authorization.execution_authorization?.scope_hash!==scope_hash)return undefined;
             if(request.action==='evidence_read'&&authorization.evidence_read_authorized&&authorization.evidence_read_scope_hash!==scope_hash)return undefined;
+            if(request.action==='context_read'&&authorization.context_read_authorized&&authorization.context_read_scope_hash!==scope_hash)return undefined;
             if(request.action==='publish_report'&&authorization.report_publication_authorization?.scope_hash!==scope_hash)return undefined;
+            if(request.action==='create_xray_tests'&&authorization.xray_creation_authorization?.scope_hash!==scope_hash)return undefined;
+            if(request.action==='context_read'&&authorization.context_read_authorized)contextAuthorizationCache.set(scope_hash,authorization);
             return authorization;
           }catch{return undefined;}
         }
@@ -213,7 +223,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           ? `Decision: ${request.review!.decision}\nRevision: ${request.review!.revision}\nSelected scenarios: ${request.review!.scenario_ids.join(', ') || '(none)'}\nFeedback entries: ${request.review!.feedback_count}\nFeedback digest: ${request.review!.feedback_sha256}${request.review!.feedback_preview?.length ? `\nFeedback preview:\n${request.review!.feedback_preview.map(item=>`- ${item}`).join('\n')}` : ''}`
           : request.action==='evidence_read'
             ? `Evidence page cursor: ${request.evidence!.cursor ?? '(first page)'}\nEvidence page limit: ${request.evidence!.limit}`
-            : `Jira issue: ${request.issue_key}\nJira site: ${request.site}\nOperation: ${request.operation}`;
+            : request.action==='context_read'
+              ? `Context revision: ${request.context!.context_revision}\nSource context will be returned in bounded pages for this run.`
+              : request.action==='create_xray_tests'
+              ? `Jira issue: ${request.xray!.source_issue_key}\nJira site: ${request.xray!.jira_site}\nXray Cloud site: ${request.xray!.site}\nOperation: ${request.xray!.operation}\nScenario revision: ${request.xray!.scenario_set_revision}\nScenario IDs: ${request.xray!.scenario_ids.join(', ')}`
+                : `Jira issue: ${request.issue_key}\nJira site: ${request.site}\nOperation: ${request.operation}`;
         const message=`Authorize this QA operation?\nProject: ${scopedRequest.project.project_id}\nEnvironment: ${scopedRequest.project.environment_id}\nSession: ${scopedRequest.session_id}\nRun: ${scopedRequest.run_id}\nAction: ${scopedRequest.action}\n${detail}\n\nThis confirmation applies only to the exact scope shown above.`;
         try{
           const response=await session.server.server.elicitInput({
@@ -231,6 +245,16 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             ...(request.review!.decision==='approve_and_execute'?{execution_authorization:{source:'authenticated_host' as const,explicit_human_approval:true as const,authorization_id:authorizationId,authorized_at,scope_hash}}:{}),
           } satisfies QaMcpHostAuthorization;
           if(request.action==='evidence_read')return{review_authorized:false,evidence_read_authorized:true,evidence_read_scope_hash:scope_hash} satisfies QaMcpHostAuthorization;
+          if(request.action==='context_read'){
+            const authorization={review_authorized:false,evidence_read_authorized:false,context_read_authorized:true,context_read_scope_hash:scope_hash} satisfies QaMcpHostAuthorization;
+            contextAuthorizationCache.set(scope_hash,authorization);
+            return authorization;
+          }
+          if(request.action==='create_xray_tests')return{
+            review_authorized:false,
+            evidence_read_authorized:false,
+            xray_creation_authorization:{source:'authenticated_host',explicit_human_approval:true,authorization_id:authorizationId,authorized_at,source_issue_key:request.xray!.source_issue_key,jira_site:request.xray!.jira_site,site:request.xray!.site,operation:request.xray!.operation,scenario_set_revision:request.xray!.scenario_set_revision,scenario_ids:request.xray!.scenario_ids,scope_hash},
+          } satisfies QaMcpHostAuthorization;
           return{
             review_authorized:false,
             evidence_read_authorized:false,
@@ -267,13 +291,19 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaStatusRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id});
           return qaResponse(McpQaStatusResponseSchema,await port.status(request,qaContext(project)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
-        strictTool('qa_result','Read the compact QA summary or a bounded scenario-summary, full review-scenario, evidence, or approved execution-handoff page. Evidence pages require trusted-host authorization.',z.object({run_id:z.string().min(1).max(128),section:z.enum(['summary','scenarios','scenario_details','evidence','execution_handoff']).optional(),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
+        strictTool('qa_result','Read the compact QA summary or a bounded scenario, context, evidence, or approved execution-handoff page. Context pages require one-time consent for the exact run and context revision; evidence pages require trusted-host authorization.',z.object({run_id:z.string().min(1).max(128),section:z.enum(['summary','scenarios','scenario_details','evidence','context','execution_handoff']).optional(),context_revision:z.string().min(1).max(256).optional(),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict().refine(value=>value.section!=='context'||Boolean(value.context_revision),'Context pages require context_revision.'),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),section=a.section??'summary';
-          const request=McpQaResultRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,section,limit:qaPageLimit(project,a.limit),...(a.cursor?{cursor:a.cursor}:{})});
-          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,{action:'evidence_read',evidence:{cursor:request.cursor,limit:request.limit}}):undefined;
+          const request=McpQaResultRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,section,limit:qaPageLimit(project,a.limit),...(a.context_revision?{context_revision:a.context_revision}:{}),...(a.cursor?{cursor:a.cursor}:{})});
+          const auth=section==='evidence'?await qaHostAuthorization(project,a.run_id,{action:'evidence_read',evidence:{cursor:request.cursor,limit:request.limit}})
+            :section==='context'?await qaHostAuthorization(project,a.run_id,{action:'context_read',context:{context_revision:request.context_revision!}}):undefined;
           if(section==='evidence'&&!auth?.evidence_read_authorized)qaError('unauthorized','Evidence excerpts require explicit user authorization from the trusted host.');
           if(section==='evidence'&&auth?.evidence_read_scope_hash!==qaMcpAuthorizationScopeHash({project:identity,session_id:session.id,run_id:a.run_id,action:'evidence_read',evidence:{cursor:request.cursor,limit:request.limit}}))qaError('unauthorized','Evidence authorization does not match this exact page request.');
+          if(section==='context'&&(!auth?.context_read_authorized||auth.context_read_scope_hash!==qaMcpAuthorizationScopeHash({project:identity,session_id:session.id,run_id:a.run_id,action:'context_read',context:{context_revision:request.context_revision!}})))qaError('unauthorized','Returning QA source context requires one-time confirmation for this exact run and context revision.');
           return qaResponse(McpQaResultResponseSchema,await port.result(request,qaContext(project,auth)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_validate','Validate host-generated BDD scenarios against the current bounded context revision, Gherkin syntax, evidence references, duplicate rules, and full requirement coverage. Valid scenarios become an immutable review revision.',z.object({run_id:z.string().min(1).max(128),context_revision:z.string().min(1).max(256),scenario_set_revision:z.string().min(1).max(256),scenarios:z.array(z.unknown()).min(1).max(100),token_usage:z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),z.number().int().min(0).max(1_000_000_000)).optional()}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),request=McpQaValidateRequestSchema.parse({contract_version:1,project:qaIdentity(project),...a});
+          return qaResponse(McpQaValidateResponseSchema,await port.validate(request,qaContext(project)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_cancel','Cancel generation/revision or request a cooperative stop for active QA execution.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaCancelRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,idempotency_key:`qa-cancel:${a.run_id}`});
@@ -323,6 +353,22 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!publication||publication.issue_key!==a.issue_key||publication.site!==a.site||publication.operation!==QA_REPORT_PUBLICATION_OPERATION||publication.scope_hash!==publicationScope)qaError('unauthorized','Jira publication requires fresh trusted-host authorization for this exact issue, site, and operation.');
           }
           return runtime.publishReport(qaIdentity(project),a.run_id,{issue_key:a.issue_key,site:a.site,write:a.write},qaContext(project,auth));
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_xray_create_tests','Create one Xray Cloud Test issue per validated scenario, linked to the exact source Jira issue. Dry-run is the default; writes require fresh confirmation for the source issue, Xray site, scenario revision, selection, and operation.',z.object({run_id:z.string().min(1).max(128),source_issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),scenario_set_revision:z.string().min(1).max(256),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100).optional(),dry_run:z.boolean().default(true)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),request=McpQaXrayCreateTestsRequestSchema.parse({contract_version:1,project:qaIdentity(project),...a});
+          const jiraSite=project.config.qa!.sources!.providers.find(provider=>provider.id==='jira');
+          if(!request.dry_run&&!request.scenario_ids)qaError('invalid_request','Xray writes require the exact scenario_ids selection to be authorized.');
+          const xraySite=project.config.qa!.xray?.endpoint??'https://xray.cloud.getxray.app';
+          const scenarioIds=request.scenario_ids??[];
+          if(!jiraSite||jiraSite.id!=='jira')qaError('provider_unavailable','Jira source is not configured for Xray creation.');
+          const jiraOrigin=new URL(jiraSite.endpoint).origin;
+          const auth=request.dry_run?undefined:await qaHostAuthorization(project,a.run_id,{action:'create_xray_tests',xray:{source_issue_key:request.source_issue_key,jira_site:jiraOrigin,site:xraySite,operation:'create_xray_tests',scenario_set_revision:request.scenario_set_revision,scenario_ids:scenarioIds}});
+          if(!request.dry_run){
+            const xray=auth?.xray_creation_authorization;
+            const scope=qaMcpAuthorizationScopeHash({project:qaIdentity(project),session_id:session.id,run_id:a.run_id,action:'create_xray_tests',xray:{source_issue_key:request.source_issue_key,jira_site:jiraOrigin,site:xraySite,operation:'create_xray_tests',scenario_set_revision:request.scenario_set_revision,scenario_ids:scenarioIds}});
+            if(!xray||xray.source_issue_key!==request.source_issue_key||xray.jira_site!==jiraOrigin||xray.site!==xraySite||xray.operation!=='create_xray_tests'||xray.scenario_set_revision!==request.scenario_set_revision||JSON.stringify([...xray.scenario_ids].sort())!==JSON.stringify([...scenarioIds].sort())||xray.scope_hash!==scope)qaError('unauthorized','Xray Test creation requires fresh trusted-host authorization for the exact validated scenario scope.');
+          }
+          return qaResponse(McpQaXrayCreateTestsResponseSchema,await port.createXrayTests(request,qaContext(project,auth)),project,a.run_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
       }
        if(multiProject){

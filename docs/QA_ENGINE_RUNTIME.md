@@ -33,9 +33,12 @@ qa:
     max_context_tokens: 16384
     reserved_output_tokens: 2000
     max_input_tokens_per_run: 16384
-  model:
-    endpoint: http://127.0.0.1:8080/generate
-    credential_env: QA_MODEL_TOKEN
+  # Optional Xray Cloud integration. Credentials are separate from Jira.
+  xray:
+    enabled: true
+    endpoint: https://xray.cloud.getxray.app
+    client_id_env: XRAY_CLIENT_ID
+    api_key_env: XRAY_API_KEY
   execution:
     environments:
       - id: staging
@@ -46,9 +49,9 @@ memory:
   environment: staging
 ```
 
-The QA execution environment ID must match `memory.environment`, and its URL origin must match `project.base_url`. Only `local`, `test`, and `staging` environments with `safe_test_data: true` are permitted. Jira, Azure DevOps, and GitHub use configured HTTPS endpoints; loopback HTTP is permitted for the model and test application. A model provider is required to generate scenarios; without one, the run records a provider failure. Remote models require `external_data_policy.allow_source_data: true`. Unverified YAML seeds are omitted unless `memory.trust_yaml_seeds: true` is set.
+The QA execution environment ID must match `memory.environment`, and its URL origin must match `project.base_url`. Only `local`, `test`, and `staging` environments with `safe_test_data: true` are permitted. Jira, Azure DevOps, GitHub, and Xray Cloud use configured HTTPS endpoints; loopback HTTP is permitted for the test application. A server-side generation model is not required: the calling agent generates scenarios from authorized context pages. The legacy `qa.model` setting is accepted and emits a deprecation warning, but the default workflow never calls it. Xray is opt-in and uses its own `client_id_env` and `api_key_env`; Xray credentials are not Jira credentials. Unverified YAML seeds are omitted unless `memory.trust_yaml_seeds: true` is set.
 
-The context builder keeps the QA-01 `ContextPack` contract unchanged and stores a separate, versioned batch manifest. It budgets the serialized request, full context pack, and instructions within `max_context_tokens` (including `reserved_output_tokens`), then admits or truncates optional excerpts within `max_input_tokens_per_run`. The default token counter is a conservative UTF-8 byte estimate; a host can inject a model-specific counter. The configured output reserve is sent to the generation provider as its per-batch output ceiling, and reported overages fail validation. Targeted revisions remeasure their context, selected scenarios, and feedback before provider access. Runs stop before generation when required context cannot fit. Context budget, omission counts, bounded omission samples, measured generation inputs, and cumulative provider token usage appear in summaries and reports. Raw packs are never returned by MCP.
+The context builder keeps the QA-01 `ContextPack` contract unchanged and stores a separate, versioned batch manifest. It budgets the serialized context and instructions within `max_context_tokens` (including `reserved_output_tokens`), then admits or truncates optional excerpts within `max_input_tokens_per_run`. The default token counter is a conservative UTF-8 byte estimate; a host can inject a model-specific counter. The output reserve is exposed as planning metadata for the calling agent; it is not sent to a server generation provider. Targeted revisions reuse the current context revision and selected scenario/feedback scope. Runs stop before host generation when required context cannot fit. Context budget, omission counts, bounded omission samples, measured inputs, and any supplied host token usage appear in summaries and reports; missing host token usage remains absent. Context packs are returned only through authorized context pages.
 
 Put credentials in the process environment or adjacent `.env` file, never in YAML:
 
@@ -56,7 +59,8 @@ Put credentials in the process environment or adjacent `.env` file, never in YAM
 export JIRA_EMAIL='qa-reader@example.test'
 export QA_JIRA_TOKEN='...'
 export QA_GITHUB_TOKEN='...'
-export QA_MODEL_TOKEN='...'
+export XRAY_CLIENT_ID='...'
+export XRAY_API_KEY='...'
 export UMB_MCP_TOKEN='...'
 umb serve --config ./umb.config.yaml
 ```
@@ -67,18 +71,20 @@ The HTTP endpoint remains `/mcp`; stdio uses `umb mcp --stdio --config ./umb.con
 
 The default tool profile is the one expected by `umb-qa-workflow`:
 
-1. `qa_start({ issue_key, request_id })` starts a durable run for exactly one supplied Jira key. Reusing a request ID with the same issue returns the original run; reusing it for another issue conflicts.
-2. `qa_status({ run_id })` reads progress without restarting work. `qa_result` returns a compact summary or bounded pages of scenarios, full scenario details, authorized evidence excerpts, or an already claimed execution handoff.
-3. The host presents the complete scenario revision, coverage, assumptions, and selected scope. The default server uses MCP form elicitation to ask for confirmation of the exact project, environment, session, run, decision, revision, and selected scenario IDs. It denies the operation if the client does not support elicitation or the user declines or cancels. Injected host authorizers remain supported, but their attestation must echo the computed scope hash. Tool arguments cannot create authorization.
-4. `qa_execution_start` atomically claims the approved manifest and returns bounded scenario pages. It does not launch a second browser or runner. The same UMB session uses the installed `umb-ui-testing` skill with existing coordination, browser, `test_assert`, and `test_report` tools.
-5. `qa_execution_record` validates supplied run/assertion/evidence references against actual assertion evidence in the selected Store, project, environment, active host session, and execution attempt. A `passed` outcome requires a matching passing assertion. Outcomes and verified refs are persisted; restart recovery marks an interrupted claim so browser actions are not replayed.
-6. `qa_report` reads bounded report pages. `qa_export` writes local Markdown, JSON, and Gherkin files beneath the configured artifacts directory. Identical files can be reused; conflicting content is not overwritten unless `overwrite: true` is explicitly supplied.
-7. `qa_publish_report` is separate from report retrieval and export. It defaults to a dry-run. A write needs a fresh elicitation (or injected host authorization) bound to the exact project, environment, session, run, Jira issue, site, and `publish_qa_report` operation. The runtime publishes only to the issue used to start the run, and the publisher performs a bounded preflight before its one comment write.
+1. `qa_start({ issue_key, request_id })` starts a durable run for exactly one supplied Jira key. Reusing a request ID with the same issue returns the original run; reusing it for another issue conflicts. The worker collects evidence and budgeted context batches, then pauses at `awaiting_generation`.
+2. `qa_status({ run_id })` reads progress without restarting work. Read `qa_result({ run_id, section: 'summary' })` and keep its `context_revision`. Before returning any source context, the default server asks once for MCP elicitation bound to the exact project, session, run, and revision. A decline, cancellation, or unsupported elicitation fails closed.
+3. Read every bounded page with `qa_result({ run_id, section: 'context', context_revision, cursor? })`. The calling agent generates BDD scenarios and calls `qa_validate({ run_id, context_revision, scenario_set_revision, scenarios, token_usage? })`. UMB returns bounded diagnostics for invalid submissions and leaves the run open. A valid set is immutable at `awaiting_review`. Host token usage is omitted unless the caller supplied actual counts.
+4. The host presents the complete scenario revision, coverage, assumptions, and target environment. `qa_review` can reject, request targeted changes, or approve the exact revision and selected scenarios. A change request returns the run to `awaiting_generation`; the host agent revises the selected scenarios and submits the full set again for validation. Approval uses MCP form elicitation bound to the exact project, environment, session, run, decision, revision, and selected scenario IDs. Tool arguments cannot create authorization.
+5. `qa_xray_create_tests` is a separate optional call available for a validated revision at `awaiting_review`. It defaults to dry-run; a write requires fresh MCP elicitation bound to the Jira and Xray sites, exact source issue, run, scenario revision/selection, and operation. It imports Cucumber features into Xray Cloud, creating one Test per scenario associated with the source Jira issue. It does not require QA execution approval. An ambiguous import outcome is persisted and never automatically replayed.
+6. After execution approval, `qa_execution_start` atomically claims the approved manifest and returns bounded scenario pages. It does not launch a second browser or runner. The same UMB session uses the installed `umb-ui-testing` skill with existing coordination, browser, `test_assert`, and `test_report` tools.
+7. `qa_execution_record` validates supplied run/assertion/evidence references against actual assertion evidence in the selected Store, project, environment, active host session, and execution attempt. A `passed` outcome requires a matching passing assertion. Outcomes and verified refs are persisted; restart recovery marks an interrupted claim so browser actions are not replayed.
+8. `qa_report` reads bounded report pages. `qa_export` writes local Markdown, JSON, and Gherkin files beneath the configured artifacts directory. Identical files can be reused; conflicting content is not overwritten unless `overwrite: true` is explicitly supplied.
+9. `qa_publish_report` is separate from report retrieval and export. It defaults to a dry-run. A write needs a fresh elicitation (or injected host authorization) bound to the exact project, environment, session, run, Jira issue, site, and `publish_qa_report` operation. The runtime publishes only to the issue used to start the run, and the publisher performs a bounded preflight before its one comment write.
 
-Evidence excerpts require trusted-host authorization. Provider payloads and context packs are not exposed by MCP result tools. The report view caps each scenario page at 25, uses configured response-byte limits, and returns artifact refs only for existing managed exports. Jira publication never happens from report retrieval, skill execution, or local export.
+Context and evidence pages require trusted-host authorization. Provider payloads are not exposed; the bounded context-pack batches are returned only through the one-time authorized `context` section. The report view caps each scenario page at 25, uses configured response-byte limits, and returns artifact refs only for existing managed exports. Xray and Jira publication never happen from report retrieval, skill execution, or local export.
 
 ## Runtime composition and verification boundary
 
-The default per-project runtime composes configured Jira, Azure DevOps/GitHub, same-project linked Jira context, changed-code analysis, local UMB knowledge retrieval, scenario generation and validation, SQLite QA persistence, report rendering/export, and the separately authorized Jira publisher. `qaWorkflowProvider` remains an injection point for host adapters and fixtures; the CLI path no longer depends on it to register the expected tool profile.
+The default per-project runtime composes configured Jira, Azure DevOps/GitHub, same-project linked Jira context, changed-code analysis, local UMB knowledge retrieval, context batching, host-scenario validation, SQLite QA persistence, report rendering/export, and separately authorized Jira/Xray publishers. The caller's model generates scenarios; UMB has no generation endpoint dependency. `qaWorkflowProvider` remains an injection point for host adapters and fixtures; the CLI path no longer depends on it to register the expected tool profile.
 
 The repository tests can prove the logical workflow with fixture providers, a loopback application, MCP elicitation fixtures, and the ordinary UMB browser/assertion tools. They cannot prove that a user's Codex or Copilot client recognizes the installed `umb-qa-workflow` skill; install it with the steps above, confirm that the client exposes the QA tools and invokes the skill, then perform one fixture or non-production client smoke check. No GitHub issue/project state or live Jira write is part of this code audit.

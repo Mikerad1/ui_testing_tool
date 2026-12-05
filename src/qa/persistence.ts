@@ -32,7 +32,7 @@ const MAX_STAGE_RESULT_BYTES = 20_000_000;
 const MAX_LEASE_MS = 15 * 60_000;
 const TERMINAL_GENERATION = new Set(['rejected', 'blocked', 'cancelled']);
 
-export type QaGenerationStatus = 'generating' | 'awaiting_review' | 'revising' | 'rejected' | 'approved_for_execution' | 'blocked' | 'cancelled';
+export type QaGenerationStatus = 'generating' | 'awaiting_generation' | 'awaiting_review' | 'revising' | 'rejected' | 'approved_for_execution' | 'blocked' | 'cancelled';
 export type QaExecutionStatus = 'not_started' | 'executing' | 'completed' | 'partial' | 'blocked' | 'cancelled';
 export type QaTokenUsage = Readonly<Record<string, number>>;
 export type QaStageDependency = { source_ref: SourceRef; content_hash: string };
@@ -75,6 +75,7 @@ export type QaScenarioSetWrite = {
   scenarios: readonly Scenario[];
   coverage: CoverageReport;
   summary?: string;
+  token_usage?: QaTokenUsage;
 };
 export type QaScenarioSetResult = { created: boolean; manifest_hash: string; scenario_set_revision: string };
 export type QaDecisionResult = { created: boolean; decision: Decision };
@@ -85,6 +86,7 @@ export type QaExecutionResultInput = {
   evidence_refs?: readonly ExecutionReference[];
   reason?: string;
 };
+export type QaXrayImportSnapshot = { status: 'in_flight' | 'completed' | 'ambiguous' | 'failed'; result?: unknown };
 const QaExecutionResultInputSchema = z.object({
   request_id: z.string().min(1).max(256),
   scenario_id: z.string().min(1).max(128),
@@ -142,6 +144,7 @@ type QaRunRow = {
   created_at: string;
   updated_at: string;
   finished_at: string | null;
+  host_generation_pending: number;
 };
 
 function canonicalJson(value: unknown): string {
@@ -203,12 +206,13 @@ function parseSourceRef(input: unknown): SourceRef {
   }
 }
 
-function lifecycle(row: Pick<QaRunRow, 'generation_status' | 'execution_status'>): QaRunLifecycle {
-  const status = row.execution_status === 'not_started' ? row.generation_status : row.execution_status;
+function lifecycle(row: Pick<QaRunRow, 'generation_status' | 'execution_status'> & Partial<Pick<QaRunRow, 'host_generation_pending'>>): QaRunLifecycle {
+  const generationStatus = row.host_generation_pending === 1 ? 'awaiting_generation' : row.generation_status;
+  const status = row.execution_status === 'not_started' ? generationStatus : row.execution_status;
   try {
     return QaRunLifecycleSchema.parse({
       status,
-      generation_status: row.generation_status,
+      generation_status: generationStatus,
       execution_status: row.execution_status,
     }) as QaRunLifecycle;
   } catch {
@@ -377,7 +381,7 @@ export class QaPersistence {
       token_usage: tokenUsage,
       ...(failure === undefined ? {} : { failure }),
       cancel_requested: row.cancel_requested === 1,
-      resumable: (row.generation_status === 'generating' || row.generation_status === 'revising') && row.active_job_owner === null,
+      resumable: row.host_generation_pending !== 1 && (row.generation_status === 'generating' || row.generation_status === 'revising') && row.active_job_owner === null,
       created_at: row.created_at,
       updated_at: row.updated_at,
       ...(row.finished_at ? { finished_at: row.finished_at } : {}),
@@ -392,6 +396,42 @@ export class QaPersistence {
       'SELECT run_id FROM qa_runs WHERE project_id=? AND environment_id=? AND idempotency_key=?',
     ).get(project.project_id, project.environment_id, idempotencyKey) as { run_id: string } | undefined;
     return row ? this.getRun(project, row.run_id) : null;
+  }
+
+  getXrayImport(projectInput: unknown, runId: string, revision: string, selectionHash: string): QaXrayImportSnapshot | null {
+    const project = this.#assertProject(projectInput);
+    const row = this.#database.prepare('SELECT status,result_json FROM qa_xray_imports WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_set_revision=? AND selection_hash=?')
+      .get(project.project_id, project.environment_id, runId, revision, selectionHash) as { status: QaXrayImportSnapshot['status']; result_json: string | null } | undefined;
+    return row ? { status: row.status, ...(row.result_json ? { result: parseJson(row.result_json, 'Xray import result') } : {}) } : null;
+  }
+
+  beginXrayImport(projectInput: unknown, runId: string, revisionInput: string, selectionHashInput: string): boolean {
+    const project = this.#assertProject(projectInput);
+    const revision = ensureString(revisionInput, 'Xray scenario-set revision', 256);
+    const selectionHash = ensureString(selectionHashInput, 'Xray selection hash', 64);
+    if (!/^[a-f0-9]{64}$/.test(selectionHash)) throw new QaPersistenceError('invalid_request', 'Xray selection hash is invalid');
+    return this.#database.transaction(() => {
+      const run = this.#findRun(project, runId);
+      if (run.current_scenario_set_revision !== revision || run.host_generation_pending === 1 || run.generation_status !== 'awaiting_review') {
+        throw new QaPersistenceError('stale_revision', 'Xray import requires the current validated QA scenario revision');
+      }
+      const inserted = this.#database.prepare("INSERT OR IGNORE INTO qa_xray_imports(project_id,environment_id,run_id,scenario_set_revision,selection_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,'in_flight',?,?)")
+        .run(project.project_id, project.environment_id, runId, revision, selectionHash, this.#nowIso(), this.#nowIso()).changes;
+      if (inserted === 0) {
+        const retried = this.#database.prepare("UPDATE qa_xray_imports SET status='in_flight',result_json=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_set_revision=? AND selection_hash=? AND status='failed'")
+          .run(this.#nowIso(), project.project_id, project.environment_id, runId, revision, selectionHash).changes;
+        return retried === 1;
+      }
+      return inserted === 1;
+    }).immediate();
+  }
+
+  finishXrayImport(projectInput: unknown, runId: string, revision: string, selectionHash: string, status: 'completed' | 'ambiguous' | 'failed', result: unknown): void {
+    const project = this.#assertProject(projectInput);
+    const json = boundedJson(result, 200_000, 'Xray import result');
+    const changed = this.#database.prepare('UPDATE qa_xray_imports SET status=?,result_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_set_revision=? AND selection_hash=? AND status=\'in_flight\'')
+      .run(status, json, this.#nowIso(), project.project_id, project.environment_id, runId, revision, selectionHash).changes;
+    if (changed !== 1) throw new QaPersistenceError('invalid_state', 'Xray import outcome is no longer writable');
   }
 
   /** Read one consistent, project-scoped report snapshot without exposing ContextPack evidence. */
@@ -462,7 +502,7 @@ export class QaPersistence {
     const expiry = new Date(now.getTime() + leaseMs).toISOString();
     return this.#database.transaction(() => {
       const row = this.#findRun(project, runId);
-      if (row.execution_status !== 'not_started' ||
+      if (row.host_generation_pending === 1 || row.execution_status !== 'not_started' ||
         !['generating', 'revising', 'approved_for_execution'].includes(row.generation_status)) {
         throw new QaPersistenceError('invalid_state', 'QA run is not eligible for generation work');
       }
@@ -476,6 +516,15 @@ export class QaPersistence {
       ).run(restartingApproved ? 1 : 0, restartingApproved ? 1 : 0, restartingApproved ? 1 : 0, owner, expiry, nowIso, project.project_id, project.environment_id, runId);
       return { claimed, owner_id: owner, lease_expires_at: expiry };
     }).immediate();
+  }
+
+  markAwaitingHostGeneration(projectInput: unknown, runId: string, ownerInput: string): void {
+    const project = this.#assertProject(projectInput);
+    const owner = stableOwner(ownerInput);
+    const changed = this.#database.prepare(
+      "UPDATE qa_runs SET host_generation_pending=1,generation_status='generating',active_job_owner=NULL,owner_lease_expires_at=NULL,summary='QA context is ready for host scenario generation.',finished_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=? AND execution_status='not_started' AND generation_status IN ('generating','revising')",
+    ).run(this.#nowIso(), project.project_id, project.environment_id, runId, owner).changes;
+    if (changed !== 1) throw new QaPersistenceError('active_owner_conflict', 'QA run could not be handed to host scenario generation');
   }
 
   renewGenerationLease(projectInput: unknown, runId: string, ownerInput: string, leaseMs = 60_000): string {
@@ -546,7 +595,7 @@ export class QaPersistence {
       }
       if (row.active_job_owner !== owner) throw new QaPersistenceError('active_owner_conflict', 'QA generation is not owned by this worker');
       this.#database.prepare(
-        'UPDATE qa_runs SET generation_status=?,summary=?,failure_json=?,cancel_requested=CASE WHEN ? THEN 1 ELSE cancel_requested END,active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=?',
+        'UPDATE qa_runs SET generation_status=?,host_generation_pending=0,summary=?,failure_json=?,cancel_requested=CASE WHEN ? THEN 1 ELSE cancel_requested END,active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=?',
       ).run(outcome, summary, failureJson, outcome === 'cancelled' ? 1 : 0, now, now, project.project_id, project.environment_id, runId, owner);
     }).immediate();
   }
@@ -563,7 +612,7 @@ export class QaPersistence {
         throw new QaPersistenceError('invalid_state', 'QA run cannot be cancelled in its current state');
       }
       const changed = this.#database.prepare(
-        'UPDATE qa_runs SET generation_status=\'cancelled\',summary=?,failure_json=?,cancel_requested=1,approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND execution_status=\'not_started\'',
+        'UPDATE qa_runs SET generation_status=\'cancelled\',host_generation_pending=0,summary=?,failure_json=?,cancel_requested=1,approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND execution_status=\'not_started\'',
       ).run(summary, failureJson, now, now, project.project_id, project.environment_id, runId).changes;
       return changed === 1;
     }).immediate();
@@ -879,9 +928,10 @@ export class QaPersistence {
     const now = this.#nowIso();
     return this.#database.transaction(() => {
       const run = this.#findRun(project, input.run_id);
-      if (run.active_job_owner !== owner || run.execution_status !== 'not_started' ||
+      const hostWrite = owner === 'qa-host' && run.host_generation_pending === 1;
+      if ((!hostWrite && run.active_job_owner !== owner) || run.execution_status !== 'not_started' ||
         !['generating', 'revising', 'awaiting_review', 'approved_for_execution'].includes(run.generation_status)) {
-        throw new QaPersistenceError('active_owner_conflict', 'QA scenario revision is not owned by an active generation worker');
+        throw new QaPersistenceError('active_owner_conflict', 'QA scenario revision is not owned by the active generation worker or host handoff');
       }
       const existingSet = this.#database.prepare(
         'SELECT manifest_hash FROM qa_scenario_sets WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_set_revision=?',
@@ -889,8 +939,8 @@ export class QaPersistence {
       if (existingSet) {
         if (existingSet.manifest_hash !== manifestHash) throw new QaPersistenceError('conflict', 'Scenario set revision is immutable');
         this.#database.prepare(
-          'UPDATE qa_runs SET generation_status=CASE WHEN generation_status=\'revising\' THEN \'awaiting_review\' ELSE generation_status END,active_job_owner=NULL,owner_lease_expires_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=?',
-        ).run(now, project.project_id, project.environment_id, input.run_id, owner);
+          'UPDATE qa_runs SET generation_status=CASE WHEN generation_status IN (\'revising\',\'generating\') THEN \'awaiting_review\' ELSE generation_status END,host_generation_pending=0,active_job_owner=NULL,owner_lease_expires_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
+        ).run(now, project.project_id, project.environment_id, input.run_id);
         return { created: false, manifest_hash: manifestHash, scenario_set_revision: input.scenario_set_revision };
       }
       for (const scenario of scenarios) {
@@ -916,13 +966,20 @@ export class QaPersistence {
         'INSERT INTO qa_scenario_sets(project_id,environment_id,run_id,scenario_set_revision,manifest_hash,manifest_json,coverage_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
       ).run(project.project_id, project.environment_id, input.run_id, input.scenario_set_revision, manifestHash, manifestJson, canonicalJson(coverage), now);
       this.#database.prepare(
-        'UPDATE qa_runs SET generation_status=\'awaiting_review\',execution_status=\'not_started\',current_scenario_set_revision=?,approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',summary=?,coverage_json=?,failure_json=NULL,active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
+        'UPDATE qa_runs SET generation_status=\'awaiting_review\',host_generation_pending=0,execution_status=\'not_started\',current_scenario_set_revision=?,approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',summary=?,coverage_json=?,failure_json=NULL,active_job_owner=NULL,owner_lease_expires_at=NULL,finished_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
       ).run(input.scenario_set_revision, input.summary ?? 'QA scenarios are ready for review.', canonicalJson(coverage), now, project.project_id, project.environment_id, input.run_id);
+      if (input.token_usage && Object.keys(input.token_usage).length) {
+        const stored = parseTokenUsage(parseJson(this.#findRun(project, input.run_id).token_usage_json, 'QA token usage'));
+        const totals = { ...stored };
+        for (const [key, value] of Object.entries(input.token_usage)) totals[`host_${key}`] = (totals[`host_${key}`] ?? 0) + value;
+        this.#database.prepare('UPDATE qa_runs SET token_usage_json=? WHERE project_id=? AND environment_id=? AND run_id=?')
+          .run(canonicalJson(totals), project.project_id, project.environment_id, input.run_id);
+      }
       return { created: true, manifest_hash: manifestHash, scenario_set_revision: input.scenario_set_revision };
     }).immediate();
   }
 
-  recordDecision(projectInput: unknown, runId: string, decisionInput: unknown): QaDecisionResult {
+  recordDecision(projectInput: unknown, runId: string, decisionInput: unknown, options: { await_host_generation?: boolean } = {}): QaDecisionResult {
     const project = this.#assertProject(projectInput);
     let decision: Decision;
     try {
@@ -966,8 +1023,8 @@ export class QaPersistence {
         ).run(decision.decision_id, canonicalJson(decision.selected_scenario_ids), decision.rationale || 'QA scenarios were approved for execution.', now, project.project_id, project.environment_id, runId);
       } else if (decision.decision === 'request_changes') {
         this.#database.prepare(
-          'UPDATE qa_runs SET generation_status=\'revising\',approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',summary=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
-        ).run(decision.rationale || 'QA scenarios need revision.', now, project.project_id, project.environment_id, runId);
+          "UPDATE qa_runs SET generation_status=?,host_generation_pending=?,approved_decision_id=NULL,approved_scenario_ids_json='[]',summary=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?",
+        ).run(options.await_host_generation ? 'generating' : 'revising', options.await_host_generation ? 1 : 0, decision.rationale || 'QA scenarios need revision.', now, project.project_id, project.environment_id, runId);
       } else {
         this.#database.prepare(
           'UPDATE qa_runs SET generation_status=\'rejected\',approved_decision_id=NULL,approved_scenario_ids_json=\'[]\',summary=?,finished_at=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',

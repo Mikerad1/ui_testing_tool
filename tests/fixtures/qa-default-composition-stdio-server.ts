@@ -15,7 +15,7 @@ const config = qaFixtureConfig(root, projectId, appPort, 7317, 'QA_STDIO_UNUSED_
 await mkdir(path.join(root, '.umb'), { recursive: true });
 const store = new Store(config.memory.database, projectId, QA_ENVIRONMENT);
 const browser = new BrowserController(config, root);
-const state = { issueReads: [] as string[], adoReads: [] as string[], writes: 0, generationCalls: 0 };
+const state = { issueReads: [] as string[], adoReads: [] as string[], writes: 0, generationCalls: 0, xrayCalls: [] as string[] };
 const environment = {
   ...process.env,
   JIRA_EMAIL: 'qa-fixture@example.test',

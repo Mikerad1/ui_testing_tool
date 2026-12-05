@@ -536,6 +536,15 @@ export const ScenarioSchema = z.object({
 /** Scenario objects are revisioned snapshots; consumers must treat all nested data as immutable. */
 export type Scenario = DeepReadonly<z.infer<typeof ScenarioSchema>>;
 
+/** Host-facing scenario input. UMB supplies the active project, source provenance,
+ * scenario revision, and content hash after checking the caller's BDD content. */
+export const QaHostScenarioInputSchema = ScenarioSchema.innerType().omit({ project: true, revision: true, content_hash: true, source_refs: true, provenance: true }).extend({
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  content_hash: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  confidence: ConfidenceSchema.optional(),
+}).strict();
+export type QaHostScenarioInput = z.infer<typeof QaHostScenarioInputSchema>;
+
 export const CoverageReportSchema = z.object({
   total_requirements: z.number().int().min(0).max(250),
   covered_requirement_ids: z.array(stableIdSchema).max(250),
@@ -611,12 +620,12 @@ export const QaFailureSchema = z.object({
 export type QaFailure = z.infer<typeof QaFailureSchema>;
 
 export const QaRunStatusSchema = z.enum([
-  'generating', 'awaiting_review', 'revising', 'rejected', 'approved_for_execution',
+  'generating', 'awaiting_generation', 'awaiting_review', 'revising', 'rejected', 'approved_for_execution',
   'executing', 'completed', 'partial', 'blocked', 'cancelled',
 ]);
 export type QaRunStatus = z.infer<typeof QaRunStatusSchema>;
 
-export const QaGenerationStatusSchema = z.enum(['generating', 'awaiting_review', 'revising', 'rejected', 'approved_for_execution', 'blocked', 'cancelled']);
+export const QaGenerationStatusSchema = z.enum(['generating', 'awaiting_generation', 'awaiting_review', 'revising', 'rejected', 'approved_for_execution', 'blocked', 'cancelled']);
 export const QaExecutionStatusSchema = z.enum(['not_started', 'executing', 'completed', 'partial', 'blocked', 'cancelled']);
 
 export const QaRunLifecycleSchema = z.object({
@@ -863,6 +872,7 @@ export const McpQaStatusResponseSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
   run_id: stableIdSchema,
+  context_revision: revisionSchema.optional(),
   lifecycle: QaRunLifecycleSchema,
   updated_at: timestampSchema,
   stage: z.enum(['queued', 'collection', 'requirements', 'context_pack', 'generation', 'validation', 'review', 'execution']).optional(),
@@ -920,17 +930,29 @@ const mcpQaEvidenceExcerptSchema = z.object({
 }).strict();
 
 export const McpQaResultRequestSchema = mcpQaRunAddressSchema.extend({
-  section: z.enum(['summary', 'scenarios', 'scenario_details', 'evidence', 'execution_handoff']).default('summary'),
+  section: z.enum(['summary', 'scenarios', 'scenario_details', 'evidence', 'context', 'execution_handoff']).default('summary'),
+  context_revision: revisionSchema.optional(),
   cursor: z.string().min(1).max(256).optional(),
   limit: z.number().int().min(1).max(25).default(10),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if (value.section === 'context' && !value.context_revision) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['context_revision'], message: 'Context pages require the revision shown in the QA summary or status' });
+});
 export type McpQaResultRequest = z.infer<typeof McpQaResultRequestSchema>;
+
+export const McpQaContextBatchSchema = z.object({
+  batch_id: stableIdSchema,
+  index: z.number().int().min(0).max(249),
+  total: z.number().int().min(1).max(250),
+  requirement_ids: z.array(stableIdSchema).max(250),
+  context: ContextPackSchema,
+}).strict();
 
 export const McpQaResultResponseSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
   run_id: stableIdSchema,
-  section: z.enum(['summary', 'scenarios', 'scenario_details', 'evidence', 'execution_handoff']),
+  section: z.enum(['summary', 'scenarios', 'scenario_details', 'evidence', 'context', 'execution_handoff']),
+  context_revision: revisionSchema.optional(),
   result: mcpQaResultSummarySchema,
   scenarios: z.array(ScenarioSummarySchema).max(25).optional(),
   /** Complete immutable BDD records for review before execution approval. */
@@ -938,17 +960,18 @@ export const McpQaResultResponseSchema = z.object({
   /** Scenario-set revision shared by every scenario_details page for this run. */
   scenario_set_revision: revisionSchema.optional(),
   evidence: z.array(mcpQaEvidenceExcerptSchema).max(25).optional(),
+  context_batches: z.array(McpQaContextBatchSchema).max(5).optional(),
   handoff_scenarios: z.array(ScenarioSchema).max(25).optional(),
   local_references: z.array(mcpQaOpaqueReferenceSchema).max(100).optional(),
   next_cursor: z.string().min(1).max(256).optional(),
 }).strict().superRefine((value, ctx) => {
-  if (value.section === 'summary' && (value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.handoff_scenarios || value.next_cursor)) {
+  if (value.section === 'summary' && (value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.context_batches || value.handoff_scenarios || value.next_cursor)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['section'], message: 'Summary results cannot contain section pages' });
   }
-  if (value.section === 'scenarios' && (!value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.handoff_scenarios)) {
+  if (value.section === 'scenarios' && (!value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.context_batches || value.handoff_scenarios)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenarios'], message: 'Scenario results must contain only a scenario page' });
   }
-  if (value.section === 'scenario_details' && (!value.scenario_details || !value.scenario_set_revision || value.scenarios || value.evidence || value.handoff_scenarios)) {
+  if (value.section === 'scenario_details' && (!value.scenario_details || !value.scenario_set_revision || value.scenarios || value.evidence || value.context_batches || value.handoff_scenarios)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['scenario_details'], message: 'Scenario detail results require a scenario-set revision and only a full scenario page' });
   }
   if (value.section === 'scenario_details' && value.scenario_details) {
@@ -963,14 +986,66 @@ export const McpQaResultResponseSchema = z.object({
       ids.add(scenario.scenario_id);
     });
   }
-  if (value.section === 'evidence' && (!value.evidence || value.scenarios || value.scenario_details || value.scenario_set_revision || value.handoff_scenarios)) {
+  if (value.section === 'evidence' && (!value.evidence || value.scenarios || value.scenario_details || value.scenario_set_revision || value.context_batches || value.handoff_scenarios)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence'], message: 'Evidence results must contain only an evidence page' });
   }
-  if (value.section === 'execution_handoff' && (!value.handoff_scenarios || value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence)) {
+  if (value.section === 'context' && (!value.context_revision || !value.context_batches || value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.handoff_scenarios)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['context_batches'], message: 'Context results require a revision and only bounded context batches' });
+  }
+  if (value.section === 'execution_handoff' && (!value.handoff_scenarios || value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.context_batches)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['handoff_scenarios'], message: 'Execution handoff results must contain only a bounded handoff page' });
   }
 });
 export type McpQaResultResponse = z.infer<typeof McpQaResultResponseSchema>;
+
+export const McpQaValidationDiagnosticSchema = z.object({
+  code: z.string().min(1).max(64),
+  message: z.string().min(1).max(500),
+  scenario_id: stableIdSchema.optional(),
+  requirement_id: stableIdSchema.optional(),
+}).strict();
+export const McpQaValidateRequestSchema = mcpQaRunAddressSchema.extend({
+  context_revision: revisionSchema,
+  scenario_set_revision: revisionSchema,
+  scenarios: z.array(z.unknown()).min(1).max(100),
+  token_usage: QaTokenUsageSchema.optional(),
+}).strict();
+export type McpQaValidateRequest = z.infer<typeof McpQaValidateRequestSchema>;
+export const McpQaValidateResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  context_revision: revisionSchema,
+  valid: z.boolean(),
+  scenario_set_revision: revisionSchema.optional(),
+  coverage: CoverageReportSchema.optional(),
+  diagnostics: z.array(McpQaValidationDiagnosticSchema).max(100),
+}).strict().superRefine((value, ctx) => {
+  if (value.valid && (!value.scenario_set_revision || !value.coverage || value.diagnostics.some(item => item.code.startsWith('error')))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['valid'], message: 'Valid QA validation requires a revision and coverage without errors' });
+  }
+});
+export type McpQaValidateResponse = z.infer<typeof McpQaValidateResponseSchema>;
+
+export const McpQaXrayCreateTestsRequestSchema = mcpQaRunAddressSchema.extend({
+  source_issue_key: mcpQaIssueKeySchema,
+  scenario_set_revision: revisionSchema,
+  scenario_ids: z.array(stableIdSchema).min(1).max(100).optional(),
+  dry_run: z.boolean().default(true),
+}).strict();
+export type McpQaXrayCreateTestsRequest = z.infer<typeof McpQaXrayCreateTestsRequestSchema>;
+export const McpQaXrayCreateTestsResponseSchema = z.object({
+  contract_version: z.literal(QA_CONTRACT_VERSION),
+  project: QaProjectIdentitySchema,
+  run_id: stableIdSchema,
+  source_issue_key: mcpQaIssueKeySchema,
+  scenario_set_revision: revisionSchema,
+  status: z.enum(['dry_run', 'created', 'ambiguous', 'failed']),
+  scenario_count: z.number().int().min(1).max(100),
+  test_issues: z.array(z.object({ scenario_id: stableIdSchema, issue_key: mcpQaIssueKeySchema.optional() }).strict()).max(100),
+  summary: boundedSummarySchema,
+}).strict();
+export type McpQaXrayCreateTestsResponse = z.infer<typeof McpQaXrayCreateTestsResponseSchema>;
 
 export const McpQaCancelRequestSchema = mcpQaRunAddressSchema.extend({
   idempotency_key: idempotencyKeySchema,

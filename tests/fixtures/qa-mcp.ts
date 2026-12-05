@@ -18,7 +18,6 @@ export function qaFixtureConfig(root: string, projectId: string, appPort: number
       ],
       project_repository_mappings: [{ project_id: 'DEMO', repositories: [{ provider: 'azure_devops', project_id: 'Fixture Project', repository: 'checkout' }] }],
     },
-    model: { endpoint: 'http://127.0.0.1:9124/generate' },
     execution: { environments: [{ id: QA_ENVIRONMENT, base_url: `http://127.0.0.1:${appPort}`, classification: 'staging', safe_test_data: true }] },
   });
   return {

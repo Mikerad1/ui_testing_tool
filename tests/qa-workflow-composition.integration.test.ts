@@ -15,7 +15,7 @@ import { Store } from '../src/memory/store.js';
 import { BrowserController } from '../src/browser/controller.js';
 import { serve } from '../src/mcp/server.js';
 import { QA_REPORT_PUBLICATION_OPERATION } from '../src/qa/jira-report-publisher.js';
-import { qaFixtureConfig, qaFixtureOverrides, QA_ENVIRONMENT } from './fixtures/qa-mcp.js';
+import { qaFixtureConfig, QA_ENVIRONMENT } from './fixtures/qa-mcp.js';
 import { qaCompositionProviderFetch } from './fixtures/qa-composition-provider.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -50,6 +50,25 @@ async function waitForStatus(call: (name: string, args: Record<string, unknown>)
   throw new Error(`QA generation did not reach ${expected} before the fixture deadline.`);
 }
 
+function hostScenario(requirement: any, index: number, evidenceIds: string[] = [], suffix = '') {
+  const scenarioId = `host-scenario-${index + 1}`;
+  const requirementId = requirement.requirement_id as string;
+  return {
+    scenario_id: scenarioId,
+    title: `Verify ${requirement.title}${suffix}`.slice(0, 300),
+    description: 'Check the user-visible checkout outcome.',
+    requirement_ids: [requirementId],
+    ...(evidenceIds.length ? { evidence_ids: evidenceIds } : {}),
+    steps: [
+      { step_id: `${scenarioId}-given`, keyword: 'given', instruction: 'A valid checkout is ready to submit.', requirement_ids: [requirementId] },
+      { step_id: `${scenarioId}-when`, keyword: 'when', instruction: 'The user completes the checkout.', requirement_ids: [requirementId] },
+      { step_id: `${scenarioId}-then`, keyword: 'then', instruction: 'A confirmation is displayed.', requirement_ids: [requirementId] },
+    ],
+    test_type: 'positive',
+    confidence: 0.9,
+  };
+}
+
 test('default HTTP composition collects Jira and ADO evidence, revises, approves, records browser evidence, and reports safely', { timeout: 90_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-qa-composition-'));
   const app = createServer((_request, response) => response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>Checkout fixture</title><h1>Checkout complete</h1>'));
@@ -60,12 +79,13 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
   const previousToken = process.env[tokenEnv];
   process.env[tokenEnv] = token;
   const config = qaFixtureConfig(root, 'qa-composition-http', appPort, mcpPort, tokenEnv);
+  config.qa = (await import('../src/config/qa.js')).qaConfigSchema.parse({ ...config.qa, model: undefined, xray: { enabled: true, client_id_env: 'XRAY_FIXTURE_CLIENT_ID', api_key_env: 'XRAY_FIXTURE_API_KEY' } });
   const store = new Store(':memory:', config.project.id, QA_ENVIRONMENT);
   const browser = new BrowserController(config, root);
-  const state = { issueReads: [] as string[], adoReads: [] as string[], writes: 0, generationCalls: 0 };
-  const generation = qaFixtureOverrides().generation!;
-  const environment = { ...process.env, JIRA_EMAIL: 'qa-fixture@example.test', QA_FIXTURE_JIRA_TOKEN: 'fixture-jira-token', QA_FIXTURE_ADO_TOKEN: 'fixture-ado-token' };
+  const state = { issueReads: [] as string[], adoReads: [] as string[], writes: 0, generationCalls: 0, xrayCalls: [] as string[] };
+  const environment = { ...process.env, JIRA_EMAIL: 'qa-fixture@example.test', QA_FIXTURE_JIRA_TOKEN: 'fixture-jira-token', QA_FIXTURE_ADO_TOKEN: 'fixture-ado-token', XRAY_FIXTURE_CLIENT_ID: 'fixture-client-id', XRAY_FIXTURE_API_KEY: 'fixture-api-key' };
   let explicitExecutionApproval = false;
+  let declineNextXrayConfirmation = false;
   let cancelNextElicitation = false;
   const elicitationMessages: string[] = [];
   let stop: (() => Promise<void>) | undefined;
@@ -77,7 +97,7 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     stop = await serve(config, store, browser, {
       projectRoot: root,
       knowledgeRoot: config.knowledge.path,
-      qaRuntimeOverrides: { fetch: qaCompositionProviderFetch(state), environment, generation },
+      qaRuntimeOverrides: { fetch: qaCompositionProviderFetch(state), environment },
     });
     const endpoint = `http://127.0.0.1:${mcpPort}/mcp`;
     transport = new StreamableHTTPClientTransport(new URL(endpoint), {
@@ -91,13 +111,17 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
         cancelNextElicitation = false;
         return { action: 'cancel' };
       }
+      if (declineNextXrayConfirmation && request.params.message.includes('Action: create_xray_tests')) {
+        declineNextXrayConfirmation = false;
+        return { action: 'decline' };
+      }
       if (request.params.message.includes('Decision: approve_and_execute') && !explicitExecutionApproval) return { action: 'decline' };
       return { action: 'accept', content: { approved: true } };
     });
     await client.connect(transport);
     const call = (name: string, args: Record<string, unknown> = {}) => client!.callTool({ name, arguments: args }) as Promise<any>;
     const toolNames = new Set((await client.listTools()).tools.map(tool => tool.name));
-    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_report', 'qa_export', 'qa_publish_report', 'browser_navigate', 'test_assert']) {
+    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_validate', 'qa_xray_create_tests', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_report', 'qa_export', 'qa_publish_report', 'browser_navigate', 'test_assert']) {
       assert(toolNames.has(name), `${name} is exposed by the normal QA-enabled server composition`);
     }
 
@@ -107,7 +131,7 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     assert.equal(duplicate.structuredContent.data.run_id, started.structuredContent.data.run_id);
     assert.equal(duplicate.structuredContent.data.created, false);
     const runId = started.structuredContent.data.run_id as string;
-    await waitForStatus(call, runId, 'awaiting_review');
+    await waitForStatus(call, runId, 'awaiting_generation');
     const initialSummary = await call('qa_result', { run_id: runId, section: 'summary' });
     assert.equal(initialSummary.structuredContent.data.result.context_budget.status, 'complete');
     assert.equal(initialSummary.structuredContent.data.result.context_budget.batch_count, 1);
@@ -121,6 +145,31 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     assert(state.adoReads.some(value => value.endsWith('/items')), 'the provider read immutable content at the merge revision');
 
     cancelNextElicitation = true;
+    const deniedContext = await call('qa_result', { run_id: runId, section: 'context', context_revision: initialSummary.structuredContent.data.context_revision });
+    assert.equal(deniedContext.structuredContent.error.code, 'unauthorized', 'declined context elicitation prevents source evidence from being returned');
+    const contextPages: any[] = [];
+    let contextCursor: string | undefined;
+    do {
+      const page = await call('qa_result', { run_id: runId, section: 'context', context_revision: initialSummary.structuredContent.data.context_revision, ...(contextCursor ? { cursor: contextCursor } : {}) });
+      contextPages.push(page.structuredContent.data);
+      contextCursor = page.structuredContent.data.next_cursor;
+    } while (contextCursor);
+    assert(contextPages.length > 0);
+    assert(contextPages.every(page => page.context_revision === initialSummary.structuredContent.data.context_revision));
+    const contextRequirements = contextPages.flatMap(page => page.context_batches.flatMap((batch: any) => batch.context.requirements));
+    const contextEvidenceIds = contextPages.flatMap(page => page.context_batches.flatMap((batch: any) => batch.context.evidence.map((item: any) => item.evidence_id)));
+    const hostScenarios = contextRequirements.map((requirement: any, index: number) => hostScenario(requirement, index, contextEvidenceIds));
+    const invalidScenarios = structuredClone(hostScenarios);
+    invalidScenarios[0].evidence_ids = ['outside-authorized-context'];
+    const invalidValidation = await call('qa_validate', { run_id: runId, context_revision: initialSummary.structuredContent.data.context_revision, scenario_set_revision: 'invalid-host-set', scenarios: invalidScenarios });
+    assert.equal(invalidValidation.structuredContent.data.valid, false);
+    assert(invalidValidation.structuredContent.data.diagnostics.some((item: any) => item.code === 'error_unknown_evidence'));
+    assert.equal((await call('qa_status', { run_id: runId })).structuredContent.data.lifecycle.generation_status, 'awaiting_generation', 'invalid scenario submissions leave the run open for correction');
+    const validated = await call('qa_validate', { run_id: runId, context_revision: initialSummary.structuredContent.data.context_revision, scenario_set_revision: 'host-scenario-set-1', scenarios: hostScenarios });
+    assert.equal(validated.structuredContent.data.valid, true, JSON.stringify(validated.structuredContent));
+    assert.equal(state.generationCalls, 0, 'the default composition never calls a server-side generation endpoint');
+
+    cancelNextElicitation = true;
     const cancelledEvidenceRead = await call('qa_result', { run_id: runId, section: 'evidence', limit: 10 });
     assert.equal(cancelledEvidenceRead.structuredContent.error.code, 'unauthorized', 'cancelling the MCP consent prompt denies the read');
     const evidencePage = await call('qa_result', { run_id: runId, section: 'evidence', limit: 10 });
@@ -131,7 +180,24 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     const scenario = initial.structuredContent.data.scenario_details[0];
     const initialRevision = initial.structuredContent.data.scenario_set_revision;
     assert(scenario.steps.length > 0, 'the generated scenario passed schema and BDD validation');
-    assert(scenario.source_refs.some((reference: any) => reference.source_type === 'implementation'), 'generated scenarios retain the collected implementation source');
+    assert(scenario.source_refs.some((reference: any) => reference.source_type === 'observed_evidence'), 'host scenarios retain references to selected evidence from the collected implementation diffs');
+    const duplicateValidation = await call('qa_validate', { run_id: runId, context_revision: initialSummary.structuredContent.data.context_revision, scenario_set_revision: 'host-scenario-set-1', scenarios: hostScenarios });
+    assert.equal(duplicateValidation.structuredContent.data.valid, true, 'retrying the exact host submission is idempotent');
+
+    const xrayDryRun = await call('qa_xray_create_tests', { run_id: runId, source_issue_key: 'DEMO-1', scenario_set_revision: initialRevision, dry_run: true });
+    assert.equal(xrayDryRun.structuredContent.data.status, 'dry_run');
+    declineNextXrayConfirmation = true;
+    const declinedXray = await call('qa_xray_create_tests', { run_id: runId, source_issue_key: 'DEMO-1', scenario_set_revision: initialRevision, scenario_ids: [scenario.scenario_id], dry_run: false });
+    assert.equal(declinedXray.structuredContent.error.code, 'unauthorized', 'declined Xray confirmation cannot authorize a Jira write');
+    const xrayCreated = await call('qa_xray_create_tests', { run_id: runId, source_issue_key: 'DEMO-1', scenario_set_revision: initialRevision, scenario_ids: [scenario.scenario_id], dry_run: false });
+    assert.equal(xrayCreated.structuredContent.data.status, 'created', JSON.stringify(xrayCreated.structuredContent));
+    assert.equal(xrayCreated.structuredContent.data.test_issues[0].issue_key, 'XRAY-10');
+    assert.deepEqual(state.xrayCalls, ['POST /api/v2/authenticate', 'POST /api/v2/import/feature']);
+    const xrayRetry = await call('qa_xray_create_tests', { run_id: runId, source_issue_key: 'DEMO-1', scenario_set_revision: initialRevision, scenario_ids: [scenario.scenario_id], dry_run: false });
+    assert.equal(xrayRetry.structuredContent.data.status, 'created');
+    assert.equal(xrayRetry.structuredContent.data.test_issues[0].issue_key, 'XRAY-10');
+    assert.equal(state.xrayCalls.length, 2, 'a completed Xray import is returned without replaying the external write');
+    assert(elicitationMessages.some(message => message.includes('Jira issue: DEMO-1') && message.includes('create_xray_tests') && message.includes(initialRevision)), 'Xray creation prompts for its exact source issue and scenario revision without requiring QA review approval');
 
     const revisionRequest = {
       run_id: runId,
@@ -142,10 +208,17 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
       request_id: 'default-composition-revision',
     };
     const requested = await call('qa_review', revisionRequest);
-    assert.equal(requested.structuredContent.data.lifecycle.generation_status, 'revising');
+    assert.equal(requested.structuredContent.data.lifecycle.generation_status, 'awaiting_generation');
     const requestedAgain = await call('qa_review', revisionRequest);
     assert.equal(requestedAgain.structuredContent.data.created, false, 'review retries return the durable decision without replaying revision work');
-    await waitForStatus(call, runId, 'awaiting_review');
+    const revisedContext = await call('qa_result', { run_id: runId, section: 'context', context_revision: initialSummary.structuredContent.data.context_revision });
+    const revisedRequirements = revisedContext.structuredContent.data.context_batches.flatMap((batch: any) => batch.context.requirements);
+    const revisedInputs = revisedRequirements.map((requirement: any, index: number) => hostScenario(requirement, index, contextEvidenceIds, index === 0 ? ' revised' : ''));
+    const revisedScenarioInput = revisedInputs.find((item: any) => item.scenario_id === scenario.scenario_id)!;
+    revisedScenarioInput.title = `${revisedScenarioInput.title} revised`;
+    revisedScenarioInput.description = `${revisedScenarioInput.description} Clarifies the confirmation assertion.`;
+    const revisedValidation = await call('qa_validate', { run_id: runId, context_revision: initialSummary.structuredContent.data.context_revision, scenario_set_revision: 'host-scenario-set-2', scenarios: revisedInputs });
+    assert.equal(revisedValidation.structuredContent.data.valid, true, JSON.stringify(revisedValidation.structuredContent));
     const revisedPage = await call('qa_result', { run_id: runId, section: 'scenario_details', limit: 10 });
     const revisedScenario = revisedPage.structuredContent.data.scenario_details[0];
     const revisedRevision = revisedPage.structuredContent.data.scenario_set_revision;
@@ -203,6 +276,7 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     assert.equal(report.structuredContent.data.scenarios[0].evidence_count, 3);
     assert.equal(report.structuredContent.data.context_budget.batch_count, 1);
     assert(report.structuredContent.data.token_usage.context_input_tokens > 0, 'the read-only report retains context and provider token details');
+    assert.equal(report.structuredContent.data.token_usage.host_input_tokens, undefined, 'host token usage remains absent when the caller does not provide it');
     const exported = await call('qa_export', { run_id: runId });
     assert.equal(exported.structuredContent.data.artifact_refs.length, 3);
     assert.deepEqual(new Set(exported.structuredContent.data.artifact_refs.map((item: any) => item.format)), new Set(['markdown', 'json', 'gherkin']));
@@ -251,7 +325,7 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
   }
 });
 
-test('default stdio composition completes the approved Jira, browser, evidence, and report workflow', { timeout: 120_000 }, async () => {
+test('default stdio composition uses host-generated scenarios and completes browser, evidence, and report workflow', { timeout: 120_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-qa-composition-stdio-'));
   const app = createServer((_request, response) => response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>Checkout fixture</title><h1>Checkout complete</h1>'));
   const appPort = await listen(app);
@@ -269,28 +343,31 @@ test('default stdio composition completes the approved Jira, browser, evidence, 
     await client.connect(transport);
     const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<any>;
     const tools = new Set((await client.listTools()).tools.map(tool => tool.name));
-    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_report', 'qa_export', 'browser_navigate', 'test_assert', 'test_report']) {
+    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_validate', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_report', 'qa_export', 'browser_navigate', 'test_assert', 'test_report']) {
       assert(tools.has(name), `${name} is exposed over stdio by the normal QA-enabled server composition`);
     }
 
     const started = await call('qa_start', { issue_key: 'DEMO-1', request_id: 'stdio-composition-start' });
     assert.equal(started.structuredContent.ok, true, JSON.stringify(started.structuredContent));
     const runId = started.structuredContent.data.run_id as string;
-    await waitForStatus(call, runId, 'awaiting_review');
+    await waitForStatus(call, runId, 'awaiting_generation');
     const summary = await call('qa_result', { run_id: runId, section: 'summary' });
     assert.equal(summary.structuredContent.data.result.context_budget.status, 'complete');
     assert.equal(summary.structuredContent.data.result.context_budget.batch_count, 1);
-    assert.equal(summary.structuredContent.data.result.token_usage.generation_batch_count, 1);
-    assert(summary.structuredContent.data.result.token_usage.output_tokens > 0, 'provider token usage survives generation and report serialization');
     assert.equal(summary.structuredContent.data.result.references.filter((reference: any) => reference.kind === 'implementation').length, 2, 'both verified merged PRs remain in the collected evidence');
     assert(!JSON.stringify(summary.structuredContent.data).includes('Checkout complete'), 'summary pages never return raw context packs');
-
+    const contextRevision = summary.structuredContent.data.context_revision as string;
+    const context = await call('qa_result', { run_id: runId, section: 'context', context_revision: contextRevision });
+    const requirements = context.structuredContent.data.context_batches.flatMap((batch: any) => batch.context.requirements);
+    const contextEvidenceIds = context.structuredContent.data.context_batches.flatMap((batch: any) => batch.context.evidence.map((item: any) => item.evidence_id));
+    const scenarios = requirements.map((requirement: any, index: number) => hostScenario(requirement, index, contextEvidenceIds));
+    const submitted = await call('qa_validate', { run_id: runId, context_revision: contextRevision, scenario_set_revision: 'stdio-host-set-1', scenarios });
+    assert.equal(submitted.structuredContent.data.valid, true, JSON.stringify(submitted.structuredContent));
     const details = await call('qa_result', { run_id: runId, section: 'scenario_details', limit: 10 });
-    const scenarios = details.structuredContent.data.scenario_details;
-    assert.equal(scenarios.length, 1, 'the generated scenario is returned by the default HTTP generation adapter');
-    assert.equal(new Set(scenarios.flatMap((scenario: any) => scenario.requirement_ids)).size, 1, 'the generated scenario covers its exact Jira requirement');
-    assert(scenarios.every((scenario: any) => scenario.steps.length > 0 && scenario.source_refs.some((reference: any) => reference.source_type === 'implementation')));
-    const scenario = scenarios[0];
+    const validatedScenarios = details.structuredContent.data.scenario_details;
+    assert.equal(validatedScenarios.length, requirements.length);
+    assert(validatedScenarios.every((scenario: any) => scenario.steps.length > 0 && scenario.source_refs.some((reference: any) => reference.source_type === 'observed_evidence')));
+    const scenario = validatedScenarios[0];
     const initialRevision = details.structuredContent.data.scenario_set_revision as string;
     const revisionRequest = {
       run_id: runId,
@@ -301,8 +378,13 @@ test('default stdio composition completes the approved Jira, browser, evidence, 
       request_id: 'stdio-composition-revision',
     };
     const requested = await call('qa_review', revisionRequest);
-    assert.equal(requested.structuredContent.data.lifecycle.generation_status, 'revising');
-    await waitForStatus(call, runId, 'awaiting_review');
+    assert.equal(requested.structuredContent.data.lifecycle.generation_status, 'awaiting_generation');
+    const revisedInputs = structuredClone(scenarios);
+    const revisedInput = revisedInputs.find((item: any) => item.scenario_id === scenario.scenario_id)!;
+    revisedInput.title = `${revisedInput.title} revised`;
+    revisedInput.description = `${revisedInput.description} Clarifies the confirmation assertion.`;
+    const revisedValidation = await call('qa_validate', { run_id: runId, context_revision: contextRevision, scenario_set_revision: 'stdio-host-set-2', scenarios: revisedInputs });
+    assert.equal(revisedValidation.structuredContent.data.valid, true, JSON.stringify(revisedValidation.structuredContent));
     const revisedDetails = await call('qa_result', { run_id: runId, section: 'scenario_details', limit: 10 });
     const revisedScenario = revisedDetails.structuredContent.data.scenario_details.find((item: any) => item.scenario_id === scenario.scenario_id);
     const revisedRevision = revisedDetails.structuredContent.data.scenario_set_revision as string;
@@ -350,7 +432,7 @@ test('default stdio composition completes the approved Jira, browser, evidence, 
     const report = await call('qa_report', { run_id: runId, limit: 1 });
     assert.equal(report.structuredContent.data.scenarios[0].status, 'passed');
     assert.equal(report.structuredContent.data.context_budget.batch_count, 1);
-    assert(report.structuredContent.data.token_usage.output_tokens > 0);
+    assert.equal(report.structuredContent.data.token_usage?.output_tokens, undefined, 'unknown host token usage is not fabricated as zero or reported');
     const exported = await call('qa_export', { run_id: runId });
     assert.equal(exported.structuredContent.data.artifact_refs.length, 3, 'stdio export writes bounded local Markdown, JSON, and Gherkin reports');
     assert(elicitationMessages.some(message => message.includes(`Project: qa-composition-stdio`) && message.includes(`Run: ${runId}`) && message.includes(`Decision: approve_and_execute`) && message.includes(revisedScenario.scenario_id)), 'execution consent is bound to the exact project, run, revision and selected scenario');
