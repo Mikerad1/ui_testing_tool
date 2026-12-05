@@ -235,6 +235,24 @@ Omitting `--skill` keeps managing the existing `umb-ui-testing` skill. Use `--sk
 
 The installer only installs skill files; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up UMB MCP in the host yourself. The QA runtime reads ticket data through the project's configured read-only Jira provider; a separate Jira MCP is only needed for other Jira actions such as ordinary comments. For QA, configure the project's `qa` section, provider allowlist, repository mapping, safe test environment, and provider credentials as described in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md) and [CLI reference](docs/CLI_CONFIG_MCP_REFERENCE.md). `agent doctor` checks local installation/runtime diagnostics, not host recognition. For a real-host smoke, start a fresh Codex or Copilot session, explicitly invoke `umb-qa-workflow` with a synthetic ticket key, verify project selection and the bounded QA tool sequence, then verify that the already-installed `umb-ui-testing` instructions load after an approved claim. Copilot offers `/skills get umb-qa-workflow` and `/umb-qa-workflow`; Codex can explicitly reference the skill with `$umb-qa-workflow`. Fixture transcripts do not prove host recognition; report recognition only after observing it in each host.
 
+### Ticket-driven QA workflow
+
+The opt-in QA workflow turns one exact Jira issue key into reviewed, evidence-linked UI scenarios. It reads only the configured Jira issue and mapped repositories, combines their bounded evidence with project UMB knowledge and any allowed linked Jira context, and builds token-budgeted context batches for generation. The model generates BDD scenarios; UMB validates them and reports requirement coverage, omissions, and token use. HTTP and stdio servers expose the same `qa_*` workflow tools when `qa.enabled: true`.
+
+1. Enable QA in the project's `umb.config.yaml`. Configure the read-only Jira provider, allowed Azure DevOps and/or GitHub repositories, a scenario-generation endpoint, and a safe non-production execution environment. Put credentials in process environment variables or the adjacent `.env` file; keep them out of YAML. The [runtime guide](docs/QA_ENGINE_RUNTIME.md#configuration) has the full configuration example and limits.
+2. Install both skills. The first command installs the existing browser-testing skill; the second installs the QA workflow skill:
+
+   ```sh
+   umb agent install --runtime codex --scope project
+   umb agent install --runtime codex --scope project --skill umb-qa-workflow
+   ```
+
+   Use `--runtime copilot` or `--scope user` for those installation targets. Register the UMB MCP server in your client separately, then start the configured server with `umb serve --config ./umb.config.yaml` or `umb mcp --stdio --config ./umb.config.yaml`.
+3. In the connected client, ask `umb-qa-workflow` to review one exact Jira key. It calls `qa_start`, checks `qa_status`, and reads bounded `qa_result` pages. UMB pauses at `awaiting_review`; inspect the scenarios, coverage, assumptions, and target environment. Request targeted changes or reject them, or explicitly approve the exact revision and selected scenarios for execution.
+4. After approval, the same host session follows the installed `umb-ui-testing` skill and uses UMB's existing browser, coordination, assertion, and evidence tools. UMB does not start a second browser runner. Retrieve the bounded report with `qa_report`; use `qa_export` for local Markdown, JSON, or Gherkin files. Jira publication is a separate dry-run-first action that requires fresh authorization for its exact target.
+
+No browser action occurs before execution approval. Raw provider payloads and context packs are not returned in normal QA results. Default consent uses MCP elicitation and fails closed if the client cannot present the prompt, or if the user declines or cancels; use a client that supports elicitation for evidence access, review, execution, and publication. The workflow and full tool contract are documented in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md#workflow-and-approval-boundary).
+
 ## Memory, YAML seeds, and spaCy
 
 YAML documents under the configured knowledge path define application, role, screen, workflow, and navigation knowledge. Copy or edit the examples in `examples/demo-project/umb-knowledge/`, then validate before starting UMB. YAML seeds are unverified by default; `memory.trust_yaml_seeds: true` is an explicit retrieval opt-in and does not change their verification status. A full-tree reload is available as `umb knowledge reload --config ./umb.config.yaml`; it reconciles graph state and can tombstone YAML-owned records removed from the tree, so preserve documents you still need. UMB validates YAML and references as a complete tree.
