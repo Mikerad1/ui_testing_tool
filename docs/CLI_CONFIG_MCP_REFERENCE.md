@@ -70,9 +70,11 @@ Commands taking the project lock fail while another lock-taking UMB process owns
 
 The optional strict `qa` section is project-scoped and keeps `version: 1`. `enabled` defaults to `false`. Enabling it requires configured read-only source providers, an explicit provider allowlist, and project/repository mappings. Supported provider IDs are `jira`, `azure_devops`, and `github`; ticket-driven QA requires Jira. Each mapping associates a Jira project key with one or more Azure DevOps or GitHub repositories. Provider endpoints must use HTTPS; model and execution endpoints may use HTTPS or HTTP on loopback only. Endpoints cannot include user information, query strings, fragments, or unsafe path segments.
 
-Use environment-variable names in `credential_env`; never put credential values in YAML. Project config loading uses the adjacent project `.env` for a single-project server. Instance mode uses only the shared manifest `.env`; project-local `.env` files are ignored. Host-provided values take precedence in both modes. Use provider credentials with read-only permissions. Configuration diagnostics do not print resolved environment values.
+Use environment-variable names in `credential_env`; never put credential values in YAML. Project config loading uses the adjacent project `.env` for a single-project server. Instance mode uses only the shared manifest `.env`; project-local `.env` files are ignored. Host-provided values take precedence in both modes. Use provider credentials with read-only permissions. Azure DevOps needs read access to work items and Git repositories (including pull request metadata, changes, and threads); it does not need contribution or write scopes. Configuration diagnostics do not print resolved environment values.
 
 For Jira, `credential_env` names the API-token variable; the read adapter pairs it with `JIRA_EMAIL` for Basic authentication (or defaults to `JIRA_API_TOKEN` when `credential_env` is omitted). The Jira provider may also declare `acceptance_criteria_field_ids`, a unique list of 1–20 Jira IDs such as `customfield_10001`. Only those configured custom fields are requested as acceptance criteria. The QA runtime reads only the explicitly supplied issue key and does not search/select Jira issues or use the provider for Jira writes. When QA is enabled, the normal HTTP and stdio profiles expose the QA workflow tools; see the [runtime guide](QA_ENGINE_RUNTIME.md).
+
+When the selected Jira project's repository mapping includes Azure DevOps, the workflow requires its Azure DevOps work item ID in `qa_start`. UMB reads that work item's relations and only examines directly linked pull requests. `project_list` and `project_select` return `qa_source_requirements` so `umb-qa-workflow` can ask for the ID only when the selected project requires it. GitHub-only project mappings do not require an Azure DevOps ID.
 
 Remote model endpoints require `external_data_policy.allow_source_data: true` before QA ticket, diff, or project evidence can be sent. Omit that policy to reject a remote model configuration. Local model servers can use loopback HTTP without external-data permission. The setting is explicit user consent; it does not verify a provider's contractual retention terms.
 
@@ -112,6 +114,24 @@ qa:
       - {id: staging, base_url: https://staging.example.test, classification: staging, safe_test_data: true}
 ```
 
+For an Azure DevOps-backed Jira project, add the provider and repository mapping and use a read-only PAT, for example:
+
+```yaml
+qa:
+  enabled: true
+  sources:
+    allowed_providers: [jira, azure_devops]
+    providers:
+      - {id: jira, endpoint: https://jira.example.test, credential_env: QA_JIRA_TOKEN}
+      - {id: azure_devops, endpoint: https://dev.azure.com/example-org, credential_env: QA_ADO_TOKEN}
+    project_repository_mappings:
+      - project_id: SHOP
+        repositories:
+          - {provider: azure_devops, project_id: Example Project, repository: storefront}
+```
+
+Then start the run with both source identifiers, such as `qa_start({ issue_key: "SHOP-123", azure_devops_work_item_id: 4567, request_id: "shop-123-review" })`. The work item must be associated with `SHOP-123` by an exact Jira-key mention in its own fields or linked PR metadata.
+
 No model endpoint is required. The calling agent generates scenarios after retrieving consented context pages. The legacy `qa.model` key is accepted with a deprecation warning but is not called.
 
 `umb doctor` validates config and project paths, checks token availability and loopback binding, validates knowledge, checks an existing database read-only (it does not migrate it), probes the port, and tries to launch the selected browser headlessly. It does not navigate to the configured web app. A fresh database may be reported as not initialized until a write-capable UMB startup creates it.
@@ -120,7 +140,7 @@ No model endpoint is required. The calling agent generates scenarios after retri
 
 `umb.instance.yaml` has `version: 1`, shared `server` settings, optional `max_browser_contexts` (default `8`, range 1–64), and a non-empty `projects` list of config paths. Paths are resolved relative to the manifest; each project's own configured paths stay rooted at its config directory. Project configs continue to provide browser, app, memory, artifact, security, and knowledge settings. Their `server` sections are ignored because the instance manifest owns the listener and token. Duplicate project IDs and canonical database targets reject startup. All configured projects share the manifest's one bearer token; each authenticated MCP client can select every listed project.
 
-Instance-mode MCP sessions begin without a selected project. `project_list` returns hosted IDs and names; `project_select({project_id})` creates that session's blank isolated browser context and returns `browser_ready: false`. Acquire a coordination lease, then use `browser_navigate` to a mapped route (or `browser_refresh` if the base route is in the lease) before other browser tools. Project-scoped tools and resources require selection. Each session has one current project context; switching closes it before creating the next. Contexts and coordination leases are released on MCP session close/idle expiry and server shutdown. Project knowledge and SQLite state are shared among sessions, while cookies, local storage, and page state are isolated. UMB does not start or isolate app deployments; same-URL sessions can still touch shared app data.
+Instance-mode MCP sessions begin without a selected project. `project_list` returns hosted IDs, names, and each project's `qa_source_requirements`; `project_select({project_id})` returns the selected project's same QA source requirements, creates that session's blank isolated browser context, and returns `browser_ready: false`. Acquire a coordination lease, then use `browser_navigate` to a mapped route (or `browser_refresh` if the base route is in the lease) before other browser tools. Project-scoped tools and resources require selection. Each session has one current project context; switching closes it before creating the next. Contexts and coordination leases are released on MCP session close/idle expiry and server shutdown. Project knowledge and SQLite state are shared among sessions, while cookies, local storage, and page state are isolated. UMB does not start or isolate app deployments; same-URL sessions can still touch shared app data.
 
 ### Per-project coordination file
 

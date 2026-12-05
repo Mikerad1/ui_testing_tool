@@ -121,6 +121,19 @@ test('published QA v1 fixtures exercise every exported wire schema',()=>{
   }
 });
 
+test('QA start accepts an optional bounded Azure DevOps work item ID while legacy persisted requests remain valid',()=>{
+  const startFixture=qaContractFixtures.McpQaStartRequestSchema.valid as Record<string,unknown>;
+  const runFixture=qaContractFixtures.QaRunRequestSchema.valid as Record<string,unknown>;
+  assert.equal(McpQaStartRequestSchema.safeParse({ ...startFixture, azure_devops_work_item_id: 12345 }).success,true);
+  assert.equal(McpQaStartRequestSchema.safeParse({ ...startFixture, azure_devops_work_item_id: 0 }).success,false);
+  assert.equal(McpQaStartRequestSchema.safeParse({ ...startFixture, azure_devops_work_item_id: 2_147_483_648 }).success,false);
+  assert.equal(McpQaStartRequestSchema.safeParse({ ...startFixture, azure_devops_work_item_id: 1.5 }).success,false);
+  const legacyRun=QaRunRequestSchema.parse(runFixture);
+  assert.equal('azure_devops_work_item_id' in legacyRun,false);
+  const newRun=QaRunRequestSchema.parse({ ...runFixture, azure_devops_work_item_id: 12345 });
+  assert.equal(newRun.azure_devops_work_item_id,12345);
+});
+
 test('scenario detail pages carry a revision and full same-project scenarios while legacy result shapes remain valid',()=>{
   const base=qaContractFixtures.McpQaResultResponseSchema.valid as any;
   assert.equal(McpQaResultResponseSchema.safeParse(base).success,true,'existing compact summary response remains unchanged');

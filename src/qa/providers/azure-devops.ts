@@ -7,6 +7,7 @@ const DEFAULT_LIMITS: AzureDevOpsLimits = {
   page_size: 100,
   max_repository_pages: 10,
   max_pull_requests_scanned: 200,
+  max_linked_pull_requests: 200,
   max_change_pages: 10,
   max_changes_per_pull_request: 500,
   max_comment_threads: 50,
@@ -23,6 +24,7 @@ export type AzureDevOpsLimits = {
   page_size: number;
   max_repository_pages: number;
   max_pull_requests_scanned: number;
+  max_linked_pull_requests: number;
   max_change_pages: number;
   max_changes_per_pull_request: number;
   max_comment_threads: number;
@@ -39,6 +41,7 @@ export type AzureDevOpsAdapterErrorCode =
   | 'invalid_request'
   | 'invalid_reference'
   | 'not_found'
+  | 'work_item_unavailable'
   | 'authentication_failed'
   | 'permission_denied'
   | 'rate_limited'
@@ -139,7 +142,23 @@ export type AzureDevOpsDiscoveryResult = {
   truncated: boolean;
 };
 
+export type AzureDevOpsWorkItemDiscoveryResult = {
+  work_item_id: number;
+  work_item_title: string;
+  work_item_description: string;
+  linked_pull_request_count: number;
+  jira_key_evidence: boolean;
+  conflicting_jira_keys: string[];
+  conflicting_references: number;
+  out_of_scope_references: number;
+  incomplete_references: number;
+  truncated: boolean;
+  merged_pull_requests: AzureDevOpsPullRequest[];
+  alternatives: AzureDevOpsAlternative[];
+};
+
 type RepoScope = { project_id: string; repository: string };
+type AzureDevOpsPullRequestArtifactReference = { project_id: string; repository_id: string; pull_request_id: number };
 type ProviderConfig = { endpoint: string; credential_env?: string };
 type PullRequestRecord = {
   raw: Record<string, unknown>;
@@ -332,6 +351,154 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     };
   }
 
+  /** Resolve only pull requests explicitly related to the supplied Azure DevOps work item. */
+  async discoverForWorkItem(input: { project: QaProjectIdentity; jira_key: string; work_item_id: number }): Promise<AzureDevOpsWorkItemDiscoveryResult> {
+    const jiraKey = normalizeJiraKey(input.jira_key);
+    if (!Number.isSafeInteger(input.work_item_id) || input.work_item_id < 1 || input.work_item_id > 2_147_483_647) {
+      throw new AzureDevOpsAdapterError('invalid_request', 'Azure DevOps work item ID must be a positive 32-bit integer.');
+    }
+    this.assertConfigured(input.project);
+    const jiraProjectKey = jiraKey.slice(0, jiraKey.lastIndexOf('-'));
+    const repos = this.getRepositories(jiraProjectKey);
+    if (repos.length === 0) throw new AzureDevOpsAdapterError('invalid_reference', 'No Azure DevOps repository is configured for this Jira project.');
+
+    let workItem: Record<string, unknown>;
+    try {
+      workItem = await this.getWorkItem(input.work_item_id);
+    } catch (error) {
+      if (error instanceof AzureDevOpsAdapterError
+        && ['not_found', 'permission_denied', 'authentication_failed'].includes(error.code)) {
+        throw new AzureDevOpsAdapterError('work_item_unavailable', 'The Azure DevOps work item was not found or is not readable.');
+      }
+      throw error;
+    }
+    const fields = asRecord(workItem.fields) ?? {};
+    const workItemTitle = stringValue(fields['System.Title']) ?? '';
+    const workItemDescription = stringValue(fields['System.Description']) ?? '';
+    const rawRelations = workItem.relations;
+    if (rawRelations !== undefined && !Array.isArray(rawRelations)) {
+      throw new AzureDevOpsAdapterError('invalid_response', 'Azure DevOps returned invalid work item relations.');
+    }
+
+    const references = new Map<string, AzureDevOpsPullRequestArtifactReference>();
+    let incompleteReferences = 0;
+    let truncated = false;
+    for (const raw of arrayValue(rawRelations)) {
+      const relation = asRecord(raw);
+      if (!relation) { incompleteReferences += 1; continue; }
+      const url = stringValue(relation.url) ?? '';
+      const attributes = asRecord(relation.attributes);
+      const isPullRequest = url.toLowerCase().startsWith('vstfs:///git/pullrequestid/')
+        || (stringValue(attributes?.name) ?? '').toLowerCase().includes('pull request');
+      if (!isPullRequest) continue;
+      const reference = parseAzureDevOpsPullRequestArtifact(url);
+      if (!reference) { incompleteReferences += 1; continue; }
+      references.set(`${reference.project_id.toLowerCase()}\u0000${reference.repository_id.toLowerCase()}\u0000${reference.pull_request_id}`, reference);
+    }
+
+    const allReferences = [...references.values()];
+    if (allReferences.length > this.limits.max_linked_pull_requests) {
+      incompleteReferences += allReferences.length - this.limits.max_linked_pull_requests;
+      allReferences.length = this.limits.max_linked_pull_requests;
+      truncated = true;
+    }
+
+    let outOfScopeReferences = 0;
+    let conflictingReferences = 0;
+    const mergedPullRequests: AzureDevOpsPullRequest[] = [];
+    const alternatives: AzureDevOpsAlternative[] = [];
+    const linkedKeyMentions: string[] = [];
+    const processed = await mapConcurrent(allReferences, 3, async reference => {
+      let detail: Record<string, unknown>;
+      try {
+        detail = await this.getLinkedPullRequest(reference);
+      } catch (error) {
+        if (error instanceof AzureDevOpsAdapterError
+          && ['not_found', 'permission_denied', 'authentication_failed', 'invalid_response', 'response_too_large'].includes(error.code)) return { kind: 'incomplete' as const };
+        throw error;
+      }
+      const repositoryData = asRecord(detail.repository);
+      const projectData = asRecord(repositoryData?.project);
+      const actualRepositoryId = stringValue(repositoryData?.id);
+      const actualProjectId = stringValue(projectData?.id);
+      const pullRequestId = numberValue(detail.pullRequestId);
+      if (!repositoryData || !projectData || !actualRepositoryId || !actualProjectId
+        || actualRepositoryId.toLowerCase() !== reference.repository_id.toLowerCase()
+        || actualProjectId.toLowerCase() !== reference.project_id.toLowerCase()
+        || pullRequestId !== reference.pull_request_id) return { kind: 'incomplete' as const };
+
+      const allowed = repos.filter(repo => identifierMatches(repo.project_id, [actualProjectId, stringValue(projectData.name) ?? ''])
+        && identifierMatches(repo.repository, [actualRepositoryId, stringValue(repositoryData.name) ?? '']));
+      if (allowed.length === 0) return { kind: 'out_of_scope' as const };
+      if (allowed.length > 1) return { kind: 'incomplete' as const };
+
+      const workItemRefs = detail.workItemRefs;
+      if (workItemRefs !== undefined && !Array.isArray(workItemRefs)) return { kind: 'incomplete' as const };
+      if (Array.isArray(workItemRefs)
+        && !workItemRefs.some(ref => numericIdentifier(asRecord(ref)?.id) === input.work_item_id)) return { kind: 'conflict' as const };
+
+      const record = makeRecord(detail, allowed[0]!, pullRequestId);
+      record.matched_by.add('explicit_pr_link');
+      this.addKeyReasons(record, jiraKey);
+      linkedKeyMentions.push(...jiraKeyMentions([record.title, record.description, record.source_ref, record.target_ref, ...record.commit_messages]));
+      const status = await this.classify(record);
+      if (!status.merged) {
+        return {
+          kind: 'alternative' as const,
+          alternative: {
+            pull_request_id: formatAzureDevOpsPullRequestId(record.repo, record.id),
+            title: truncateText(record.title, 300),
+            description: truncateText(record.description, this.limits.max_description_chars),
+            repository_project: record.repo.project_id,
+            repository: record.repo.repository,
+            status: status.status,
+            provider_status: record.status,
+            web_url: this.webUrl(record.repo, record.id),
+            matched_by: [...record.matched_by].sort(),
+            merge_revision: record.merge_revision,
+            source_revision: record.source_revision,
+            target_revision: record.target_revision,
+            reason: status.reason,
+          } satisfies AzureDevOpsAlternative,
+        };
+      }
+      const snapshot = await this.getSnapshot(record, status.revision!);
+      return { kind: 'merged' as const, snapshot };
+    });
+
+    for (const result of processed) {
+      if (result.kind === 'out_of_scope') { outOfScopeReferences += 1; continue; }
+      if (result.kind === 'incomplete') { incompleteReferences += 1; continue; }
+      if (result.kind === 'conflict') { conflictingReferences += 1; continue; }
+      if (result.kind === 'alternative') { alternatives.push(result.alternative); continue; }
+      mergedPullRequests.push(result.snapshot);
+      if (result.snapshot.completeness.changes_truncated || result.snapshot.completeness.comments_truncated || result.snapshot.completeness.content_truncated) truncated = true;
+    }
+
+    if (allReferences.length === 0 && incompleteReferences === 0 && !truncated && arrayValue(rawRelations).some(raw => {
+      const relation = asRecord(raw);
+      return (stringValue(asRecord(relation?.attributes)?.name) ?? '').toLowerCase().includes('pull request');
+    })) incompleteReferences += 1;
+
+    const workItemKeys = jiraKeyMentions([workItemTitle, workItemDescription]);
+    const allKeyMentions = [...workItemKeys, ...linkedKeyMentions];
+    const conflicts = [...new Set(allKeyMentions.filter(key => key !== jiraKey))].sort();
+    return {
+      work_item_id: input.work_item_id,
+      work_item_title: truncateText(workItemTitle, 500),
+      work_item_description: truncateText(workItemDescription, this.limits.max_description_chars),
+      linked_pull_request_count: allReferences.length,
+      jira_key_evidence: allKeyMentions.includes(jiraKey),
+      conflicting_jira_keys: conflicts,
+      conflicting_references: conflictingReferences,
+      out_of_scope_references: outOfScopeReferences,
+      incomplete_references: incompleteReferences,
+      truncated,
+      merged_pull_requests: mergedPullRequests,
+      alternatives,
+    };
+  }
+
   async getSourceRefs(input: { project: QaProjectIdentity; pull_request_id: string; revision?: string }): Promise<QaPortResult<SourceRef[]>> {
     try {
       this.assertConfigured(input.project);
@@ -438,6 +605,32 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     });
     const result = asRecord(await this.getJson(url));
     if (!result || numberValue(result.pullRequestId) !== id) throw new AzureDevOpsAdapterError('invalid_response', 'Azure DevOps returned an invalid pull request response.');
+    return result;
+  }
+
+  private async getWorkItem(id: number): Promise<Record<string, unknown>> {
+    const url = this.organizationApiUrl(['_apis', 'wit', 'workitems', String(id)], {
+      '$expand': 'relations',
+      'api-version': API_VERSION,
+    });
+    const result = asRecord(await this.getJson(url));
+    if (!result || numberValue(result.id) !== id) {
+      throw new AzureDevOpsAdapterError('invalid_response', 'Azure DevOps returned an invalid work item response.');
+    }
+    return result;
+  }
+
+  private async getLinkedPullRequest(reference: AzureDevOpsPullRequestArtifactReference): Promise<Record<string, unknown>> {
+    const url = this.organizationApiUrl(['_apis', 'git', 'repositories', reference.repository_id, 'pullRequests', String(reference.pull_request_id)], {
+      includeCommits: 'true',
+      includeWorkItemRefs: 'true',
+      maxCommentLength: String(this.limits.max_description_chars),
+      'api-version': API_VERSION,
+    });
+    const result = asRecord(await this.getJson(url));
+    if (!result || numberValue(result.pullRequestId) !== reference.pull_request_id) {
+      throw new AzureDevOpsAdapterError('invalid_response', 'Azure DevOps returned an invalid linked pull request response.');
+    }
     return result;
   }
 
@@ -720,6 +913,16 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     return url;
   }
 
+  private organizationApiUrl(suffix: string[], query: Record<string, string>): URL {
+    if (!this.endpoint) throw new AzureDevOpsAdapterError('invalid_request', 'Azure DevOps endpoint configuration is unavailable.');
+    const url = new URL(this.endpoint.href);
+    const basePath = url.pathname.replace(/\/+$/, '');
+    url.pathname = `${basePath}/${suffix.map(encodeURIComponent).join('/')}`;
+    url.search = new URLSearchParams(query).toString();
+    url.hash = '';
+    return url;
+  }
+
   private webUrl(repo: RepoScope, id: number): string {
     if (!this.endpoint) return '';
     const url = new URL(this.endpoint.href);
@@ -747,6 +950,57 @@ export function parseAzureDevOpsPullRequestId(value: string): { repo: RepoScope;
   } catch {
     return undefined;
   }
+}
+
+function parseAzureDevOpsPullRequestArtifact(value: string): AzureDevOpsPullRequestArtifactReference | undefined {
+  const match = /^vstfs:\/\/\/Git\/PullRequestId\/([^/]+)\/([^/]+)\/([1-9][0-9]*)$/i.exec(value);
+  if (!match) return undefined;
+  try {
+    const projectId = decodeURIComponent(match[1]!);
+    const repositoryId = decodeURIComponent(match[2]!);
+    const pullRequestId = Number(match[3]);
+    if (!projectId || !repositoryId || !Number.isSafeInteger(pullRequestId) || pullRequestId < 1) return undefined;
+    return { project_id: projectId, repository_id: repositoryId, pull_request_id: pullRequestId };
+  } catch {
+    return undefined;
+  }
+}
+
+function identifierMatches(expected: string, candidates: readonly string[]): boolean {
+  const normalized = expected.toLowerCase();
+  return candidates.some(candidate => candidate.toLowerCase() === normalized);
+}
+
+function numericIdentifier(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && /^[1-9][0-9]*$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function jiraKeyMentions(values: readonly string[]): string[] {
+  const keys = new Set<string>();
+  const pattern = /(^|[^A-Za-z0-9_])([A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*)(?![A-Za-z0-9_])/giu;
+  for (const value of values) {
+    for (const match of value.matchAll(pattern)) keys.add(match[2]!.toUpperCase());
+    pattern.lastIndex = 0;
+  }
+  return [...keys];
+}
+
+async function mapConcurrent<T, R>(values: readonly T[], concurrency: number, mapper: (value: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+    while (true) {
+      const index = next++;
+      if (index >= values.length) return;
+      results[index] = await mapper(values[index]!, index);
+    }
+  }));
+  return results;
 }
 
 function makeRecord(raw: Record<string, unknown>, repo: RepoScope, id: number): PullRequestRecord {

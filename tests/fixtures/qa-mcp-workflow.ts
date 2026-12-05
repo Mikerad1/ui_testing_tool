@@ -86,7 +86,7 @@ export class FakeQaMcpWorkflowPort implements QaMcpWorkflowPort {
     this.calls.start += 1;
     if (!sameProject(this.project, request.project)) throw new QaMcpError('environment_mismatch', 'Selected project does not match this QA provider.');
     const key = request.request_id ? `${request.project.project_id}:${request.project.environment_id}:${request.request_id}` : undefined;
-    const hash = stable({ project: request.project, issue_key: request.issue_key });
+    const hash = stable({ project: request.project, issue_key: request.issue_key, azure_devops_work_item_id: request.azure_devops_work_item_id });
     if (key) {
       const existing = this.#startKeys.get(key);
       if (existing) {

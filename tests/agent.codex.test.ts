@@ -49,7 +49,9 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
 test('QA workflow skill defines bounded MCP flow, revision-bound approval, and same-host runner handoff',()=>{
   assert.match(QA_WORKFLOW_SKILL,/^---\nname: umb-qa-workflow\ndescription: .+\n---/);
   for(const required of [
-    'explicitly supplied Jira issue','one uppercase Jira key','project_list','project_select','qa_start({ issue_key, request_id })',
+    'explicitly supplied Jira issue','one uppercase Jira key','project_list','project_select','qa_source_requirements','azure_devops_work_item_id_required: true',
+    'positive Azure DevOps work item ID before starting','Reuse an ID already supplied; ask only if it is missing','Do not ask for a work item ID when that Jira project is GitHub-only',
+    'qa_start({ issue_key, azure_devops_work_item_id?, request_id })',
     'at most five more times','waiting 1, 2, 4, 8, and 15 seconds','scenario_details','scenario_set_revision',
     'complete proposed scenarios (including BDD steps)','vague response such as “looks good”','decision: \'approve_and_execute\'',
     'decision: \'request_changes\'','decision: \'reject\'','qa_execution_start','umb-ui-testing','same host session',

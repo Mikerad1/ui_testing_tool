@@ -2,9 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, link, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { safePath, type Config } from '../config/config.js';
+import { requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
 import { z } from 'zod';
-import { AzureDevOpsPullRequestAdapter } from './providers/azure-devops.js';
+import { AzureDevOpsAdapterError, AzureDevOpsPullRequestAdapter } from './providers/azure-devops.js';
 import type { AzureDevOpsPullRequest } from './providers/azure-devops.js';
 import { GitHubPullRequestProvider, type GitHubPullRequestRecord } from './providers/github.js';
 import { JiraRestAdapter, type JiraIssueResource } from './jira/rest.js';
@@ -43,6 +44,7 @@ import {
   McpQaReviewResponseSchema,
   McpQaStartRequestSchema,
   McpQaStartResponseSchema,
+  AzureDevOpsWorkItemIdSchema,
   McpQaStatusRequestSchema,
   McpQaStatusResponseSchema,
   McpCancelRequestSchema,
@@ -187,6 +189,7 @@ export type QaRuntimeOverrides = {
 
 export type QaStartInput = {
   issue_key: string;
+  azure_devops_work_item_id?: number;
   environment_id: string;
   idempotency_key: string;
   requested_at: string;
@@ -384,16 +387,19 @@ export class QaProjectRuntime {
       const project = this.#assertMcpProject(request.project);
       const requestId = request.request_id ?? randomUUID();
       const issueKey = request.issue_key.toUpperCase();
+      requireAzureDevOpsWorkItemId(this.#config, issueKey, request.azure_devops_work_item_id);
       const prior = this.#store.qa.getRunByIdempotencyKey(project, requestId);
       if (prior) {
-        if (prior.request.requirement_ids.length !== 1 || prior.request.requirement_ids[0] !== issueKey) {
-          throw new QaMcpError('conflict', 'QA start request ID was already used for a different issue.');
+        if (prior.request.requirement_ids.length !== 1 || prior.request.requirement_ids[0] !== issueKey
+          || prior.request.azure_devops_work_item_id !== request.azure_devops_work_item_id) {
+          throw new QaMcpError('conflict', 'QA start request ID was already used with a different Jira issue or Azure DevOps work item.');
         }
         const snapshot = this.#orchestrator.resumeRecovered(project, prior.run_id);
         return McpQaStartResponseSchema.parse({ contract_version: 1, project, run_id: prior.run_id, lifecycle: snapshot.lifecycle, created: false, summary: snapshot.summary.slice(0, 500) });
       }
       const accepted = this.start({
         issue_key: issueKey,
+        ...(request.azure_devops_work_item_id === undefined ? {} : { azure_devops_work_item_id: request.azure_devops_work_item_id }),
         environment_id: project.environment_id,
         idempotency_key: requestId,
         requested_at: this.#clock().toISOString(),
@@ -910,6 +916,7 @@ export class QaProjectRuntime {
 
   start(input: QaStartInput, requestedBy = 'umb-mcp') {
     const parsed = parseStartInput(input);
+    requireAzureDevOpsWorkItemId(this.#config, parsed.issue_key, parsed.azure_devops_work_item_id);
     this.#assertEnvironment(parsed.environment_id);
     const project = this.#identity(parsed.environment_id);
     const request = QaRunRequestSchema.parse({
@@ -920,6 +927,7 @@ export class QaProjectRuntime {
       requested_by: requestedBy,
       requested_at: parsed.requested_at,
       idempotency_key: parsed.idempotency_key,
+      ...(parsed.azure_devops_work_item_id === undefined ? {} : { azure_devops_work_item_id: parsed.azure_devops_work_item_id }),
       limits: { max_scenarios: parsed.max_scenarios, max_evidence_chunks: parsed.max_evidence_chunks },
     }) as QaRunRequest;
     const accepted = this.#orchestrator.start(McpStartRequestSchema.parse({ contract_version: 1, request }).request);
@@ -1168,9 +1176,29 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
       const pullRequests: Array<{ provider: 'azure_devops' | 'github'; record: AzureDevOpsPullRequest | GitHubPullRequestRecord }> = [];
       const explicitLinks = issue.description?.references.map(reference => reference.target).filter(value => /^https:\/\//i.test(value)) ?? [];
       if (this.input.ado) {
-        const discovery = await this.input.ado.discover({ project: input.project, jira_key: issueKey, explicit_pr_urls: explicitLinks });
-        if (discovery.ambiguous_references.length > 0) return failedCollection('conflicting_evidence', 'Azure DevOps returned ambiguous pull-request references for the Jira issue.');
-        if (discovery.truncated) return failedCollection('conflicting_evidence', 'Azure DevOps pull-request discovery reached a configured limit; evidence is incomplete.');
+        const workItemId = input.request.azure_devops_work_item_id;
+        if (workItemId === undefined) return failedCollection('missing_azure_devops_work_item_id', `Jira project ${issueKey.slice(0, issueKey.lastIndexOf('-'))} requires azure_devops_work_item_id.`);
+        let discovery;
+        try {
+          discovery = await this.input.ado.discoverForWorkItem({ project: input.project, jira_key: issueKey, work_item_id: workItemId });
+        } catch (error) {
+          if (error instanceof AzureDevOpsAdapterError && error.code === 'work_item_unavailable') {
+            return failedCollection('azure_devops_work_item_unavailable', `Azure DevOps work item ${workItemId} was not found or is not readable. Check the ID and work-item read permission.`);
+          }
+          if (error instanceof AzureDevOpsAdapterError && ['invalid_response', 'response_too_large'].includes(error.code)) {
+            return failedCollection('incomplete_evidence', `Azure DevOps returned incomplete work-item evidence for work item ${workItemId}.`);
+          }
+          if (error instanceof AzureDevOpsAdapterError && error.code === 'invalid_reference') {
+            return failedCollection('out_of_scope_pull_request', 'The Jira project has no allowlisted Azure DevOps repository for linked pull-request evidence.');
+          }
+          return failedCollection('provider_failure', error instanceof Error ? error.message : 'Azure DevOps work-item discovery failed.', true);
+        }
+        if (discovery.out_of_scope_references > 0) return failedCollection('out_of_scope_pull_request', 'The work item links to a pull request outside the configured Azure DevOps project and repository allowlist.');
+        if (discovery.conflicting_references > 0 || discovery.conflicting_jira_keys.length > 0) return failedCollection('conflicting_evidence', `Azure DevOps work-item evidence contains a conflicting work-item or Jira-key association${discovery.conflicting_jira_keys.length ? `: ${discovery.conflicting_jira_keys.join(', ')}` : '.'}`);
+        if (discovery.incomplete_references > 0 || discovery.truncated) return failedCollection('incomplete_evidence', 'One or more linked Azure DevOps pull requests could not be resolved completely; no repository-history fallback was used.');
+        if (discovery.linked_pull_request_count === 0) return failedCollection('no_linked_pull_requests', `Azure DevOps work item ${workItemId} has no linked pull requests.`);
+        if (!discovery.jira_key_evidence) return failedCollection('conflicting_evidence', `The Jira key ${issueKey} was not found in the Azure DevOps work item or its linked pull-request metadata, so the association cannot be verified.`);
+        if (discovery.merged_pull_requests.length === 0) return failedCollection('no_eligible_merged_pull_request', `Azure DevOps work item ${workItemId} has linked pull requests, but none is verified as merged.`);
         pullRequests.push(...discovery.merged_pull_requests.map(record => ({ provider: 'azure_devops' as const, record })));
       }
       if (this.input.github) {
@@ -1355,8 +1383,8 @@ function uniqueSourceRefs(refs: readonly SourceRef[]): SourceRef[] {
   });
 }
 
-function failedCollection(code: 'missing_source' | 'no_merged_pull_request' | 'conflicting_evidence' | 'provider_failure', message: string): QaStageResponse<never> {
-  return { ok: false, error: { code, stage: 'collection', message: message.slice(0, 1000), retryable: code === 'provider_failure', provider: code === 'provider_failure' ? 'source' : 'jira' } };
+function failedCollection(code: import('./orchestrator.js').QaOrchestrationFailureCode, message: string, retryable = false): QaStageResponse<never> {
+  return { ok: false, error: { code, stage: 'collection', message: message.slice(0, 1000), retryable, provider: code === 'missing_source' ? 'jira' : 'pull_request' } };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1367,8 +1395,13 @@ function boundedInteger(value: unknown, fallback: number, max = 1000): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? Math.min(max, value) : fallback;
 }
 
-function mapBlockerCode(value: string | undefined): 'missing_source' | 'no_merged_pull_request' | 'conflicting_evidence' | 'timeout' | 'cancelled' | 'retry_exhausted' | 'interrupted_execution' | 'provider_failure' | 'invalid_output' | undefined {
-  if (value === 'missing_source' || value === 'no_merged_pull_request' || value === 'conflicting_evidence' || value === 'timeout' || value === 'cancelled' || value === 'retry_exhausted' || value === 'interrupted_execution' || value === 'provider_failure' || value === 'invalid_output') return value;
+function mapBlockerCode(value: string | undefined): import('./orchestrator.js').QaOrchestrationFailureCode | undefined {
+  if (value === 'missing_source' || value === 'no_merged_pull_request' || value === 'conflicting_evidence'
+    || value === 'missing_azure_devops_work_item_id' || value === 'azure_devops_work_item_unavailable'
+    || value === 'no_linked_pull_requests' || value === 'no_eligible_merged_pull_request'
+    || value === 'out_of_scope_pull_request' || value === 'incomplete_evidence'
+    || value === 'timeout' || value === 'cancelled' || value === 'retry_exhausted'
+    || value === 'interrupted_execution' || value === 'provider_failure' || value === 'invalid_output') return value;
   if (value === 'generation_failed') return 'provider_failure';
   if (value === 'execution_failed') return 'interrupted_execution';
   return undefined;
@@ -1376,6 +1409,7 @@ function mapBlockerCode(value: string | undefined): 'missing_source' | 'no_merge
 
 function toQaMcpError(error: unknown): QaMcpError {
   if (error instanceof QaMcpError) return error;
+  if (error instanceof z.ZodError) return new QaMcpError('invalid_request', error.issues[0]?.message ?? 'QA request arguments are invalid.');
   const codeValue = isRecord(error) && typeof error.code === 'string' ? error.code : undefined;
   const supported = new Set(['invalid_request', 'unauthorized', 'project_selection_required', 'qa_disabled', 'not_found', 'conflict', 'stale_revision', 'environment_mismatch', 'invalid_reference', 'invalid_state', 'provider_unavailable', 'capacity_exceeded', 'internal_error']);
   const aliases: Record<string, string> = {
@@ -1424,6 +1458,9 @@ function parseStartInput(input: QaStartInput): QaStartInput {
     || typeof input.idempotency_key !== 'string' || input.idempotency_key.length < 1 || input.idempotency_key.length > 256) {
     throw new QaRuntimeError('invalid_input', 'Provide exactly one uppercase Jira issue key, environment ID, and idempotency key.');
   }
+  if (input.azure_devops_work_item_id !== undefined && !AzureDevOpsWorkItemIdSchema.safeParse(input.azure_devops_work_item_id).success) {
+    throw new QaRuntimeError('invalid_input', 'azure_devops_work_item_id must be a positive 32-bit integer.');
+  }
   if (typeof input.requested_at !== 'string' || !Number.isFinite(Date.parse(input.requested_at))) throw new QaRuntimeError('invalid_input', 'requested_at must be a valid timestamp and must be reused on retries.');
   const maxScenarios = input.max_scenarios ?? 50;
   const maxEvidenceChunks = input.max_evidence_chunks ?? 100;
@@ -1431,6 +1468,13 @@ function parseStartInput(input: QaStartInput): QaStartInput {
     throw new QaRuntimeError('invalid_input', 'QA run limits are outside the supported bounds.');
   }
   return { ...input, max_scenarios: maxScenarios, max_evidence_chunks: maxEvidenceChunks };
+}
+
+function requireAzureDevOpsWorkItemId(config: Config, issueKey: string, workItemId: number | undefined): void {
+  const projectKey = issueKey.slice(0, issueKey.lastIndexOf('-'));
+  if (requiresAzureDevOpsWorkItemId(config.qa, projectKey) && workItemId === undefined) {
+    throw new QaRuntimeError('invalid_input', `Jira project ${projectKey} uses Azure DevOps. Provide azure_devops_work_item_id as a positive 32-bit integer before starting QA.`);
+  }
 }
 
 async function writeFileNoClobber(target: string, contents: string): Promise<boolean> {

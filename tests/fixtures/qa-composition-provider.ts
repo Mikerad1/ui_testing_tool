@@ -118,8 +118,16 @@ export function qaCompositionProviderFetch(state: QaCompositionFixtureState): ty
     }
     if (url.hostname === 'dev.azure.com') {
       state.adoReads.push(pathname);
-      if (/\/pullrequests$/u.test(pathname)) return json({ value: [{ pullRequestId: 71, title: pullRequest.title }, { pullRequestId: 72, title: secondPullRequest.title }] });
-      if (/\/pullrequests\/(71|72)$/u.test(pathname)) return json(pathname.endsWith('/72') ? secondPullRequest : pullRequest);
+      if (/\/_apis\/wit\/workitems\/12345$/u.test(pathname)) return json({
+        id: 12345,
+        fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': 'Implementation for DEMO-1.' },
+        relations: [71, 72].map(id => ({ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${id}` })),
+      });
+      if (/\/_apis\/git\/repositories\/repo-guid\/pullRequests\/(71|72)$/u.test(pathname)) {
+        const pr = pathname.endsWith('/72') ? secondPullRequest : pullRequest;
+        return json({ ...pr, repository: { id: 'repo-guid', name: 'checkout', project: { id: 'project-guid', name: 'Fixture Project' } }, workItemRefs: [{ id: 12345 }] });
+      }
+      if (/\/_apis\/git\/repositories\/checkout\/pullrequests\/(71|72)$/u.test(pathname)) return json(pathname.endsWith('/72') ? secondPullRequest : pullRequest);
       if (pathname.endsWith(`/commits/${MERGE_SHA}`)) return json({ commitId: MERGE_SHA });
       if (pathname.endsWith(`/commits/${SECOND_MERGE_SHA}`)) return json({ commitId: SECOND_MERGE_SHA });
       if (/\/pullrequests\/(71|72)\/iterations$/u.test(pathname)) return json({ value: [{ id: 1, commonRefCommit: { commitId: BASE_SHA } }] });

@@ -29,6 +29,10 @@ function configured(repositories = [defaultRepo], credentialEnv = 'ADO_READ_TOKE
 
 type ServerOptions = {
   pullRequests?: Record<string, Array<Record<string, unknown>>>;
+  workItems?: Record<number, Record<string, unknown>>;
+  workItemRefs?: Array<Record<string, unknown>>;
+  missingWorkItems?: number[];
+  repositoryIds?: Record<string, { project_id: string; project_name: string; repository: string }>;
   changes?: Record<string, Array<Record<string, unknown>>>;
   contents?: Record<string, { content: string; isBinary?: boolean }>;
   threads?: Record<string, unknown[]>;
@@ -48,6 +52,24 @@ function fakeAzureDevOps(options: ServerOptions = {}) {
 
     const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
     const apiIndex = segments.indexOf('_apis');
+    const apiRoute = segments.slice(apiIndex + 1);
+    if (apiRoute[0] === 'wit' && apiRoute[1] === 'workitems' && apiRoute[2]) {
+      const id = Number(apiRoute[2]);
+      if (options.missingWorkItems?.includes(id)) return json({ message: 'not found' }, 404);
+      const workItem = options.workItems?.[id] ?? defaultWorkItem(id);
+      return workItem ? json(workItem) : json({ message: 'not found' }, 404);
+    }
+    if (apiRoute[0] === 'git' && apiRoute[1] === 'repositories' && apiRoute[2] && apiRoute[3] === 'pullRequests' && apiRoute[4]) {
+      const identity = options.repositoryIds?.[apiRoute[2]] ?? (apiRoute[2] === 'repo-guid' ? { project_id: 'project-guid', project_name: 'ADO Project', repository: 'sample-repo' } : undefined);
+      if (!identity) return json({ message: 'not found' }, 404);
+      const id = Number(apiRoute[4]);
+      const pullRequest = (pullRequests[identity.repository] ?? []).find(item => item.pullRequestId === id);
+      return pullRequest ? json({
+        ...pullRequest,
+        repository: { id: apiRoute[2], name: identity.repository, project: { id: identity.project_id, name: identity.project_name } },
+        workItemRefs: options.workItemRefs ?? [{ id: Number(new URLSearchParams(url.search).get('workItemId') ?? 42) }],
+      }) : json({ message: 'not found' }, 404);
+    }
     const repo = apiIndex >= 0 ? segments[apiIndex + 3] ?? '' : '';
     const route = segments.slice(apiIndex + 4);
 
@@ -88,6 +110,14 @@ function fakeAzureDevOps(options: ServerOptions = {}) {
     return json({ message: 'not found' }, 404);
   };
   return { fetchImpl, calls };
+}
+
+function defaultWorkItem(id: number) {
+  return {
+    id,
+    fields: { 'System.Title': 'DEMO-42: implement checkout behavior', 'System.Description': 'Implementation for DEMO-42.' },
+    relations: [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/repo-guid/101' }],
+  };
 }
 
 function adapter(options: ServerOptions = {}, limits: Record<string, number> = {}, env: NodeJS.ProcessEnv = { ADO_READ_TOKEN: token }, repositories = [defaultRepo]) {
@@ -316,6 +346,95 @@ test('surfaces authentication and rate-limit failures as typed, bounded errors',
       return true;
     });
   }
+});
+
+test('discovers only work-item-linked pull requests and avoids scanning unrelated repository history', async () => {
+  const history = Array.from({ length: 251 }, (_, index) => pullRequestFixture({ id: index + 1000, title: `Unrelated history ${index}` }));
+  const { instance, calls } = adapter({ pullRequests: { 'sample-repo': [qaAzureDevOpsFixtures.squashMerge, ...history] } }, { max_pull_requests_scanned: 1 });
+  const result = await instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+
+  assert.equal(result.work_item_id, 42);
+  assert.equal(result.jira_key_evidence, true);
+  assert.equal(result.linked_pull_request_count, 1);
+  assert.equal(result.merged_pull_requests.length, 1);
+  assert.equal(result.truncated, false);
+  assert.ok(calls.some(call => call.url.pathname.endsWith('/_apis/wit/workitems/42')));
+  assert.ok(calls.every(call => call.method === 'GET'));
+  assert.equal(calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false, 'no repository-wide pull-request list request is issued');
+});
+
+test('deduplicates multiple work-item links across allowlisted repositories', async () => {
+  const secondRepo = { project_id: 'ADO Project', repository: 'second-repo' };
+  const repositories = [defaultRepo, secondRepo];
+  const links = [
+    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/repo-guid/101' },
+    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/repo-guid/101' },
+    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/second-guid/7' },
+  ];
+  const server = fakeAzureDevOps({
+    pullRequests: {
+      'sample-repo': [qaAzureDevOpsFixtures.squashMerge],
+      'second-repo': [qaAzureDevOpsFixtures.secondRepositoryMerge],
+    },
+    repositoryIds: {
+      'second-guid': { project_id: 'project-guid', project_name: 'ADO Project', repository: 'second-repo' },
+    },
+    workItems: { 42: { ...defaultWorkItem(42), relations: links } },
+  });
+  const instance = new AzureDevOpsPullRequestAdapter({ config: configured(repositories), env: { ADO_READ_TOKEN: token }, fetch: server.fetchImpl });
+  const result = await instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+
+  assert.equal(result.linked_pull_request_count, 2);
+  assert.equal(result.merged_pull_requests.length, 2);
+  assert.deepEqual(result.merged_pull_requests.map(item => item.repository).sort(), ['sample-repo', 'second-repo']);
+  assert.equal(result.out_of_scope_references, 0);
+  assert.equal(result.incomplete_references, 0);
+  assert.equal(server.calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false);
+});
+
+test('reports absent, malformed, and out-of-scope work-item pull-request relations without fallback', async () => {
+  const noLinks = adapter({ workItems: { 42: { ...defaultWorkItem(42), relations: [] } } });
+  const empty = await noLinks.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(empty.linked_pull_request_count, 0);
+  assert.equal(empty.incomplete_references, 0);
+  assert.equal(noLinks.calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false);
+
+  const malformed = adapter({ workItems: { 42: { ...defaultWorkItem(42), relations: [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'not-an-artifact' }] } } });
+  const partial = await malformed.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(partial.incomplete_references, 1);
+  assert.equal(malformed.calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false);
+
+  const outOfScope = adapter({
+    pullRequests: { 'other-repo': [pullRequestFixture({ id: 900, title: 'DEMO-42: outside scope' })] },
+    repositoryIds: { 'other-guid': { project_id: 'other-project-guid', project_name: 'Other Project', repository: 'other-repo' } },
+    workItems: { 42: { ...defaultWorkItem(42), relations: [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/other-project-guid/other-guid/900' }] } },
+  });
+  const outside = await outOfScope.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(outside.out_of_scope_references, 1);
+  assert.equal(outside.merged_pull_requests.length, 0);
+  assert.equal(outOfScope.calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false);
+});
+
+test('work-item read failures are reported as inaccessible and conflicting Jira keys remain visible', async () => {
+  const missing = adapter({ missingWorkItems: [404] });
+  await assert.rejects(missing.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 404 }), error => {
+    assert.ok(error instanceof AzureDevOpsAdapterError);
+    assert.equal(error.code, 'work_item_unavailable');
+    return true;
+  });
+
+  const conflicting = adapter({ workItems: { 42: { ...defaultWorkItem(42), fields: { 'System.Title': 'DEMO-43: unrelated work item', 'System.Description': 'The linked change also addresses DEMO-42.' } } } });
+  const result = await conflicting.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(result.jira_key_evidence, true);
+  assert.deepEqual(result.conflicting_jira_keys, ['DEMO-43']);
+
+  const otherProjectKey = adapter({ workItems: { 42: { ...defaultWorkItem(42), fields: { 'System.Title': 'OTHER-43: unrelated work item', 'System.Description': 'The linked change also addresses DEMO-42.' } } } });
+  const otherProjectConflict = await otherProjectKey.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.deepEqual(otherProjectConflict.conflicting_jira_keys, ['OTHER-43'], 'any other Jira issue mention is contradictory, even when that project is not mapped');
+
+  const wrongWorkItemRef = adapter({ pullRequests: { 'sample-repo': [pullRequestFixture({ id: 101, title: 'DEMO-42 linked PR' })] }, workItemRefs: [{ id: 43 }] });
+  const mismatched = await wrongWorkItemRef.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(mismatched.conflicting_references, 1);
 });
 
 test('wrong QA project and disabled or unallowlisted QA fail before any provider request', async () => {
