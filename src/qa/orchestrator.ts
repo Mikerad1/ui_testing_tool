@@ -8,6 +8,7 @@ import {
   QaRunRequestSchema,
   QaRunResultSchema,
   ScenarioSchema,
+  QaHostScenarioInputSchema,
   validateExecutionHandoff,
   validateReviewDecision,
   type ContextPack,
@@ -39,7 +40,8 @@ import {
 } from './persistence.js';
 import { extractRequirements, type RequirementTextSource } from './requirements.js';
 import type { LinkedContextRetrievalPlan } from './linked-context.js';
-import { buildContextPacks, conservativeContextPackTokenCounter, type ContextPackBuildResult, type ContextPackBuilderLimits, type ContextPackTokenCounter } from './context-pack-builder.js';
+import { buildContextPacks, conservativeContextPackTokenCounter, ContextPackBuildResultSchema, type ContextPackBuildResult, type ContextPackBuilderLimits, type ContextPackTokenCounter } from './context-pack-builder.js';
+import { parseGherkin, renderScenario } from './validation.js';
 
 export type QaOrchestrationStage = 'collection' | 'requirements' | 'context_pack' | 'generation' | 'validation';
 export type QaOrchestrationFailureCode =
@@ -130,8 +132,10 @@ export interface QaRunStore {
     scenarios: readonly Scenario[];
     coverage: CoverageReport;
     summary?: string;
+    token_usage?: QaTokenUsage;
   }): QaScenarioSetResult;
-  recordDecision(project: QaProjectIdentity, runId: string, decision: Decision): QaDecisionResult;
+  markAwaitingHostGeneration(project: QaProjectIdentity, runId: string, ownerId: string): void;
+  recordDecision(project: QaProjectIdentity, runId: string, decision: Decision, options?: { await_host_generation?: boolean }): QaDecisionResult;
   getLatestDecision(project: QaProjectIdentity, runId: string): Decision | null;
   listValidatedReferences(project: QaProjectIdentity, runId: string): ExecutionReference[];
   recoverInterrupted(project: QaProjectIdentity): { generation_released: number; execution_interrupted: number };
@@ -156,7 +160,8 @@ export class QaPersistenceRunStore implements QaRunStore {
   saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPack(project, runId, ownerId, pack, tokenUsage); }
   saveContextPackBuild(project: QaProjectIdentity, runId: string, ownerId: string, build: ContextPackBuildResult, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPackBuild(project, runId, ownerId, build, tokenUsage); }
   saveScenarioSet(input: Parameters<QaRunStore['saveScenarioSet']>[0]): QaScenarioSetResult { return this.persistence.saveScenarioSet(input); }
-  recordDecision(project: QaProjectIdentity, runId: string, decision: Decision): QaDecisionResult { return this.persistence.recordDecision(project, runId, decision); }
+  markAwaitingHostGeneration(project: QaProjectIdentity, runId: string, ownerId: string): void { this.persistence.markAwaitingHostGeneration(project, runId, ownerId); }
+  recordDecision(project: QaProjectIdentity, runId: string, decision: Decision, options?: { await_host_generation?: boolean }): QaDecisionResult { return this.persistence.recordDecision(project, runId, decision, options); }
   getLatestDecision(project: QaProjectIdentity, runId: string): Decision | null { return this.persistence.getLatestDecision(project, runId); }
   listValidatedReferences(project: QaProjectIdentity, runId: string): ExecutionReference[] { return this.persistence.listValidatedReferences(project, runId); }
   recoverInterrupted(project: QaProjectIdentity) { return this.persistence.recoverInterrupted(project); }
@@ -182,6 +187,7 @@ export type QaOrchestratorOptions = {
   stage_timeout_ms?: Partial<Record<QaOrchestrationStage, number>>;
   context_pack_limits?: ContextPackBuilderLimits;
   token_counter?: ContextPackTokenCounter;
+  host_generated?: boolean;
 };
 
 type StageValue<T> = { ok: true; value: T; reused: boolean } | { ok: false; error: QaOrchestrationFailure };
@@ -323,6 +329,7 @@ export class QaOrchestrator {
   readonly #stageTimeouts: Record<QaOrchestrationStage, number>;
   readonly #contextPackLimits: ContextPackBuilderLimits;
   readonly #tokenCounter: ContextPackTokenCounter;
+  readonly #hostGenerated: boolean;
 
   constructor(options: QaOrchestratorOptions) {
     this.#store = options.store;
@@ -338,6 +345,7 @@ export class QaOrchestrator {
     this.#stageTimeouts = { ...DEFAULT_TIMEOUTS, ...options.stage_timeout_ms };
     this.#contextPackLimits = options.context_pack_limits ?? DEFAULT_CONTEXT_LIMITS;
     this.#tokenCounter = options.token_counter ?? conservativeContextPackTokenCounter;
+    this.#hostGenerated = options.host_generated === true;
     if (!Number.isInteger(this.#maxAttempts) || this.#maxAttempts < 1 || this.#maxAttempts > 10) throw new Error('QA orchestration max_attempts must be between 1 and 10');
     if (!Number.isInteger(this.#totalDeadlineMs) || this.#totalDeadlineMs < 1_000) throw new Error('QA orchestration total deadline is invalid');
   }
@@ -388,10 +396,10 @@ export class QaOrchestrator {
       scenario_set_revision: current.scenario_set_revision ?? '',
       scenarios: current.scenarios,
     });
-    const recorded = this.#store.recordDecision(project, runId, decision);
+    const recorded = this.#store.recordDecision(project, runId, decision, { await_host_generation: this.#hostGenerated });
     if (recorded.decision.decision === 'request_changes') {
       const snapshot = this.#store.getRun(project, runId);
-      if (recorded.created || snapshot.resumable) this.#enqueue(project, runId);
+      if (!this.#hostGenerated && (recorded.created || snapshot.resumable)) this.#enqueue(project, runId);
       return deepFreeze({ created: recorded.created, decision: recorded.decision });
     }
     if (recorded.decision.decision === 'reject') return deepFreeze({ created: recorded.created, decision: recorded.decision });
@@ -449,6 +457,126 @@ export class QaOrchestrator {
       ...(decision ? { decision } : {}),
       ...(snapshot.failure ? { failure: toQaFailure(snapshot.failure) } : {}),
     }) as QaRunResult);
+  }
+
+  validateHostScenarios(input: {
+    project: QaProjectIdentity;
+    run_id: string;
+    context_revision: string;
+    scenario_set_revision: string;
+    scenarios: readonly unknown[];
+    token_usage?: Readonly<Record<string, number>>;
+  }): { valid: boolean; diagnostics: Array<{ code: string; message: string; scenario_id?: string; requirement_id?: string }>; scenario_set_revision?: string; coverage?: CoverageReport } {
+    const current = this.#store.getRun(input.project, input.run_id);
+    const contextStage = this.#store.readStageResult(input.project, input.run_id, 'context_pack');
+    if (!contextStage || contextStage.payload_hash !== input.context_revision) throw new Error('QA context revision is stale.');
+    if (!this.#hostGenerated) throw new Error('QA host scenario validation is not enabled for this runtime.');
+    const diagnostics: Array<{ code: string; message: string; scenario_id?: string; requirement_id?: string }> = [];
+    const parsedHostScenarios = input.scenarios.map(item => QaHostScenarioInputSchema.safeParse(item));
+    if (parsedHostScenarios.some(item => !item.success)) {
+      return { valid: false, diagnostics: [{ code: 'error_invalid_scenario', message: 'One or more scenarios do not match the host BDD scenario contract.' }] };
+    }
+    const hostScenarios = parsedHostScenarios.map(item => item.success ? item.data : undefined).filter((item): item is NonNullable<typeof item> => item !== undefined);
+    if (current.lifecycle.generation_status === 'awaiting_review' && current.scenario_set_revision === input.scenario_set_revision) {
+      const existingById = new Map(current.scenarios.map(scenario => [scenario.scenario_id, scenario]));
+      const sameSubmission = hostScenarios.length === current.scenarios.length && hostScenarios.every(raw => {
+        const prior = existingById.get(raw.scenario_id);
+        if (!prior) return false;
+        return Object.entries(raw).every(([key, value]) => canonicalJson(value) === canonicalJson((prior as Record<string, unknown>)[key]));
+      });
+      if (!sameSubmission) return { valid: false, diagnostics: [{ code: 'error_revision_conflict', message: 'Scenario set revision was already used with different content.' }] };
+      return { valid: true, diagnostics: [], scenario_set_revision: current.scenario_set_revision, coverage: current.coverage };
+    }
+    if (current.lifecycle.generation_status !== 'awaiting_generation') throw new Error('QA run is not accepting host-generated scenarios.');
+    let build: ContextPackBuildResult;
+    try { build = ContextPackBuildResultSchema.parse(contextStage.payload) as ContextPackBuildResult; }
+    catch { return { valid: false, diagnostics: [{ code: 'error_invalid_context', message: 'Bounded context does not match the current QA context contract.' }] }; }
+    const requirements = [...new Map(build.batches.flatMap(batch => batch.context.requirements).map(item => [item.requirement_id, item])).values()];
+    const evidenceIds = new Set(build.batches.flatMap(batch => batch.context.evidence.map(item => item.evidence_id)));
+    const evidenceSources = new Set(build.batches.flatMap(batch => batch.context.evidence.map(item => item.source_ref.source_id)));
+    const priorById = new Map(current.scenarios.map(scenario => [scenario.scenario_id, scenario]));
+    const priorDecisionForTargeting = this.#store.getLatestDecision(input.project, input.run_id);
+    const targetedIds = new Set(priorDecisionForTargeting?.decision === 'request_changes' ? priorDecisionForTargeting.feedback.map(item => item.scenario_id) : []);
+    const requirementsById = new Map(requirements.map(item => [item.requirement_id, item]));
+    const evidenceById = new Map(build.batches.flatMap(batch => batch.context.evidence).map(item => [item.evidence_id, item]));
+    const scenarios: Scenario[] = [];
+    const ids = new Set<string>();
+    const signatures = new Set<string>();
+    for (const raw of hostScenarios) {
+      const prior = priorById.get(raw.scenario_id);
+      const isTargeted = targetedIds.has(raw.scenario_id);
+      const revision = prior ? isTargeted ? prior.revision + 1 : prior.revision : 1;
+      if (raw.revision !== undefined && raw.revision !== revision) {
+        diagnostics.push({ code: 'error_stale_scenario_revision', message: 'Scenario revision does not match the expected revision for this review change.', scenario_id: raw.scenario_id });
+        continue;
+      }
+      const requirementSources = raw.requirement_ids.flatMap(id => requirementsById.get(id)?.source_refs ?? []);
+      const evidenceRefs = (raw.evidence_ids ?? []).flatMap(id => evidenceById.has(id) ? [evidenceById.get(id)!.source_ref] : []);
+      const sourceRefs = prior && !isTargeted ? prior.source_refs : [...new Map([...requirementSources, ...evidenceRefs].map(ref => [`${ref.source_type}:${ref.source_id}:${ref.revision}`, ref])).values()];
+      const provenance = prior && !isTargeted ? prior.provenance : { method: 'derived' as const, recorded_at: this.#clock().toISOString(), source_refs: sourceRefs };
+      const scenarioBase = {
+        scenario_id: raw.scenario_id,
+        revision,
+        project: input.project,
+        title: raw.title,
+        description: raw.description,
+        requirement_ids: raw.requirement_ids,
+        source_refs: sourceRefs,
+        steps: raw.steps,
+        ...(raw.tags ? { tags: raw.tags } : {}),
+        ...(raw.test_type ? { test_type: raw.test_type } : {}),
+        ...(raw.evidence_ids ? { evidence_ids: raw.evidence_ids } : {}),
+        ...(raw.assumptions ? { assumptions: raw.assumptions } : {}),
+        ...(raw.setup_needs ? { setup_needs: raw.setup_needs } : {}),
+        ...(raw.cleanup_needs ? { cleanup_needs: raw.cleanup_needs } : {}),
+        confidence: raw.confidence ?? prior?.confidence ?? 0.75,
+        provenance,
+      };
+      const computedHash = createHash('sha256').update(canonicalJson(scenarioBase), 'utf8').digest('hex');
+      if (raw.content_hash && raw.content_hash.toLowerCase() !== computedHash) {
+        diagnostics.push({ code: 'error_content_hash_mismatch', message: 'Scenario content hash does not match its contents.', scenario_id: raw.scenario_id });
+        continue;
+      }
+      const scenario = ScenarioSchema.parse({ ...scenarioBase, content_hash: computedHash }) as Scenario;
+      if (ids.has(scenario.scenario_id)) diagnostics.push({ code: 'error_duplicate_scenario_id', message: 'Scenario IDs must be unique.', scenario_id: scenario.scenario_id });
+      ids.add(scenario.scenario_id);
+      const signature = createHash('sha256').update(canonicalJson({ title: scenario.title.trim().toLowerCase(), steps: scenario.steps.map(step => step.instruction.trim().toLowerCase()), requirements: [...scenario.requirement_ids].sort() })).digest('hex');
+      if (signatures.has(signature)) diagnostics.push({ code: 'error_duplicate_scenario', message: 'Duplicate scenario content is not allowed.', scenario_id: scenario.scenario_id });
+      signatures.add(signature);
+      const gherkin = parseGherkin(renderScenario(scenario).gherkin);
+      if (!gherkin.ok) diagnostics.push({ code: 'error_invalid_gherkin', message: 'Scenario steps do not render as valid Gherkin.', scenario_id: scenario.scenario_id });
+      for (const evidenceId of scenario.evidence_ids ?? []) if (!evidenceIds.has(evidenceId)) diagnostics.push({ code: 'error_unknown_evidence', message: 'Scenario references evidence outside the authorized context.', scenario_id: scenario.scenario_id });
+      for (const ref of scenario.source_refs) if (ref.source_type === 'observed_evidence' && !evidenceIds.has(ref.source_id) && !evidenceSources.has(ref.source_id)) diagnostics.push({ code: 'error_unknown_evidence', message: 'Scenario source reference is outside the authorized context.', scenario_id: scenario.scenario_id });
+      if (prior && !isTargeted) {
+        const comparableKeys = ['title', 'description', 'requirement_ids', 'steps', 'tags', 'test_type', 'evidence_ids', 'assumptions', 'setup_needs', 'cleanup_needs', 'confidence'] as const;
+        const changed = comparableKeys.some(key => raw[key] !== undefined && canonicalJson(raw[key]) !== canonicalJson(prior[key]));
+        if (changed) diagnostics.push({ code: 'error_untargeted_scenario_changed', message: 'A review revision changed a scenario that was not selected for changes.', scenario_id: raw.scenario_id });
+        scenarios.push(prior);
+      } else scenarios.push(scenario);
+    }
+    if (diagnostics.length) return { valid: false, diagnostics: diagnostics.slice(0, 100) };
+    const coverage = coverageFor(requirements, scenarios);
+    const priorDecision = this.#store.getLatestDecision(input.project, input.run_id);
+    const feedback = priorDecision?.decision === 'request_changes' ? priorDecision.feedback : [];
+    const checked = this.#validateGenerated(input.project, requirements, {
+      scenario_set_revision: input.scenario_set_revision,
+      scenarios,
+      coverage,
+      ...(input.token_usage ? { token_usage: input.token_usage } : {}),
+    }, current.scenario_set_revision, current.scenarios, feedback);
+    if (!checked.ok) return { valid: false, diagnostics: [{ code: `error_${checked.error.code}`, message: checked.error.message }] };
+    if (coverage.uncovered_requirement_ids.length) return { valid: false, diagnostics: coverage.uncovered_requirement_ids.map(requirement_id => ({ code: 'error_uncovered_requirement', message: 'Every requirement must have scenario coverage.', requirement_id })) };
+    this.#store.saveScenarioSet({
+      project: input.project,
+      run_id: input.run_id,
+      owner_id: 'qa-host',
+      scenario_set_revision: checked.value.scenario_set_revision,
+      scenarios: checked.value.scenarios,
+      coverage: checked.value.coverage,
+      summary: 'Host-generated QA scenarios passed UMB validation and are ready for review.',
+      ...(input.token_usage ? { token_usage: input.token_usage } : {}),
+    });
+    return { valid: true, diagnostics: [], scenario_set_revision: checked.value.scenario_set_revision, coverage: checked.value.coverage };
   }
 
   #enqueue(project: QaProjectIdentity, runId: string): void {
@@ -538,6 +666,10 @@ export class QaOrchestrator {
       if (!context.ok) return this.#finishFailure(project, runId, owner, context.error);
       if (context.value.status === 'blocked') return this.#finishFailure(project, runId, owner, localFailure('context_pack', 'capacity_exceeded', 'Mandatory QA context could not fit within the configured model and per-run token limits.'));
       if (context.value.batches.length === 0) return this.#finishFailure(project, runId, owner, localFailure('context_pack', 'capacity_exceeded', 'No usable QA context batch was produced within the configured token limits.'));
+      if (this.#hostGenerated) {
+        this.#store.markAwaitingHostGeneration(project, runId, owner);
+        return;
+      }
       this.#progress(project, runId, owner, 'generation', 3, 5);
 
       const current = this.#store.getRun(project, runId);

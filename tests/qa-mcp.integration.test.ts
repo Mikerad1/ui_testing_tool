@@ -189,7 +189,7 @@ test('stdio MCP fixture exposes the same QA tools and completes an asynchronous 
     await client.connect(transport);
     phase = 'list tools';
     const listed = await client.listTools();
-    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_cancel', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_export', 'qa_report', 'qa_publish_report']) {
+    for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_validate', 'qa_cancel', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_export', 'qa_report', 'qa_publish_report', 'qa_xray_create_tests']) {
       assert(listed.tools.some(tool => tool.name === name), `${name} is registered over stdio`);
     }
     const args = { issue_key: 'DEMO-1', request_id: 'stdio-start-key' };
@@ -206,7 +206,7 @@ test('stdio MCP fixture exposes the same QA tools and completes an asynchronous 
       if (status.structuredContent.data.lifecycle.status !== 'generating') break;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
-    assert.equal(status.structuredContent.data.lifecycle.status, 'awaiting_review');
+    assert.equal(status.structuredContent.data.lifecycle.status, 'awaiting_generation');
     assert.equal(JSON.stringify(status).includes('acceptanceCriteria'), false);
   } catch (error) {
     throw new Error(`stdio MCP fixture failed during ${phase}: ${error instanceof Error ? error.message : String(error)}${childExit ? `; child ${childExit}` : ''}${stderr ? `; child stderr: ${stderr}` : ''}`, { cause: error });

@@ -78,7 +78,7 @@ Remote model endpoints require `external_data_policy.allow_source_data: true` be
 
 `limits` defaults to 4 active runs, a 120,000 ms per-run deadline, result pages capped at 20 items and 65,536 serialized bytes, a 16,384-token model context, a 2,000-token output reserve per batch, and a 16,384-token aggregate input cap per run. `reserved_output_tokens` must be positive and smaller than `max_context_tokens`; the runtime passes that ceiling to the model provider and rejects a reported overage. Context budgets include the full request, context pack, and instructions, and targeted revisions must fit after selected scenarios and feedback are added. Bounds are 1–64 active runs, 1,000–900,000 ms per-run, 1–100 result items, 1,024–262,144 result bytes, and 1–1,000,000 for each model/input token limit. `retention_days` defaults to 30 and accepts 1–3650 days.
 
-Execution environments are optional, so generation-only configuration does not need one. Each permitted environment must declare an ID, HTTPS or loopback HTTP `base_url`, a `local`, `test`, or `staging` classification, and `safe_test_data: true`. Production classifications and production-like IDs are rejected. `permittedQaExecutionEnvironment` fails closed if QA is disabled or the requested environment is not configured. The QA-enabled runtime composes the configured providers, token-aware context builder, generation/persistence pipeline, report tools, and the existing UMB browser/assertion handoff. Trusted-host confirmation remains required for review, evidence reads, execution approval, and report publication.
+Execution environments are optional, so context-collection-only configuration does not need one. Each permitted environment must declare an ID, HTTPS or loopback HTTP `base_url`, a `local`, `test`, or `staging` classification, and `safe_test_data: true`. Production classifications and production-like IDs are rejected. `permittedQaExecutionEnvironment` fails closed if QA is disabled or the requested environment is not configured. The QA-enabled runtime composes the configured providers, token-aware context builder, host-scenario validation/persistence, report tools, and the existing UMB browser/assertion handoff. Context, review, execution approval, Xray creation, and report publication require exact-scope trusted-host confirmation.
 
 ```yaml
 qa:
@@ -101,14 +101,18 @@ qa:
     reserved_output_tokens: 2000
     max_input_tokens_per_run: 16384
   retention_days: 30
-  model:
-    endpoint: https://model.example.test/v1
-    credential_env: QA_MODEL_TOKEN
-    external_data_policy: {allow_source_data: true}
+  # Optional; Xray Cloud credentials are separate from Jira credentials.
+  xray:
+    enabled: true
+    endpoint: https://xray.cloud.getxray.app
+    client_id_env: XRAY_CLIENT_ID
+    api_key_env: XRAY_API_KEY
   execution:
     environments:
       - {id: staging, base_url: https://staging.example.test, classification: staging, safe_test_data: true}
 ```
+
+No model endpoint is required. The calling agent generates scenarios after retrieving consented context pages. The legacy `qa.model` key is accepted with a deprecation warning but is not called.
 
 `umb doctor` validates config and project paths, checks token availability and loopback binding, validates knowledge, checks an existing database read-only (it does not migrate it), probes the port, and tries to launch the selected browser headlessly. It does not navigate to the configured web app. A fresh database may be reported as not initialized until a write-capable UMB startup creates it.
 

@@ -7,7 +7,7 @@ const BASE_SHA = 'c'.repeat(40);
 const SECOND_MERGE_SHA = 'd'.repeat(40);
 const SECOND_SOURCE_SHA = 'e'.repeat(40);
 
-export type QaCompositionFixtureState = { issueReads: string[]; adoReads: string[]; writes: number; generationCalls: number };
+export type QaCompositionFixtureState = { issueReads: string[]; adoReads: string[]; writes: number; generationCalls: number; xrayCalls: string[] };
 
 function json(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
@@ -128,6 +128,12 @@ export function qaCompositionProviderFetch(state: QaCompositionFixtureState): ty
       if (pathname.endsWith('/items')) return json({ contentMetadata: { isBinary: false }, content: `if (checkoutValid) return 'Checkout complete';` });
       if (/\/pullrequests\/(71|72)\/threads$/u.test(pathname)) return json({ value: [] });
       return json({ message: 'fixture Azure DevOps route not found' }, 404);
+    }
+    if (url.hostname === 'xray.cloud.getxray.app') {
+      state.xrayCalls.push(`${init?.method ?? 'GET'} ${pathname}`);
+      if (pathname === '/api/v2/authenticate' && init?.method === 'POST') return json('fixture-xray-token');
+      if (pathname === '/api/v2/import/feature' && init?.method === 'POST') return json({ issues: [{ key: 'XRAY-10' }] });
+      return json({ message: 'fixture Xray route not found' }, 404);
     }
     if (url.pathname === '/generate' && ['127.0.0.1', 'localhost'].includes(url.hostname)) {
       return json(generatedOutput(JSON.parse(String(init?.body)), state));

@@ -126,6 +126,12 @@ const qaSchema = z.object({
     credential_env: envName.optional(),
     external_data_policy: z.object({ allow_source_data: z.literal(true) }).strict().optional(),
   }).strict().optional(),
+  xray: z.object({
+    enabled: z.boolean().default(false),
+    endpoint: sourceEndpoint.default('https://xray.cloud.getxray.app'),
+    client_id_env: envName.optional(),
+    api_key_env: envName.optional(),
+  }).strict().optional(),
   execution: z.object({
     environments: z.array(safeExecutionEnvironment).max(20).default([]),
   }).strict().default({}),
@@ -184,6 +190,15 @@ const qaSchema = z.object({
     const modelEndpoint = parseEndpoint(qa.model.endpoint);
     if (modelEndpoint && !isLoopback(modelEndpoint.hostname) && !qa.model.external_data_policy?.allow_source_data) {
       ctx.addIssue({ code: 'custom', path: ['model', 'external_data_policy'], message: 'Remote models require explicit permission to send QA source data' });
+    }
+  }
+  if (qa.xray?.enabled && (!qa.xray.client_id_env || !qa.xray.api_key_env)) {
+    ctx.addIssue({ code: 'custom', path: ['xray'], message: 'Enabled Xray Cloud support requires separate client_id_env and api_key_env credentials' });
+  }
+  if (qa.xray?.enabled) {
+    const xrayEndpoint = parseEndpoint(qa.xray.endpoint);
+    if (xrayEndpoint?.hostname.toLowerCase() !== 'xray.cloud.getxray.app') {
+      ctx.addIssue({ code: 'custom', path: ['xray', 'endpoint'], message: 'Only the Xray Cloud global REST endpoint is currently supported' });
     }
   }
   if (qa.limits.reserved_output_tokens >= qa.limits.max_context_tokens) {

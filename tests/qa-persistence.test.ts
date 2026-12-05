@@ -6,6 +6,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { CURRENT_SCHEMA_VERSION, Store } from '../src/memory/store.js';
 import { migrateQaPersistenceV19 } from '../src/qa/schema-v19.js';
+import { migrateQaPersistenceV20 } from '../src/qa/schema-v20.js';
 import { QaPersistenceError, type QaExecutionResultInput } from '../src/qa/persistence.js';
 import {
   type ContextPack,
@@ -52,6 +53,7 @@ function dropQaTables(database: Database.Database): void {
     'qa_execution_reconciliations',
     'qa_execution_results',
     'qa_execution_attempts',
+    'qa_xray_imports',
     'qa_validated_references',
     'qa_decisions',
     'qa_scenario_sets',
@@ -64,7 +66,7 @@ function dropQaTables(database: Database.Database): void {
     'qa_runs',
   ];
   for (const table of tables) database.exec('DROP TABLE IF EXISTS ' + table);
-  database.prepare('DELETE FROM schema_migrations WHERE version=19').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20)').run();
 }
 
 function decisionFor(runId: string, scenarios: readonly Scenario[], suffix: string): Decision {
@@ -151,7 +153,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
   let store: Store | undefined;
   try {
     store = new Store(f.filename, 'storefront');
-    assert.equal(CURRENT_SCHEMA_VERSION, 19);
+    assert.equal(CURRENT_SCHEMA_VERSION, 20);
     store.createRun('memory-run');
     const nodeCount = (store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count;
     store.close();
@@ -169,9 +171,36 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
     native.close();
 
     store = await Store.open(f.filename, 'storefront');
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 19);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 20);
     assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
     assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_runs'").get());
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('schema v20 host-generation and Xray migration is atomic and restart-safe', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    store.close();
+    store = undefined;
+    const native = new Database(f.filename);
+    native.exec('DROP TABLE qa_xray_imports; ALTER TABLE qa_runs DROP COLUMN host_generation_pending; DELETE FROM schema_migrations WHERE version=20');
+    native.exec("CREATE TRIGGER fail_qa_v20 BEFORE INSERT ON schema_migrations WHEN NEW.version=20 BEGIN SELECT RAISE(ABORT,'forced QA v20 migration failure'); END");
+    assert.throws(() => migrateQaPersistenceV20(native), /forced QA v20 migration failure/);
+    assert.equal(native.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_xray_imports'").get(), undefined);
+    assert.equal((native.prepare("SELECT count(*) count FROM pragma_table_info('qa_runs') WHERE name='host_generation_pending'").get() as { count: number }).count, 0);
+    assert.equal(native.prepare('SELECT 1 FROM schema_migrations WHERE version=20').get(), undefined);
+    native.exec('DROP TRIGGER fail_qa_v20');
+    native.close();
+
+    store = await Store.open(f.filename, 'storefront');
+    assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_xray_imports'").get() !== undefined, true);
+    assert.equal((store.db.prepare("SELECT count(*) count FROM pragma_table_info('qa_runs') WHERE name='host_generation_pending'").get() as { count: number }).count, 1);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 20);
   } finally {
     store?.close();
     await rm(f.directory, { recursive: true, force: true });

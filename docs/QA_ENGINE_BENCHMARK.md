@@ -25,7 +25,7 @@ QA_BENCHMARK_GENERATION_REVISION=model-version \
 npm run --silent qa:benchmark -- --live
 ```
 
-The generation endpoint is required for `--live`. Semantic reranking is enabled when both `QA_BENCHMARK_RERANK_ENDPOINT` and `QA_BENCHMARK_RERANK_REVISION` are set. The decision gate is enabled when `QA_BENCHMARK_DECISION_ENDPOINT`, `QA_BENCHMARK_DECISION_MODEL`, and `QA_BENCHMARK_DECISION_REVISION` are set. Optional token variables are `QA_BENCHMARK_GENERATION_TOKEN`, `QA_BENCHMARK_RERANK_TOKEN`, and `QA_BENCHMARK_DECISION_TOKEN`. Credentials are used only by the HTTP adapters and are never written to reports. Provider endpoints must implement the existing QA generation, reranking, and JEV adapter protocols.
+The optional standalone benchmark `--live` mode still accepts a generation endpoint to compare provider-backed strategies; this is separate from the default QA MCP workflow, which uses the calling agent and needs no generation endpoint. Semantic reranking is enabled when both `QA_BENCHMARK_RERANK_ENDPOINT` and `QA_BENCHMARK_RERANK_REVISION` are set. The decision gate is enabled when `QA_BENCHMARK_DECISION_ENDPOINT`, `QA_BENCHMARK_DECISION_MODEL`, and `QA_BENCHMARK_DECISION_REVISION` are set. Optional token variables are `QA_BENCHMARK_GENERATION_TOKEN`, `QA_BENCHMARK_RERANK_TOKEN`, and `QA_BENCHMARK_DECISION_TOKEN`. Credentials are used only by the benchmark HTTP adapters and are never written to reports. Provider endpoints must implement the benchmark's generation, reranking, and JEV adapter protocols.
 
 To compare a manual agent, export its captured measurements in the versioned trace format and pass one or more files:
 
@@ -75,7 +75,7 @@ Example trace:
 
 Each ticket and strategy reports selected, omitted, and truncated evidence; mandatory-evidence retention; expected scenario, requirement, human-approval, assertion, and executed-assertion coverage; duplicates; abstentions; failures; and stage costs. Aggregate values report coverage/omission means, provider-call/retry/failure totals, and stage token, byte, and local-compute totals. The manual baseline aggregates captured trace values across available tickets.
 
-Generation and review revision are separate stages. Browser execution is a separate stage supplied by an injected execution adapter, a manual trace, or an explicitly labeled fixture simulation. QA-21 execution wiring is not present in this runtime, so this benchmark does not claim a real browser run unless an execution adapter or captured trace supplies it.
+Generation and review revision are separate benchmark stages. Browser execution measurements are supplied by an injected benchmark execution adapter, a manual trace, or an explicitly labeled fixture simulation. The production MCP browser handoff is verified separately by the HTTP/stdio workflow composition fixtures and is not invoked by the standalone benchmark.
 
 The report keeps these measures separate:
 

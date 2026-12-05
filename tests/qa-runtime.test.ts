@@ -52,7 +52,6 @@ function projectConfig(): Config {
 
 function fakeFetch(options: { noMergedPullRequest?: boolean } = {}) {
   const calls: string[] = [];
-  let generation = 0;
   const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', mergeRevision: revisions.squash });
   const fetcher: typeof fetch = async (input, init) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -84,23 +83,6 @@ function fakeFetch(options: { noMergedPullRequest?: boolean } = {}) {
       if (route[0] === 'commits' && route[1]) return json({ commitId: route[1] });
       if (route[0] === 'items') return json({ content: 'checkout changed', contentMetadata: { isBinary: false } });
       return json({ message: 'not found' }, 404);
-    }
-    if (url.hostname === '127.0.0.1' && url.pathname === '/generate') {
-      const body = JSON.parse(String(init?.body)) as { request: any; context: any; feedback?: any[]; selected_scenarios?: Scenario[] };
-      generation += 1;
-      const scenarioInputs = body.feedback?.length
-        ? (body.selected_scenarios ?? []).map((scenario, index) => scenarioFrom(scenario.scenario_id, scenario.project, scenario.requirement_ids, scenario.source_refs, generation + index, `Revised: ${scenario.title}`))
-        : body.context.requirements.map((requirement: any, index: number) => scenarioFrom(`scenario-${generation}-${index + 1}`, body.request.project, [requirement.requirement_id], body.context.source_refs, generation, `Verify ${requirement.title}`));
-      const covered = new Set(scenarioInputs.flatMap(scenario => scenario.requirement_ids));
-      const ids = body.request.requirement_ids as string[];
-      const coveredIds = ids.filter(id => covered.has(id));
-      const uncoveredIds = ids.filter(id => !covered.has(id));
-      return json({
-        scenario_set_revision: `provider-set-${generation}`,
-        scenarios: scenarioInputs,
-        coverage: { total_requirements: ids.length, covered_requirement_ids: coveredIds, uncovered_requirement_ids: uncoveredIds, coverage_percent: ids.length ? Math.round(coveredIds.length * 10_000 / ids.length) / 100 : 0 },
-        token_usage: { input_tokens: 120, output_tokens: 80 },
-      });
     }
     throw new Error(`Unexpected fixture endpoint ${url.href}`);
   };
@@ -156,7 +138,7 @@ function decisionFor(input: { project: QaProjectIdentity; run_id: string; revisi
   };
 }
 
-async function fixture(overrides: { noMergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number } = {}) {
+async function fixture(overrides: { noMergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
   const store = new Store(':memory:', 'qa-runtime', 'staging');
   const config = projectConfig();
@@ -167,15 +149,58 @@ async function fixture(overrides: { noMergedPullRequest?: boolean; bridge?: QaEx
   }
   const scheduler = new ManualScheduler();
   const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest });
-  const runtime = new QaProjectRuntime({ config, store, projectRoot: root }, {
+  let generationCalls = 0;
+  const generation = {
+    async generate(input: { project: QaProjectIdentity; request: any; context: any; context_batches?: any[]; prior_scenarios: Scenario[]; feedback: Array<{ scenario_id: string }> }) {
+      generationCalls += 1;
+      let scenarios: Scenario[];
+      if (input.feedback.length) {
+        const targets = new Set(input.feedback.map(item => item.scenario_id));
+        scenarios = input.prior_scenarios.map(prior => targets.has(prior.scenario_id)
+          ? { ...structuredClone(prior), revision: prior.revision + 1, title: `${prior.title} (revised)`, description: `${prior.description} Updated per reviewer feedback.`, content_hash: 'b'.repeat(64) }
+          : structuredClone(prior));
+      } else {
+        const contexts = input.context_batches?.length ? input.context_batches : [input.context];
+        const requirements = [...new Map(contexts.flatMap(context => context.requirements).map(requirement => [requirement.requirement_id, requirement])).values()];
+        scenarios = requirements.map((requirement, index) => scenarioFrom(`fixture-scenario-${generationCalls}-${index + 1}`, input.project, [requirement.requirement_id], contexts.flatMap(context => context.source_refs), 1, `Verify ${requirement.title}`));
+      }
+      const contexts = input.context_batches?.length ? input.context_batches : [input.context];
+      const requirementIds = [...new Set(contexts.flatMap(context => context.requirements.map((requirement: any) => requirement.requirement_id)))];
+      const covered = [...new Set(scenarios.flatMap(scenario => scenario.requirement_ids))].filter(id => requirementIds.includes(id));
+      const uncovered = requirementIds.filter(id => !covered.includes(id));
+      const batchCount = input.context_batches?.length ?? 1;
+      return { ok: true as const, value: {
+        scenario_set_revision: `fixture-set-${generationCalls}`,
+        scenarios,
+        coverage: { total_requirements: requirementIds.length, covered_requirement_ids: covered, uncovered_requirement_ids: uncovered, coverage_percent: requirementIds.length ? Math.round(covered.length * 10_000 / requirementIds.length) / 100 : 0 },
+        token_usage: { input_tokens: 120 * batchCount, output_tokens: 80 * batchCount, generation_batch_count: batchCount },
+      } };
+    },
+  };
+  const runtime = new QaProjectRuntime({ config, store, projectRoot: root, host_generated: overrides.hostGenerated }, {
     fetch: providers.fetcher,
+    ...(!overrides.hostGenerated ? { generation } : {}),
     environment: { ...process.env, ...environment },
     scheduler,
     ...(overrides.contextLimit !== undefined ? { token_counter: { measure: (text: string) => ({ tokens: text.length, mode: 'exact' as const }) } satisfies ContextPackTokenCounter } : {}),
     ...(overrides.bridge ? { executionBridge: overrides.bridge } : {}),
   });
-  return { root, store, config, scheduler, runtime, providers };
+  return { root, store, config, scheduler, runtime, providers, generationCalls: () => generationCalls };
 }
+
+test('host-generated runs accept legacy qa.model configuration without calling its endpoint', async () => {
+  const f = await fixture({ hostGenerated: true });
+  try {
+    assert.equal(f.config.qa?.model?.endpoint, 'http://127.0.0.1:9124/generate', 'older configuration remains parseable');
+    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'host-no-model', requested_at: '2026-12-03T12:00:00.000Z' });
+    await f.scheduler.runAll();
+    assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.generation_status, 'awaiting_generation');
+    assert.equal(f.providers.calls.filter(call => call.includes('/generate')).length, 0, 'the configured legacy endpoint is never called in host-generation mode');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
 
 test('QA runtime composes fake Jira, verified Azure DevOps and fake generation providers with durable async workflow', async () => {
   const prepared: string[][] = [];
@@ -197,7 +222,7 @@ test('QA runtime composes fake Jira, verified Azure DevOps and fake generation p
     await f.scheduler.runAll();
 
     const firstPage = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 1 });
-    assert.equal(firstPage.scenarios.length, 1);
+    assert.equal(firstPage.scenarios.length, 1, JSON.stringify(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' })));
     assert.equal(firstPage.coverage.total_requirements, 2);
     assert(firstPage.next_cursor);
     const secondPage = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 1, cursor: firstPage.next_cursor });
@@ -262,9 +287,9 @@ test('QA runtime composes fake Jira, verified Azure DevOps and fake generation p
     assert.equal(report.scenarios[0]?.evidence_refs[0]?.evidence_id, assertion.evidence.id);
     assert(f.providers.calls.some(call => call.includes('jira.example.test')));
     assert(f.providers.calls.some(call => call.includes('dev.azure.com')));
-    assert(f.providers.calls.some(call => call.includes('/generate')));
+    assert.equal(f.generationCalls(), 2, 'an explicitly injected coordinator handles the initial draft and targeted revision');
     assert(f.providers.calls.every(call => !call.includes(environment.JIRA_TOKEN) && !call.includes(environment.ADO_TOKEN)));
-    assert(f.providers.calls.filter(call => !call.includes('/generate')).every(call => call.startsWith('GET ')), 'Jira and Azure DevOps are used only through read requests');
+    assert(f.providers.calls.every(call => call.startsWith('GET ')), 'Jira and Azure DevOps are used only through read requests');
     assert.equal(f.store.stats().nodes, learningNodeCount, 'generation and reporting do not write persistent learning');
   } finally {
     f.store.close();
@@ -272,7 +297,7 @@ test('QA runtime composes fake Jira, verified Azure DevOps and fake generation p
   }
 });
 
-test('default generation coordinator calls every bounded context batch, merges requirement coverage, and retains token usage', async () => {
+test('an injected coordinator receives all bounded context batches, merges coverage, and retains token usage', async () => {
   const f = await fixture({ contextLimit: 2_700 });
   try {
     const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'batch-start', requested_at: '2026-12-03T12:00:00.000Z' });
@@ -287,10 +312,10 @@ test('default generation coordinator calls every bounded context batch, merges r
     const batchedRequirements = build.batches.flatMap(batch => batch.context.requirements.map(requirement => requirement.requirement_id));
     assert.equal(batchedRequirements.length, 2);
     assert.equal(new Set(batchedRequirements).size, 2);
-    assert.equal(f.providers.calls.filter(call => call.includes('/generate')).length, 2, 'the normal generation coordinator invokes the provider once for each context batch');
+    assert.equal(f.generationCalls(), 1, 'the explicitly injected coordinator receives the complete two-batch manifest');
 
     const result = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 25 });
-    assert.equal(result.scenarios.length, 2);
+    assert.equal(result.scenarios.length, 2, JSON.stringify(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' })));
     assert.equal(result.coverage.coverage_percent, 100, 'merged generation preserves complete requirement coverage');
     assert.equal(result.coverage.covered_count, 2);
     const details = f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: result.scenarios.map(scenario => scenario.scenario_id) });
@@ -308,21 +333,17 @@ test('default generation coordinator calls every bounded context batch, merges r
   }
 });
 
-test('targeted revision is blocked before provider access when selected scenarios and feedback exceed the context budget', async () => {
-  const f = await fixture({ contextLimit: 2_700 });
+test('host workflow blocks when mandatory context exceeds its budget and never calls the configured model', async () => {
+  const f = await fixture({ contextLimit: 700, hostGenerated: true });
   try {
-    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'revision-budget-start', requested_at: '2026-12-03T12:00:00.000Z' });
+    const started = f.runtime.start({ issue_key: 'DEMO-1', environment_id: 'staging', idempotency_key: 'host-budget-start', requested_at: '2026-12-03T12:00:00.000Z' });
     await f.scheduler.runAll();
     const project = { project_id: 'qa-runtime', environment_id: 'staging' };
-    const initial = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 25 });
-    const details = f.runtime.scenarioPage({ run_id: started.run_id, environment_id: 'staging', scenario_ids: initial.scenarios.map(scenario => scenario.scenario_id) });
-    const decision = decisionFor({ project, run_id: started.run_id, revision: details.scenario_set_revision!, scenarios: details.scenarios, decision: 'request_changes', key: 'revision-budget' });
-    await f.runtime.review({ run_id: started.run_id, environment_id: 'staging', decision });
-    await f.scheduler.runAll();
-
     const run = f.store.qa.getRun(project, started.run_id);
+    assert.equal(run.lifecycle.generation_status, 'blocked');
     assert.equal(run.failure?.code, 'capacity_exceeded');
-    assert.equal(f.providers.calls.filter(call => call.includes('/generate')).length, 2, 'only the two initial context batches reach the generator');
+    assert.equal(f.generationCalls(), 0, 'mandatory context overflow blocks before the host scenario phase');
+    assert.equal(f.providers.calls.some(call => call.includes('/generate')), false, 'the configured legacy model endpoint is never called');
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });
