@@ -116,6 +116,9 @@ const qaSchema = z.object({
     per_run_deadline_ms: z.number().int().min(1000).max(900000).default(120000),
     max_result_page_size: z.number().int().min(1).max(100).default(20),
     max_result_page_bytes: z.number().int().min(1024).max(262144).default(65536),
+    max_context_tokens: z.number().int().min(1).max(1_000_000).default(16_384),
+    reserved_output_tokens: z.number().int().min(1).max(1_000_000).default(2_000),
+    max_input_tokens_per_run: z.number().int().min(1).max(1_000_000).default(16_384),
   }).strict().default({}),
   retention_days: z.number().int().min(1).max(3650).default(30),
   model: z.object({
@@ -182,6 +185,9 @@ const qaSchema = z.object({
     if (modelEndpoint && !isLoopback(modelEndpoint.hostname) && !qa.model.external_data_policy?.allow_source_data) {
       ctx.addIssue({ code: 'custom', path: ['model', 'external_data_policy'], message: 'Remote models require explicit permission to send QA source data' });
     }
+  }
+  if (qa.limits.reserved_output_tokens >= qa.limits.max_context_tokens) {
+    ctx.addIssue({ code: 'custom', path: ['limits', 'reserved_output_tokens'], message: 'Reserved output tokens must be smaller than the model context limit' });
   }
   const environmentIds = qa.execution.environments.map(environment => environment.id);
   if (new Set(environmentIds).size !== environmentIds.length) {

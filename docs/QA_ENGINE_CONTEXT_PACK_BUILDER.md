@@ -11,12 +11,12 @@
 
 ## Budget accounting
 
-The caller injects one `ContextPackTokenCounter`. Every measurement is labeled `exact` or `estimate`; the builder does not silently substitute another tokenizer. Instructions, separators, requirements, evidence, and prefixes are measured through that counter.
+The caller injects one `ContextPackTokenCounter`. Every measurement is labeled `exact` or `estimate`; the builder does not silently substitute another tokenizer. The measured batch is the serialized generator request, including the per-batch QA request, full QA-01 context pack, instructions, requirements, evidence, source references, retrieval metadata, and warnings. Targeted revisions remeasure the selected scenarios and feedback together with that context before they reach the provider.
 
-`reserved_output_tokens` is reserved independently for every batch. `max_input_tokens_per_run` caps the aggregate generator input across all batches. The local QA-14 budget wrapper reports generator input, configured output reserve, and model-context totals separately. MCP response bytes are intentionally not packed into the model budget: the result marks that channel for a future transport adapter to measure and cap independently.
+`reserved_output_tokens` is reserved independently for every batch and is sent as the provider's `max_output_tokens` ceiling; a response that reports more output tokens is rejected. `max_input_tokens_per_run` caps the aggregate generator input across all batches, including targeted revision context. The QA-14 budget wrapper reports generator input, configured output reserve, and model-context totals separately. MCP response bytes are not packed into the model budget; the MCP transport independently bounds result pages.
 
 Raw context packs are internal generator inputs. A transport/result-page adapter should omit them by default and project only bounded result metadata for MCP callers.
 
 ## Integration notes
 
-The builder consumes normalized QA-01 values and does not invoke Jira, pull-request, retrieval, tokenizer, generation, persistence, or MCP providers. QA-07/QA-10/QA-11/QA-12 can supply their existing normalized requirements and bounded/ranked evidence. A future generation adapter should consume one batch at a time and stop or report the local blocked status without discarding feasible batches.
+The builder consumes normalized QA-01 values and does not invoke Jira, pull-request, retrieval, tokenizer, generation, persistence, or MCP providers. The default QA runtime calls it after collection and retrieval, persists the separate versioned batch manifest, then invokes the generation provider for each bounded batch and merges the resulting scenario sets. A blocked mandatory item stops the run before generation; optional omissions and truncations remain visible in bounded summaries and reports.

@@ -222,6 +222,11 @@ test('HTTP generation adapter uses the bounded contract envelope and maps refusa
   const envelope = JSON.parse(String(requestInit?.body)) as Record<string, unknown>;
   assert.deepEqual(Object.keys(envelope).sort(), ['context', 'contract_version', 'request']);
 
+  const boundedResult = await createScenarioGenerationService(http, {max_output_tokens: 250}).generate({request, context});
+  assert.equal(boundedResult.ok, true);
+  const boundedEnvelope = JSON.parse(String(requestInit?.body)) as Record<string, unknown>;
+  assert.equal(boundedEnvelope.max_output_tokens, 250, 'the configured reserve reaches the HTTP provider request');
+
   const refusal = createHttpGenerationPort({endpoint: 'https://generation.example.test/v1/generate', fetch: async () => new Response(JSON.stringify({refusal: 'unsafe'}), {status: 200})});
   const refusalResult = await refusal.generate({request, context});
   assert.equal(refusalResult.ok, false);

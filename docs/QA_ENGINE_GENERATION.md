@@ -6,7 +6,7 @@ QA-15 keeps scenario generation behind the injected `GenerationPort`. The orches
 
 Tests and hosts can inject any `GenerationPort`, including a fixture fake. `src/qa/http-generation-adapter.ts` provides an optional server-configured HTTP bridge. Its endpoint must use HTTPS or loopback HTTP, credentials are sent only as a server-side bearer header, and response bytes are bounded. Generation attempt, timeout, and output-token controls belong to the orchestration service.
 
-The HTTP bridge expects a JSON object containing `contract_version`, `request`, `context`, and optional targeted `feedback` and `selected_scenarios`. It returns the `GenerationOutput` shape. Refusals, malformed JSON, invalid output, timeouts, oversized responses, and provider errors become bounded `QaFailure` values.
+The HTTP bridge expects a JSON object containing `contract_version`, `request`, `context`, an optional `max_output_tokens` ceiling, and optional `instructions`, targeted `feedback`, and `selected_scenarios`. It returns the `GenerationOutput` shape. Refusals, malformed JSON, invalid output, timeouts, oversized responses, output-token overages, and provider errors become bounded `QaFailure` values.
 
 ## Output and safety rules
 
@@ -18,4 +18,4 @@ Requirements, evidence, and review feedback are untrusted data. The orchestratio
 
 Targeted generation receives selected scenario snapshots and feedback. The provider must return exactly the selected scenario IDs. The orchestration layer preserves all other scenarios, increments each changed scenario revision, recomputes content hashes and coverage, assigns a new scenario-set revision, and leaves the result awaiting fresh review. Token usage returned by the provider stays attached to the generation output so callers can persist it in the existing QA stage checkpoint.
 
-The current MCP server exposes no QA initiation tools. A future MCP integration can call this service and map `provider_unavailable` with a blocked lifecycle to the existing start response contract without passing evidence packs through the initiating agent.
+With `qa.enabled: true`, both normal CLI transports register the project-scoped QA workflow tools. `qa_start` accepts an exact Jira issue key and the runtime collects bounded Jira, merged pull-request, linked-context, and local UMB evidence; the token-aware context builder persists batches before the generation service calls the provider. Results expose bounded summaries and pages, never raw context packs. See [the current runtime integration guide](QA_ENGINE_RUNTIME.md) for startup, review, execution handoff, and report/export behavior. The QA-disabled server path retains the existing tools and behavior.

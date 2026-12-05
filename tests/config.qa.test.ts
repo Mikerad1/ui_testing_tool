@@ -46,6 +46,9 @@ test('legacy configs remain valid and QA defaults to disabled with bounded defau
       per_run_deadline_ms: 120000,
       max_result_page_size: 20,
       max_result_page_bytes: 65536,
+      max_context_tokens: 16384,
+      reserved_output_tokens: 2000,
+      max_input_tokens_per_run: 16384,
     });
     assert.equal(config.qa?.retention_days, 30);
     assert.deepEqual(config.qa?.execution.environments, []);
@@ -115,6 +118,8 @@ test('QA rejects unknown keys, literal credentials, invalid budgets, unsafe endp
     `${base}${sourceConfig}\n  limits: {max_active_runs: 0}\n`,
     `${base}${sourceConfig}\n  limits: {per_run_deadline_ms: 900001}\n`,
     `${base}${sourceConfig}\n  limits: {max_result_page_size: 101}\n`,
+    `${base}${sourceConfig}\n  limits: {reserved_output_tokens: 0}\n`,
+    `${base}${sourceConfig}\n  limits: {max_context_tokens: 1000, reserved_output_tokens: 1000}\n`,
     `${base}${sourceConfig}\n  retention_days: 0\n`,
     `${base}${sourceConfig.replace('project_id: QA', 'project_id: ../outside')}`,
   ];

@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { ContextPackBuildResultSchema, type ContextPackBuildResult } from './context-pack-builder.js';
 import {
   ContextPackSchema,
   CoverageReportSchema,
@@ -586,12 +587,18 @@ export class QaPersistence {
     const inputHash = hashText(stageInputJson);
     let payload = input.payload;
     if (input.stage === 'context_pack') {
-      try {
-        payload = ContextPackSchema.parse(input.payload) as ContextPack;
-      } catch {
-        throw new QaPersistenceError('invalid_request', 'QA context pack does not match contract v1');
+      const batchResult = ContextPackBuildResultSchema.safeParse(input.payload);
+      if (batchResult.success) {
+        if (batchResult.data.batches.some(batch => !compareProject(batch.context.project, project))) throw new QaPersistenceError('environment_mismatch', 'A QA context batch belongs to a different project or environment');
+        payload = batchResult.data;
+      } else {
+        try {
+          payload = ContextPackSchema.parse(input.payload) as ContextPack;
+        } catch {
+          throw new QaPersistenceError('invalid_request', 'QA context pack does not match contract v1');
+        }
+        if (!compareProject((payload as ContextPack).project, project)) throw new QaPersistenceError('environment_mismatch', 'QA context pack belongs to a different project or environment');
       }
-      if (!compareProject((payload as ContextPack).project, project)) throw new QaPersistenceError('environment_mismatch', 'QA context pack belongs to a different project or environment');
     }
     const payloadJson = boundedJson(payload, MAX_STAGE_RESULT_BYTES, 'QA stage result');
     const payloadHash = hashText(payloadJson);
@@ -652,7 +659,17 @@ export class QaPersistence {
       const right = ContextPackSchema.parse(JSON.parse(rightJson)) as ContextPack;
       return canonicalJson({ ...left, created_at: '' }) === canonicalJson({ ...right, created_at: '' });
     } catch {
-      return false;
+      try {
+        const left = ContextPackBuildResultSchema.parse(JSON.parse(leftJson)) as ContextPackBuildResult;
+        const right = ContextPackBuildResultSchema.parse(JSON.parse(rightJson)) as ContextPackBuildResult;
+        const normalize = (value: ContextPackBuildResult) => ({
+          ...value,
+          batches: value.batches.map(batch => ({ ...batch, context: { ...batch.context, created_at: '' } })),
+        });
+        return canonicalJson(normalize(left)) === canonicalJson(normalize(right));
+      } catch {
+        return false;
+      }
     }
   }
 
@@ -731,6 +748,70 @@ export class QaPersistence {
       const storedPack = ContextPackSchema.parse(result.payload) as ContextPack;
       const now = this.#nowIso();
       for (const evidence of storedPack.evidence) {
+        const evidenceJson = canonicalJson(evidence);
+        const evidenceHash = hashValue({ content: evidence.content, confidence: evidence.confidence });
+        this.#database.prepare(
+          'INSERT OR IGNORE INTO qa_evidence(project_id,environment_id,run_id,evidence_id,content_hash,source_ref_json,evidence_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
+        ).run(project.project_id, project.environment_id, runId, evidence.evidence_id, evidenceHash, canonicalJson(evidence.source_ref), evidenceJson, now);
+      }
+      return result;
+    }).immediate();
+  }
+
+  saveContextPackBuild(projectInput: unknown, runId: string, ownerId: string, buildInput: unknown, tokenUsage?: QaTokenUsage): QaStageResult {
+    const project = this.#assertProject(projectInput);
+    let build: ContextPackBuildResult;
+    try {
+      build = ContextPackBuildResultSchema.parse(buildInput) as ContextPackBuildResult;
+    } catch {
+      throw new QaPersistenceError('invalid_request', 'QA context batch result is invalid');
+    }
+    if (build.batches.some(batch => !compareProject(batch.context.project, project))) throw new QaPersistenceError('environment_mismatch', 'A QA context batch belongs to a different project or environment');
+    const dependencyHashes = new Map<string, { source_ref: SourceRef; values: string[] }>();
+    const evidenceById = new Map<string, ContextPack['evidence'][number]>();
+    for (const batch of build.batches) {
+      const pack = batch.context;
+      const addHash = (sourceRef: SourceRef, value: unknown) => {
+        const key = sourceRef.source_type + '\\0' + sourceRef.source_id;
+        const row = dependencyHashes.get(key) ?? { source_ref: sourceRef, values: [] };
+        if (row.source_ref.revision !== sourceRef.revision) throw new QaPersistenceError('invalid_request', 'QA context batches contain conflicting revisions for one source ID');
+        row.values.push(hashValue(value));
+        dependencyHashes.set(key, row);
+      };
+      for (const requirement of pack.requirements) for (const sourceRef of requirement.source_refs) addHash(sourceRef, requirement);
+      for (const evidence of pack.evidence) {
+        addHash(evidence.source_ref, { content: evidence.content, confidence: evidence.confidence });
+        const prior = evidenceById.get(evidence.evidence_id);
+        if (prior && canonicalJson(prior) !== canonicalJson(evidence)) throw new QaPersistenceError('conflict', 'Context batches contain conflicting evidence with the same ID');
+        evidenceById.set(evidence.evidence_id, evidence);
+      }
+      for (const sourceRef of pack.source_refs) {
+        const key = sourceRef.source_type + '\\0' + sourceRef.source_id;
+        if (!dependencyHashes.has(key)) addHash(sourceRef, sourceRef);
+      }
+    }
+    const dependencies = Array.from(dependencyHashes.values()).map(value => ({
+      source_ref: value.source_ref,
+      content_hash: hashText(value.values.sort().join(':')),
+    }));
+    const cacheInput = {
+      status: build.status,
+      batches: build.batches.map(batch => ({ ...batch, context: { ...batch.context, created_at: '' } })),
+      blocked_mandatory_items: build.blocked_mandatory_items,
+      omitted_optional_items: build.omitted_optional_items,
+      truncated_optional_items: build.truncated_optional_items,
+      merged_evidence_references: build.merged_evidence_references,
+      budget: build.budget,
+    };
+    return this.#database.transaction(() => {
+      const result = this.#writeStageResult(project, {
+        run_id: runId, project, owner_id: ownerId, stage: 'context_pack', input: cacheInput,
+        dependencies, payload: build, token_usage: tokenUsage,
+      });
+      const stored = ContextPackBuildResultSchema.parse(result.payload) as ContextPackBuildResult;
+      const now = this.#nowIso();
+      const items = new Map(stored.batches.flatMap(batch => batch.context.evidence).map(evidence => [evidence.evidence_id, evidence]));
+      for (const evidence of items.values()) {
         const evidenceJson = canonicalJson(evidence);
         const evidenceHash = hashValue({ content: evidence.content, confidence: evidence.confidence });
         this.#database.prepare(

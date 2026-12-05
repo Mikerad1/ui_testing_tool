@@ -233,7 +233,25 @@ umb agent doctor --runtime copilot
 
 Omitting `--skill` keeps managing the existing `umb-ui-testing` skill. Use `--skill umb-qa-workflow` with install/list/doctor/uninstall to select the QA workflow skill explicitly. Codex paths are `<project>/.agents/skills/<skill>/SKILL.md` and `~/.agents/skills/<skill>/SKILL.md`. Copilot CLI and VS Code Copilot share `<project>/.github/skills/<skill>/SKILL.md` and `~/.copilot/skills/<skill>/SKILL.md`. Install `umb-qa-workflow` separately from `umb-ui-testing`; the QA skill loads the existing UI testing skill only after a reviewed execution handoff.
 
-The installer only installs skill files; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up UMB MCP and any separate Jira MCP in the host yourself. For QA, configure the project's `qa` section, provider allowlist, repository mapping, safe test environment, and provider credentials as described in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md) and [CLI reference](docs/CLI_CONFIG_MCP_REFERENCE.md). `agent doctor` checks local installation/runtime diagnostics, not host recognition. For a real-host smoke, start a fresh Codex or Copilot session, explicitly invoke `umb-qa-workflow` with a synthetic ticket key, verify project selection and the bounded QA tool sequence, then verify that the already-installed `umb-ui-testing` instructions load after an approved claim. Copilot offers `/skills get umb-qa-workflow` and `/umb-qa-workflow`; Codex can explicitly reference the skill with `$umb-qa-workflow`. Fixture transcripts do not prove host recognition; report recognition only after observing it in each host.
+The installer only installs skill files; it does **not** register UMB MCP, configure Jira MCP, or edit any MCP settings. Set up UMB MCP in the host yourself. The QA runtime reads ticket data through the project's configured read-only Jira provider; a separate Jira MCP is only needed for other Jira actions such as ordinary comments. For QA, configure the project's `qa` section, provider allowlist, repository mapping, safe test environment, and provider credentials as described in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md) and [CLI reference](docs/CLI_CONFIG_MCP_REFERENCE.md). `agent doctor` checks local installation/runtime diagnostics, not host recognition. For a real-host smoke, start a fresh Codex or Copilot session, explicitly invoke `umb-qa-workflow` with a synthetic ticket key, verify project selection and the bounded QA tool sequence, then verify that the already-installed `umb-ui-testing` instructions load after an approved claim. Copilot offers `/skills get umb-qa-workflow` and `/umb-qa-workflow`; Codex can explicitly reference the skill with `$umb-qa-workflow`. Fixture transcripts do not prove host recognition; report recognition only after observing it in each host.
+
+### Ticket-driven QA workflow
+
+The opt-in QA workflow turns one exact Jira issue key into reviewed, evidence-linked UI scenarios. It reads only the configured Jira issue and mapped repositories, combines their bounded evidence with project UMB knowledge and any allowed linked Jira context, and builds token-budgeted context batches for generation. The model generates BDD scenarios; UMB validates them and reports requirement coverage, omissions, and token use. HTTP and stdio servers expose the same `qa_*` workflow tools when `qa.enabled: true`.
+
+1. Enable QA in the project's `umb.config.yaml`. Configure the read-only Jira provider, allowed Azure DevOps and/or GitHub repositories, a scenario-generation endpoint, and a safe non-production execution environment. Put credentials in process environment variables or the adjacent `.env` file; keep them out of YAML. The [runtime guide](docs/QA_ENGINE_RUNTIME.md#configuration) has the full configuration example and limits.
+2. Install both skills. The first command installs the existing browser-testing skill; the second installs the QA workflow skill:
+
+   ```sh
+   umb agent install --runtime codex --scope project
+   umb agent install --runtime codex --scope project --skill umb-qa-workflow
+   ```
+
+   Use `--runtime copilot` or `--scope user` for those installation targets. Register the UMB MCP server in your client separately, then start the configured server with `umb serve --config ./umb.config.yaml` or `umb mcp --stdio --config ./umb.config.yaml`.
+3. In the connected client, ask `umb-qa-workflow` to review one exact Jira key. It calls `qa_start`, checks `qa_status`, and reads bounded `qa_result` pages. UMB pauses at `awaiting_review`; inspect the scenarios, coverage, assumptions, and target environment. Request targeted changes or reject them, or explicitly approve the exact revision and selected scenarios for execution.
+4. After approval, the same host session follows the installed `umb-ui-testing` skill and uses UMB's existing browser, coordination, assertion, and evidence tools. UMB does not start a second browser runner. Retrieve the bounded report with `qa_report`; use `qa_export` for local Markdown, JSON, or Gherkin files. Jira publication is a separate dry-run-first action that requires fresh authorization for its exact target.
+
+No browser action occurs before execution approval. Raw provider payloads and context packs are not returned in normal QA results. Default consent uses MCP elicitation and fails closed if the client cannot present the prompt, or if the user declines or cancels; use a client that supports elicitation for evidence access, review, execution, and publication. The workflow and full tool contract are documented in the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md#workflow-and-approval-boundary).
 
 ## Memory, YAML seeds, and spaCy
 
@@ -243,9 +261,9 @@ Persistent graph memory is available for context/search/read and reuse across UM
 
 ## Optional Jira path — not authorized for writes
 
-For Jira-backed work, supply an explicit issue key and configure your Jira MCP independently; use it to read that issue's description/custom fields and, when authorized, for normal Jira comments. UMB has no issue discovery, no general UMB Jira client, and does not configure or replace your Jira MCP. The skill requires the exact supplied key and forbids searching/selecting issues.
+For QA, supply an explicit issue key and configure the project's read-only Jira provider; UMB reads only that issue's description and configured acceptance-criteria fields. The runtime does not search for or select Jira issues. Configure a separate Jira MCP if you need normal Jira comments or other Jira actions. The workflow skill requires the exact supplied key and forbids issue discovery/search/selection.
 
-UMB's only narrow Jira write surfaces are the experimental CLI screenshot-comment publisher and `jira_publish_screenshot_table` MCP tool. They are not general comment/reporting clients: the MCP tool publishes a bounded table with a managed screenshot; use your separately configured Jira MCP for ordinary comments. These publishers can target production projects, but every write still requires fresh, exact task authorization for the issue, site, and operation.
+UMB's Jira write surfaces are the experimental CLI screenshot-comment publisher, `jira_publish_screenshot_table` MCP tool, and the QA report publisher. The QA report publisher is separate from report retrieval and local export, dry-run by default, and requires fresh trusted-host authorization for the exact issue, site, and operation. These are narrow publishers rather than general Jira comment clients; use a separately configured Jira MCP for ordinary comments. Every write requires fresh, exact task authorization.
 
 #### Credentials and MCP-host setup
 
@@ -323,7 +341,7 @@ Keep credentials out of YAML, shell history, source control, and model-visible a
 - [QA Engine shared contracts (v1)](docs/QA_ENGINE_CONTRACTS.md) and [versioned fixtures](tests/fixtures/qa-contracts.ts)
 - [Release bundles and platform notes](#release-and-platform-notes)
 
-The operational reference documents implemented interfaces; the PRDs provide requirements and broader product context. The QA Engine contracts define reusable schemas and provider ports only; they are not yet exposed through UMB MCP tools.
+The operational reference documents implemented interfaces; the PRDs provide requirements and broader product context. The QA Engine contracts define the shared schemas and provider ports used by the QA-enabled HTTP and stdio runtime. See [QA Engine runtime integration](docs/QA_ENGINE_RUNTIME.md) for the current end-to-end flow and the remaining client-specific skill-recognition check.
 
 ## Release and platform notes
 

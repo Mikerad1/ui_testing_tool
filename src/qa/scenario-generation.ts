@@ -31,6 +31,7 @@ export type ScenarioGenerationConflict = {
 export type ScenarioGenerationInput = {
   request: QaRunRequest;
   context: ContextPack;
+  instructions?: string;
   feedback?: readonly QaReviewFeedback[];
   selected_scenarios?: readonly Scenario[];
   /** Full current scenario set used to preserve unaffected scenarios during targeted regeneration. */
@@ -70,6 +71,8 @@ export function createScenarioGenerationService(
       const providerInput = freezeClone({
         request: parsed.value.request,
         context: parsed.value.context,
+        ...(parsed.value.instructions ? { instructions: parsed.value.instructions } : {}),
+        ...(maxOutputTokens === undefined ? {} : { max_output_tokens: maxOutputTokens }),
         ...(parsed.value.feedback?.length ? { feedback: parsed.value.feedback } : {}),
         ...(parsed.value.selected_scenarios?.length ? { selected_scenarios: parsed.value.selected_scenarios } : {}),
       });
@@ -120,6 +123,7 @@ function parseInput(input: unknown): QaPortResult<ScenarioGenerationInput> {
   const request = QaRunRequestSchema.safeParse(value.request);
   const context = ContextPackSchema.safeParse(value.context);
   if (!request.success || !context.success) return { ok: false, error: failure('invalid_request', 'Scenario generation input does not match QA-01.', false) };
+  if (value.instructions !== undefined && (typeof value.instructions !== 'string' || value.instructions.length > 20_000)) return { ok: false, error: failure('invalid_request', 'Generator instructions are invalid.', false) };
   if (!Array.isArray(value.feedback) && value.feedback !== undefined) return { ok: false, error: failure('invalid_request', 'Generation feedback must be an array.', false) };
   if (!Array.isArray(value.selected_scenarios) && value.selected_scenarios !== undefined) return { ok: false, error: failure('invalid_request', 'Selected scenarios must be an array.', false) };
   if (!Array.isArray(value.current_scenarios) && value.current_scenarios !== undefined) return { ok: false, error: failure('invalid_request', 'Current scenarios must be an array.', false) };
@@ -140,6 +144,7 @@ function parseInput(input: unknown): QaPortResult<ScenarioGenerationInput> {
     value: {
       request: request.data,
       context: context.data,
+      ...(typeof value.instructions === 'string' ? { instructions: value.instructions } : {}),
       ...(feedback ? { feedback } : {}),
       ...(selectedScenarios ? { selected_scenarios: selectedScenarios } : {}),
       ...(currentScenarios ? { current_scenarios: currentScenarios } : {}),

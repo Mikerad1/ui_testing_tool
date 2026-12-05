@@ -449,6 +449,8 @@ const HostAuthorizationSchema = z.object({
   explicit_human_approval: z.literal(true),
   authorization_id: stableIdSchema,
   authorized_at: timestampSchema,
+  /** Hash of the exact project/session/run/action scope confirmed by the MCP host. */
+  scope_hash: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 }).strict();
 
 export const DecisionSchema = z.object({
@@ -574,6 +576,25 @@ export const QaTokenUsageSchema = z.record(
   z.number().int().min(0).max(1_000_000_000),
 );
 export type QaTokenUsage = z.infer<typeof QaTokenUsageSchema>;
+
+export const QaContextBudgetSummarySchema = z.object({
+  status: z.enum(['complete', 'blocked']),
+  batch_count: z.number().int().min(0).max(250),
+  aggregate_input_tokens: z.number().int().min(0).max(1_000_000_000),
+  max_input_tokens_per_run: z.number().int().min(1).max(1_000_000_000),
+  input_measurement_mode: z.enum(['exact', 'estimate']),
+  reserved_output_tokens_per_batch: z.number().int().min(0).max(1_000_000_000),
+  omitted_optional_count: z.number().int().min(0).max(5_000),
+  truncated_optional_count: z.number().int().min(0).max(5_000),
+  blocked_mandatory_count: z.number().int().min(0).max(1_000),
+  samples: z.array(z.object({
+    item_id: stableIdSchema,
+    action: z.enum(['omitted_optional', 'truncated_optional', 'blocked_mandatory']),
+    reason: z.string().min(1).max(64),
+  }).strict()).max(20),
+  samples_truncated: z.boolean(),
+}).strict();
+export type QaContextBudgetSummary = z.infer<typeof QaContextBudgetSummarySchema>;
 
 export const QaFailureSchema = z.object({
   code: z.enum([
@@ -885,6 +906,7 @@ const mcpQaResultSummarySchema = z.object({
   scenario_preview: z.array(ScenarioSummarySchema).max(5),
   coverage: CoverageSummarySchema,
   token_usage: QaTokenUsageSchema.optional(),
+  context_budget: QaContextBudgetSummarySchema.optional(),
   unresolved_questions: z.array(z.string().min(1).max(500)).max(50),
   references: z.array(mcpQaOpaqueReferenceSchema).max(100),
   review: mcpQaReviewSummarySchema.optional(),
@@ -1164,6 +1186,9 @@ export interface DecisionPort {
 export type GenerationPortInput = {
   request: QaRunRequest;
   context: ContextPack;
+  instructions?: string;
+  /** Output token ceiling reserved by the context builder for this batch. */
+  max_output_tokens?: number;
   feedback?: readonly QaReviewFeedback[];
   selected_scenarios?: readonly Scenario[];
 };

@@ -15,14 +15,16 @@ import { ChangedCodeRetrievalAdapter } from './changed-code-retrieval.js';
 import { analyzeChangedCode, type ChangedCodeFileInput } from './changed-code.js';
 import { createHttpGenerationPort } from './http-generation-adapter.js';
 import { createScenarioGenerationService } from './scenario-generation.js';
+import { ContextPackBuildResultSchema, conservativeContextPackTokenCounter, summarizeContextPackBuild, type ContextPackTokenCounter } from './context-pack-builder.js';
 import { QaOrchestrator, QaPersistenceRunStore, type GenerationCoordinatorPort, type QaScheduler, type QaStageResponse, type TicketCollectionPort } from './orchestrator.js';
 import { renderScenario } from './validation.js';
 import { QaReportError, QaReportingService, buildQaReportPublicationSummary, type QaReportResultView } from './reporting.js';
 import { JiraQaReportPublisher, QA_REPORT_PUBLICATION_OPERATION, QaReportPublicationError, type QaReportWriteAuthorization } from './jira-report-publisher.js';
-import { QaMcpError, type QaMcpOperationContext, type QaMcpWorkflowPort } from './mcp.js';
+import { QaMcpError, qaMcpAuthorizationScopeHash, qaMcpFeedbackHash, type QaMcpOperationContext, type QaMcpWorkflowPort } from './mcp.js';
 import {
   ConfidenceSchema,
   ContextPackSchema,
+  CoverageReportSchema,
   DecisionSchema,
   ExecutionReferenceSchema,
   ExecutionHandoffManifestSchema,
@@ -167,6 +169,7 @@ export type QaRuntimeOverrides = {
   collector?: TicketCollectionPort;
   generation?: GenerationCoordinatorPort;
   retrieval?: RetrievalPort;
+  token_counter?: ContextPackTokenCounter;
   clock?: () => Date;
 };
 
@@ -290,6 +293,7 @@ export class QaProjectRuntime {
       confluence: { async readPage() { return { ok: false as const, code: 'provider_unavailable' as const }; } },
     }));
     const retrieval = overrides.retrieval ?? new ChangedCodeRetrievalAdapter(linked, 100);
+    const tokenCounter = overrides.token_counter ?? conservativeContextPackTokenCounter;
     const model = input.config.qa.model;
     const generationPort = model
       ? createHttpGenerationPort({
@@ -298,20 +302,127 @@ export class QaProjectRuntime {
         fetch: overrides.fetch,
       })
       : undefined;
-    const generationService = createScenarioGenerationService(generationPort);
+    const generationService = createScenarioGenerationService(generationPort, {
+      max_output_tokens: input.config.qa.limits.reserved_output_tokens,
+    });
     const generation: GenerationCoordinatorPort = overrides.generation ?? {
       async generate(request) {
+        const batches = request.context_batches?.length ? request.context_batches : [request.context];
         const targeted = new Set(request.feedback.map(item => item.scenario_id));
-        const generated = await generationService.generate({
-          request: { ...request.request, requirement_ids: request.context.requirements.map(requirement => requirement.requirement_id) },
-          context: request.context,
-          current_scenarios: request.prior_scenarios,
-          selected_scenarios: request.prior_scenarios.filter(scenario => targeted.has(scenario.scenario_id)),
-          feedback: request.feedback,
+        const priorById = new Map(request.prior_scenarios.map(scenario => [scenario.scenario_id, scenario]));
+        const contextsByScenario = new Map<string, typeof batches[number]>();
+        for (const scenario of request.prior_scenarios) {
+          const context = batches.find(candidate => scenario.requirement_ids.every(id => candidate.requirements.some(requirement => requirement.requirement_id === id)));
+          if (context) contextsByScenario.set(scenario.scenario_id, context);
+        }
+        if ([...targeted].some(id => !priorById.has(id) || !contextsByScenario.has(id))) {
+          return { ok: false as const, error: { code: 'invalid_output' as const, stage: 'generation' as const, message: 'A targeted scenario could not be mapped to one bounded context batch.', retryable: false } };
+        }
+        const scenarios = request.feedback.length ? [...request.prior_scenarios] : [];
+        const tokenUsage: Record<string, number> = {};
+        const maxScenarios = request.request.limits?.max_scenarios ?? 100;
+        const maxContextTokens = request.context_budget?.per_batch[0]?.model_context_tokens ?? input.config.qa!.limits.max_context_tokens;
+        const reservedOutputTokens = request.context_budget?.generator_output.reserved_output_tokens_per_batch ?? input.config.qa!.limits.reserved_output_tokens;
+        const maxInputTokensPerRun = request.context_budget?.max_input_tokens_per_run ?? input.config.qa!.limits.max_input_tokens_per_run;
+        let aggregateMeasuredInputTokens = 0;
+        let estimatedInputBatchCount = 0;
+        if (!request.feedback.length && batches.length > maxScenarios) {
+          return { ok: false as const, error: { code: 'capacity_exceeded' as const, stage: 'generation' as const, message: 'The context batch count exceeds the run scenario limit; complete requirement coverage cannot fit.', retryable: false } };
+        }
+        let batchCalls = 0;
+        for (const [batchIndex, context] of batches.entries()) {
+          const requirementIds = context.requirements.map(requirement => requirement.requirement_id);
+          const requirementSet = new Set(requirementIds);
+          const batchPrior = request.prior_scenarios.filter(scenario => scenario.requirement_ids.every(id => requirementSet.has(id)));
+          const batchTargets = batchPrior.filter(scenario => targeted.has(scenario.scenario_id));
+          if (request.feedback.length && batchTargets.length === 0) continue;
+          const batchScenarioLimit = request.feedback.length
+            ? batchTargets.length
+            : maxScenarios - scenarios.length - (batches.length - batchIndex - 1);
+          if (batchScenarioLimit < 1) {
+            return { ok: false as const, error: { code: 'capacity_exceeded' as const, stage: 'generation' as const, message: 'The remaining run scenario budget cannot cover every context batch.', retryable: false } };
+          }
+          const batchFeedback = request.feedback.filter(item => batchTargets.some(scenario => scenario.scenario_id === item.scenario_id));
+          const generationRequest = {
+              ...request.request,
+              requirement_ids: requirementIds,
+              limits: {
+                max_scenarios: batchScenarioLimit,
+                max_evidence_chunks: Math.min(request.request.limits?.max_evidence_chunks ?? 500, context.evidence.length),
+              },
+            };
+          const providerInput = {
+            request: generationRequest,
+            context,
+            ...(request.generator_instructions ? { instructions: request.generator_instructions } : {}),
+            ...(batchTargets.length ? { selected_scenarios: batchTargets } : {}),
+            ...(batchFeedback.length ? { feedback: batchFeedback } : {}),
+          };
+          let inputMeasurement: ReturnType<ContextPackTokenCounter['measure']>;
+          try {
+            inputMeasurement = tokenCounter.measure(JSON.stringify({ contract_version: 1, ...providerInput }));
+          } catch {
+            return { ok: false as const, error: { code: 'invalid_output' as const, stage: 'generation' as const, message: 'The configured token counter could not measure a generator batch.', retryable: false } };
+          }
+          if (!inputMeasurement || !Number.isInteger(inputMeasurement.tokens) || inputMeasurement.tokens < 0 || (inputMeasurement.mode !== 'exact' && inputMeasurement.mode !== 'estimate')) {
+            return { ok: false as const, error: { code: 'invalid_output' as const, stage: 'generation' as const, message: 'The configured token counter returned an invalid generator batch measurement.', retryable: false } };
+          }
+          if (inputMeasurement.tokens + reservedOutputTokens > maxContextTokens) {
+            return { ok: false as const, error: { code: 'capacity_exceeded' as const, stage: 'generation' as const, message: 'A generator batch including review feedback exceeds the configured model context budget.', retryable: false } };
+          }
+          aggregateMeasuredInputTokens += inputMeasurement.tokens;
+          if (aggregateMeasuredInputTokens > maxInputTokensPerRun) {
+            return { ok: false as const, error: { code: 'capacity_exceeded' as const, stage: 'generation' as const, message: 'Generator batches including review feedback exceed the configured per-run input budget.', retryable: false } };
+          }
+          if (inputMeasurement.mode === 'estimate') estimatedInputBatchCount += 1;
+          const generated = await generationService.generate({
+            ...providerInput,
+            current_scenarios: batchPrior,
+          });
+          if (!generated.ok) return { ok: false as const, error: {
+            code: generated.error.code === 'provider_unavailable' ? 'provider_failure' as const
+              : generated.error.code === 'capacity_exceeded' ? 'capacity_exceeded' as const : 'invalid_output' as const,
+            stage: 'generation' as const,
+            message: generated.error.message,
+            retryable: generated.error.retryable,
+            provider: generated.error.provider,
+          } };
+          batchCalls += 1;
+          for (const [key, value] of Object.entries(generated.value.token_usage ?? {})) tokenUsage[key] = (tokenUsage[key] ?? 0) + value;
+          if (request.feedback.length) {
+            const replacementIds = new Set(generated.value.scenarios.map(scenario => scenario.scenario_id));
+            for (let index = scenarios.length - 1; index >= 0; index -= 1) {
+              if (replacementIds.has(scenarios[index]!.scenario_id)) scenarios.splice(index, 1);
+            }
+            scenarios.push(...generated.value.scenarios);
+          } else {
+            scenarios.push(...generated.value.scenarios);
+          }
+        }
+        if (scenarios.length > maxScenarios || new Set(scenarios.map(scenario => scenario.scenario_id)).size !== scenarios.length) {
+          return { ok: false as const, error: { code: 'capacity_exceeded' as const, stage: 'generation' as const, message: 'Batched generation exceeded the run scenario limit or returned duplicate scenario IDs.', retryable: false } };
+        }
+        const allRequirementIds = [...new Set(batches.flatMap(context => context.requirements.map(requirement => requirement.requirement_id)))];
+        const covered = new Set(scenarios.flatMap(scenario => scenario.requirement_ids));
+        const coveredIds = allRequirementIds.filter(id => covered.has(id));
+        const coverage = CoverageReportSchema.parse({
+          total_requirements: allRequirementIds.length,
+          covered_requirement_ids: coveredIds,
+          uncovered_requirement_ids: allRequirementIds.filter(id => !covered.has(id)),
+          coverage_percent: allRequirementIds.length ? Math.round(coveredIds.length * 10_000 / allRequirementIds.length) / 100 : 0,
         });
-        return generated.ok
-          ? { ok: true, value: { scenario_set_revision: generated.value.scenario_set_revision, scenarios: [...generated.value.scenarios], coverage: generated.value.coverage } }
-          : { ok: false, error: { code: generated.error.code === 'provider_unavailable' ? 'provider_failure' : 'invalid_output', stage: 'generation', message: generated.error.message, retryable: generated.error.retryable, provider: generated.error.provider } };
+        const scenarioSetRevision = createHash('sha256').update(JSON.stringify([...scenarios]
+          .sort((left, right) => left.scenario_id.localeCompare(right.scenario_id))
+          .map(scenario => [scenario.scenario_id, scenario.revision, scenario.content_hash]))).digest('hex');
+        tokenUsage.generation_batch_count = batchCalls;
+        tokenUsage.generation_measured_input_tokens = aggregateMeasuredInputTokens;
+        tokenUsage.generation_measured_input_estimated_batches = estimatedInputBatchCount;
+        return { ok: true as const, token_usage: tokenUsage, value: {
+          scenario_set_revision: scenarioSetRevision,
+          scenarios,
+          coverage,
+          token_usage: tokenUsage,
+        } };
       },
     };
     this.#orchestrator = new QaOrchestrator({
@@ -322,6 +433,12 @@ export class QaProjectRuntime {
       scheduler: this.scheduler,
       clock: this.#clock,
       total_deadline_ms: input.config.qa.limits.per_run_deadline_ms,
+      context_pack_limits: {
+        max_context_tokens: input.config.qa.limits.max_context_tokens,
+        reserved_output_tokens: input.config.qa.limits.reserved_output_tokens,
+        max_input_tokens_per_run: input.config.qa.limits.max_input_tokens_per_run,
+      },
+      token_counter: tokenCounter,
     });
     this.#reports = new QaReportingService({
       data: input.store.qa,
@@ -421,9 +538,15 @@ export class QaProjectRuntime {
       if (request.section === 'evidence' && !context.host_authorization?.evidence_read_authorized) {
         throw new QaMcpError('unauthorized', 'Evidence excerpts require explicit trusted-host authorization.');
       }
+      if (request.section === 'evidence') {
+        const scopeHash = qaMcpAuthorizationScopeHash({ project, session_id: context.session_id, run_id: request.run_id, action: 'evidence_read', evidence: { cursor: request.cursor, limit: request.limit } });
+        if (context.host_authorization?.evidence_read_scope_hash !== scopeHash) throw new QaMcpError('unauthorized', 'Evidence authorization does not match this exact page request.');
+      }
       const draft = this.#orchestrator.getDraftResult(project, request.run_id);
       const runSnapshot = this.#orchestrator.status(project, request.run_id);
       const report = this.#store.qa.getReportSnapshot(project, request.run_id);
+      const contextStage = this.#store.qa.readStageResult(project, request.run_id, 'context_pack');
+      const contextBuild = ContextPackBuildResultSchema.safeParse(contextStage?.payload);
       const offset = this.#decodeCursor(request.cursor, project, request.run_id);
       const limit = Math.min(request.limit, context.max_page_size, this.#config.qa!.limits.max_result_page_size, 25);
       const coverage = {
@@ -455,6 +578,7 @@ export class QaProjectRuntime {
         scenario_preview: draft.scenarios.slice(0, 5).map(scenario => ({ scenario_id: scenario.scenario_id, revision: scenario.revision, title: scenario.title.slice(0, 300), summary: scenario.description.slice(0, 300), confidence: scenario.confidence })),
         coverage,
         ...(Object.keys(runSnapshot.token_usage).length ? { token_usage: Object.fromEntries(Object.entries(runSnapshot.token_usage).slice(0, 50)) } : {}),
+        ...(contextBuild.success ? { context_budget: summarizeContextPackBuild(contextBuild.data, 5) } : {}),
         unresolved_questions: diagnosticQuestions,
         references,
         ...(report.latest_decision ? { review: {
@@ -479,9 +603,10 @@ export class QaProjectRuntime {
         return McpQaResultResponseSchema.parse({ ...base, section: 'scenario_details', scenario_set_revision: page.scenario_set_revision!, scenario_details: page.scenarios, ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) });
       }
       if (request.section === 'evidence') {
-        const stage = this.#store.qa.readStageResult(project, request.run_id, 'context_pack');
-        const contextPack = ContextPackSchema.safeParse(stage?.payload);
-        const items = contextPack.success ? contextPack.data.evidence : [];
+        const build = contextBuild;
+        const contextPack = ContextPackSchema.safeParse(contextStage?.payload);
+        const items = build.success ? build.data.batches.flatMap(batch => batch.context.evidence)
+          : contextPack.success ? contextPack.data.evidence : [];
         const evidence = items.slice(offset, offset + limit).filter(chunk => chunk.content.length > 0).map(chunk => ({
           evidence_ref: { reference_id: chunk.evidence_id, kind: 'evidence' as const, label: evidenceLabel(chunk), revision: chunk.source_ref.revision },
           excerpt: chunk.content.slice(0, 2_000),
@@ -527,9 +652,15 @@ export class QaProjectRuntime {
       const project = this.#assertMcpProject(request.project);
       const host = context.host_authorization;
       if (!host?.review_authorized) throw new QaMcpError('unauthorized', 'Review requires trusted-host authorization.');
+      const reviewScope = qaMcpAuthorizationScopeHash({
+        project, session_id: context.session_id, run_id: request.run_id, action: 'review',
+        review: { decision: request.decision, revision: request.revision, scenario_ids: request.scenario_ids ?? [], feedback_sha256: qaMcpFeedbackHash(request.feedback), feedback_count: request.feedback?.length ?? 0 },
+      });
+      if (host.review_authorization_scope_hash !== reviewScope) throw new QaMcpError('unauthorized', 'Review authorization does not match this exact decision, revision, and scenario selection.');
       if (request.decision === 'approve_and_execute' && (!host.execution_authorization || host.execution_authorization.source !== 'authenticated_host' || host.execution_authorization.explicit_human_approval !== true)) {
         throw new QaMcpError('unauthorized', 'Execution approval requires an authenticated host assertion of explicit human approval.');
       }
+      if (request.decision === 'approve_and_execute' && host.execution_authorization?.scope_hash !== reviewScope) throw new QaMcpError('unauthorized', 'Execution approval is not bound to this exact decision scope.');
       const draft = this.#orchestrator.getDraftResult(project, request.run_id);
       const revision = this.#orchestrator.status(project, request.run_id).scenario_set_revision;
       const priorDecision = this.#store.qa.getDecisionByIdempotencyKey(project, request.run_id, request.request_id);
@@ -664,7 +795,8 @@ export class QaProjectRuntime {
     let authorization: QaReportWriteAuthorization | undefined;
     if (input.write === true) {
       authorization = context.host_authorization?.report_publication_authorization;
-      if (!authorization || authorization.issue_key !== input.issue_key || authorization.site !== input.site || authorization.operation !== QA_REPORT_PUBLICATION_OPERATION) {
+      const scopeHash = qaMcpAuthorizationScopeHash({ project, session_id: context.session_id, run_id: runId, action: 'publish_report', issue_key: input.issue_key, site: input.site, operation: QA_REPORT_PUBLICATION_OPERATION });
+      if (!authorization || authorization.issue_key !== input.issue_key || authorization.site !== input.site || authorization.operation !== QA_REPORT_PUBLICATION_OPERATION || authorization.scope_hash !== scopeHash) {
         throw new QaMcpError('unauthorized', 'Jira publication requires fresh host authorization for this exact issue, site, and operation.');
       }
       this.#publicationAuthorizations.set(authorization.authorization_id, authorization);
@@ -1018,25 +1150,32 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
         if (!discovery.value.complete || discovery.value.ambiguous) return failedCollection('conflicting_evidence', 'GitHub pull-request discovery was ambiguous or incomplete for the Jira issue.');
         pullRequests.push(...discovery.value.pull_requests.filter(record => Boolean(record.merged_at && record.merge_sha)).map(record => ({ provider: 'github' as const, record })));
       }
-      if (pullRequests.length > 1) return failedCollection('conflicting_evidence', 'More than one merged pull request matched the Jira issue across the configured providers.');
-      const matched = pullRequests[0];
-      if (!matched) return failedCollection('no_merged_pull_request', 'No verified merged Azure DevOps or GitHub pull request matched the exact Jira key.');
+      if (pullRequests.length === 0) return failedCollection('no_merged_pull_request', 'No verified merged Azure DevOps or GitHub pull request matched the exact Jira key.');
 
-      let implementation: SourceRef;
-      let changedFiles: ChangedCodeFileInput[];
-      if (matched.provider === 'azure_devops') {
-        const record = matched.record as AzureDevOpsPullRequest;
-        const source = await this.input.ado!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_revision });
-        if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'Azure DevOps returned invalid implementation source metadata.' : source.error.message);
-        implementation = source.value[0]!;
-        changedFiles = azureChangedFiles(record, implementation);
-      } else {
-        const record = matched.record as GitHubPullRequestRecord;
-        const source = await this.input.github!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_sha ?? undefined });
-        if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'GitHub returned invalid implementation source metadata.' : source.error.message);
-        implementation = source.value[0]!;
-        changedFiles = githubChangedFiles(record, implementation);
+      const implementations: SourceRef[] = [];
+      const changedFiles: ChangedCodeFileInput[] = [];
+      const matchedPullRequests = new Set<string>();
+      for (const matched of pullRequests) {
+        const id = matched.provider === 'azure_devops'
+          ? `azure_devops:${(matched.record as AzureDevOpsPullRequest).pull_request_id}`
+          : `github:${(matched.record as GitHubPullRequestRecord).pull_request_id}`;
+        if (matchedPullRequests.has(id)) continue;
+        matchedPullRequests.add(id);
+        if (matched.provider === 'azure_devops') {
+          const record = matched.record as AzureDevOpsPullRequest;
+          const source = await this.input.ado!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_revision });
+          if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'Azure DevOps returned invalid implementation source metadata.' : source.error.message);
+          implementations.push(source.value[0]!);
+          changedFiles.push(...azureChangedFiles(record, source.value[0]!));
+        } else {
+          const record = matched.record as GitHubPullRequestRecord;
+          const source = await this.input.github!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_sha ?? undefined });
+          if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'GitHub returned invalid implementation source metadata.' : source.error.message);
+          implementations.push(source.value[0]!);
+          changedFiles.push(...githubChangedFiles(record, source.value[0]!));
+        }
       }
+      if (implementations.length === 0) return failedCollection('no_merged_pull_request', 'No verified merged pull request supplied immutable implementation metadata.');
       const analyzed = analyzeChangedCode(changedFiles, {
         now: () => new Date().toISOString(),
         limits: { max_files: 100, max_hunks: 500, max_chunk_chars: 5_000, max_total_chars: 100_000, max_signals: 1_000 },
@@ -1045,7 +1184,7 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
       // fields emitted by the analyzer before they enter that durable contract.
       const changedCode = JSON.parse(JSON.stringify(analyzed)) as QaChangedCodeAnalysis;
       const linkedContextPlan = await createLinkedContextPlan({ config: this.input.config, jira: this.input.jira, issue, project: input.project });
-      const sourceRefs = uniqueSourceRefs([issue.source_ref, implementation]);
+      const sourceRefs = uniqueSourceRefs([issue.source_ref, ...implementations]);
       return { ok: true, value: {
         requirement_sources: requirementSources,
         source_refs: sourceRefs,

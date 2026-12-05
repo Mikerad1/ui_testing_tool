@@ -4,7 +4,7 @@
 
 ## Preview, result view, and export
 
-`QaReportingService.preview(project, run_id)` renders the three formats in memory. It does not write files. `getResultView()` is a read-only, bounded projection for a future MCP `qa_result` adapter: scenario pages are limited to 25, cursors are opaque to callers, and the view contains report sections and local artifact references without exposing report documents or raw evidence packs.
+`QaReportingService.preview(project, run_id)` renders the three formats in memory. It does not write files. The current QA MCP `qa_report` and `qa_result` tools expose read-only bounded report sections and local artifact references; scenario pages are limited to 25, cursors are opaque to callers, and raw evidence packs are never returned.
 
 `export(project, run_id, { overwrite })` writes `report.md`, `report.json`, and `scenarios.feature` below:
 
@@ -24,6 +24,6 @@ Generated coverage, coverage of currently approved scenarios, and observed pass 
 
 The adapter posts only the bounded summary and project-relative artifact references as a Jira ADF comment; it does not upload the full report and does not use or extend the screenshot publisher. A deterministic marker and bounded comment preflight avoid duplicate comments. Transport errors, redirects, non-success POSTs, and malformed write responses return an ambiguous outcome without retrying; a later explicitly approved call checks the marker before writing again. Provider errors and credentials are not returned to the caller.
 
-## QA-21 integration note
+## Runtime integration
 
-QA-20 intentionally does not register MCP tools. QA-21 can inject `QaPersistenceRunStore` as the report data port and map `getResultView()` to `qa_result`. QA-01 `McpResultResponse` currently has no report-section or artifact-reference fields, and its `ReportingPort` returns `null`; QA-21 must coordinate an additive shared-contract change before returning the report references through that wire response. The existing v1 contracts are unchanged by QA-20.
+The historical QA-20 module introduced the reporting service and publisher; the later QA-21 runtime composes them into the normal QA-enabled CLI profile. Jira publication is a separate `qa_report` write operation, dry-run by default, with fresh exact-scope host authorization. It is never triggered by report retrieval, skill execution, or local export. The [current runtime guide](QA_ENGINE_RUNTIME.md) documents startup, authorization, and compatibility behavior.
