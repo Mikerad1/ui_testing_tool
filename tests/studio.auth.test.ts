@@ -6,7 +6,7 @@ import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promise
 import os from 'node:os';
 import path from 'node:path';
 import { serve } from '../src/mcp/server.js';
-import type { Config } from '../src/config/config.js';
+import { loadConfig, type Config } from '../src/config/config.js';
 import { chromium } from 'playwright';
 import { parse } from 'yaml';
 import { parseWorkflowDocument } from '../src/workflow/contract.js';
@@ -32,7 +32,8 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     await writeFile(path.join(knowledgeRoot,'navigation.yaml'),`schema_version: 1\nkind: navigation_rules\nid: routes\nname: Routes\nrules: [{id: home-next, from: home, to: next, via: {action: click, target: {by: test_id, value: submit}}, preconditions: [{state: authenticated}], verify: {condition: url_matches, pattern: /next}}]\n`);
     const configPath=path.join(projectRoot,'umb.config.yaml');
     await writeFile(configPath,`version: 1\nproject:\n  id: ${id}\n  name: Project ${id}\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth:\n    mode: none\nmemory:\n  database: ./memory.sqlite\nknowledge:\n  path: ./knowledge\n`);
-    return {config:{project:{id,name:`Project ${id}`,base_url:'http://127.0.0.1:3000'},server:{host:'127.0.0.1',port,auth:{mode:'none'}},browser:{allowed_origins:[]},memory:{database:'./memory.sqlite'},knowledge:{path:'./knowledge'}} as unknown as Config,store:{} as any,projectRoot,configPath,knowledgeRoot,createBrowser:()=>({} as any)};
+    const loaded=await loadConfig(configPath,{loadEnv:false});loaded.config.server.port=port;
+    return {config:loaded.config as Config,store:{} as any,projectRoot,configPath,knowledgeRoot,createBrowser:()=>({} as any)};
   };
   let stop:(()=>Promise<void>)|undefined;
   try{
@@ -66,6 +67,14 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
         await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
+        await page.locator('.runtime-drawer > summary').click();
+        const runtimeRow=page.locator('.runtime-row').filter({hasText:'browser.diagnostics.console_errors'});
+        await runtimeRow.getByRole('checkbox').waitFor();
+        await runtimeRow.getByRole('checkbox').uncheck();
+        await page.getByRole('button',{name:'Apply compatible settings'}).click();
+        try { await page.getByText('Compatible settings were saved and applied together. Restart-only changes remain pending.').waitFor({ timeout: 8000 }); }
+        catch { throw new Error(`Runtime config apply did not complete: ${await page.locator('.runtime-panel').innerText()}`); }
+        assert.match(await runtimeRow.innerText(),/false/,'the Angular workbench displays the newly effective value after a no-restart apply');
         await page.getByRole('button',{name:/Create invoice/}).click();
         await page.locator('.node-card[aria-label*="capture-invoice-number"]').click();
         await page.getByLabel('Capture result as').waitFor();
