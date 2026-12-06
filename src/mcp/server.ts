@@ -117,7 +117,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   if(!options.stdio){try{studioAvailable=(await stat(path.join(studioRoot,'index.html'))).isFile();}catch{studioAvailable=false;}}
   const studioOperatorCode=studioAvailable?(options.studioOperatorCode??randomBytes(24).toString('base64url')):undefined;
   const studioSessions=new Map<string,StudioAuthSession>();
-  const studioOrigin=`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`;
+  const studioOrigin=studioAvailable?`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`:undefined;
   const qaRuntimes=new Map<string,QaProjectRuntime>();
   for(const project of projects){
     if(!project.config.qa?.enabled||options.qaWorkflowProvider)continue;
