@@ -16,40 +16,40 @@ export type RuntimeSetting = {
 const descriptions: Array<{ path: string; apply_point: RuntimeApplyPoint; action: string; editable?: boolean }> = [
   { path: 'version', apply_point: 'process_restart', action: 'Restart UMB to load this version.' },
   { path: 'project.id', apply_point: 'process_restart', action: 'Project identity is fixed for this process.' },
-  { path: 'project.name', apply_point: 'live', action: 'Applies to Studio and new project listings.' },
-  { path: 'project.base_url', apply_point: 'process_restart', action: 'Restart UMB; existing browser contexts keep their original navigation base.' },
-  { path: 'server.host', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener to this address.' },
-  { path: 'server.port', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener on this port.' },
-  { path: 'server.auth.mode', apply_point: 'listener_restart', action: 'Restart UMB to change listener authentication.' },
-  { path: 'server.auth.token_env', apply_point: 'listener_restart', action: 'Restart UMB to load the configured token source.' },
-  { path: 'browser.engine', apply_point: 'process_restart', action: 'Restart UMB to recreate the browser with this engine.' },
-  { path: 'browser.headless', apply_point: 'process_restart', action: 'Restart UMB to recreate the browser with this mode.' },
-  { path: 'browser.ignore_https_errors', apply_point: 'process_restart', action: 'Restart UMB to recreate the browser context with this TLS policy.' },
-  { path: 'browser.viewport.width', apply_point: 'process_restart', action: 'Restart UMB to recreate browser contexts at this width.' },
-  { path: 'browser.viewport.height', apply_point: 'process_restart', action: 'Restart UMB to recreate browser contexts at this height.' },
-  { path: 'browser.allowed_origins', apply_point: 'process_restart', action: 'Restart UMB to apply this origin allowlist to every browser context.' },
+  { path: 'project.name', apply_point: 'live', action: 'Applies to Studio and new project listings.', editable: true },
+  { path: 'project.base_url', apply_point: 'process_restart', action: 'Restart UMB; existing browser contexts keep their original navigation base.', editable: true },
+  { path: 'server.host', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener to this address.', editable: true },
+  { path: 'server.port', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener on this port.', editable: true },
+  { path: 'server.auth.mode', apply_point: 'listener_restart', action: 'Restart UMB to change listener authentication.', editable: true },
+  { path: 'server.auth.token_env', apply_point: 'listener_restart', action: 'Restart UMB to load the configured token source.', editable: true },
+  { path: 'browser.engine', apply_point: 'process_restart', action: 'Restart UMB to recreate the browser with this engine.', editable: true },
+  { path: 'browser.headless', apply_point: 'process_restart', action: 'Restart UMB to recreate the browser with this mode.', editable: true },
+  { path: 'browser.ignore_https_errors', apply_point: 'process_restart', action: 'Restart UMB to recreate the browser context with this TLS policy.', editable: true },
+  { path: 'browser.viewport.width', apply_point: 'process_restart', action: 'Restart UMB to recreate browser contexts at this width.', editable: true },
+  { path: 'browser.viewport.height', apply_point: 'process_restart', action: 'Restart UMB to recreate browser contexts at this height.', editable: true },
+  { path: 'browser.allowed_origins', apply_point: 'process_restart', action: 'Restart UMB to apply this origin allowlist to every browser context.', editable: true },
   { path: 'browser.diagnostics.console_errors', apply_point: 'live', action: 'Applies to the next browser diagnostic event.', editable: true },
   { path: 'browser.diagnostics.page_errors', apply_point: 'live', action: 'Applies to the next browser diagnostic event.', editable: true },
   { path: 'browser.diagnostics.failed_requests', apply_point: 'live', action: 'Applies to the next browser diagnostic event.', editable: true },
   { path: 'browser.diagnostics.http_errors', apply_point: 'live', action: 'Applies to the next browser diagnostic event.', editable: true },
   { path: 'browser.diagnostics.capacity', apply_point: 'live', action: 'Applies immediately; older entries are trimmed and counted as dropped.', editable: true },
-  { path: 'browser.snapshot.redact_selectors', apply_point: 'process_restart', action: 'Restart UMB to reset snapshot cursors and consistently apply redaction to every page snapshot.' },
-  { path: 'application_auth.mode', apply_point: 'next_run', action: 'Used by the next sign-in or workflow run; active runs keep their captured workflow.' },
-  { path: 'application_auth.workflow_id', apply_point: 'next_run', action: 'Used by the next sign-in or workflow run; active runs keep their captured workflow.' },
+  { path: 'browser.snapshot.redact_selectors', apply_point: 'process_restart', action: 'Restart UMB to reset snapshot cursors and consistently apply redaction to every page snapshot.', editable: true },
+  { path: 'application_auth.mode', apply_point: 'next_run', action: 'Used by the next sign-in or workflow run; active runs keep their captured workflow.', editable: true },
+  { path: 'application_auth.workflow_id', apply_point: 'next_run', action: 'Used by the next sign-in or workflow run; active runs keep their captured workflow.', editable: true },
   { path: 'coordination.path', apply_point: 'process_restart', action: 'Restart UMB to load coordination state from this path.' },
-  { path: 'artifacts.directory', apply_point: 'process_restart', action: 'Restart UMB before using this artifact directory.' },
-  { path: 'artifacts.max_file_bytes', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.' },
-  { path: 'artifacts.max_total_bytes', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.' },
-  { path: 'artifacts.max_count', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.' },
-  { path: 'artifacts.max_age_days', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.' },
-  { path: 'security.high_risk', apply_point: 'next_run', action: 'New runs use this policy; active runs retain existing approvals and honor added restrictions at the next action.' },
-  { path: 'memory.database', apply_point: 'process_restart', action: 'Restart UMB to open the configured database.' },
-  { path: 'memory.environment', apply_point: 'process_restart', action: 'Restart UMB to load the configured memory environment.' },
-  { path: 'memory.python_executable', apply_point: 'process_restart', action: 'Restart UMB to load the configured Python runtime.' },
-  { path: 'memory.patterns_file', apply_point: 'process_restart', action: 'Restart UMB to load memory patterns from this path.' },
+  { path: 'artifacts.directory', apply_point: 'process_restart', action: 'Restart UMB before using this artifact directory.', editable: true },
+  { path: 'artifacts.max_file_bytes', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.', editable: true },
+  { path: 'artifacts.max_total_bytes', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.', editable: true },
+  { path: 'artifacts.max_count', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.', editable: true },
+  { path: 'artifacts.max_age_days', apply_point: 'process_restart', action: 'Restart UMB to apply artifact retention policy.', editable: true },
+  { path: 'security.high_risk', apply_point: 'next_run', action: 'New runs use this policy; active runs retain existing approvals and honor added restrictions at the next action.', editable: true },
+  { path: 'memory.database', apply_point: 'process_restart', action: 'Restart UMB to open the configured database.', editable: true },
+  { path: 'memory.environment', apply_point: 'process_restart', action: 'Restart UMB to load the configured memory environment.', editable: true },
+  { path: 'memory.python_executable', apply_point: 'process_restart', action: 'Restart UMB to load the configured Python runtime.', editable: true },
+  { path: 'memory.patterns_file', apply_point: 'process_restart', action: 'Restart UMB to load memory patterns from this path.', editable: true },
   { path: 'memory.persistent_learning_writes', apply_point: 'live', action: 'Applies to the next learning-write request.', editable: true },
   { path: 'memory.trust_yaml_seeds', apply_point: 'live', action: 'Applies to the next memory read.', editable: true },
-  { path: 'knowledge.path', apply_point: 'process_restart', action: 'Restart UMB to load knowledge from the configured directory.' },
+  { path: 'knowledge.path', apply_point: 'process_restart', action: 'Restart UMB to load knowledge from the configured directory.', editable: true },
   { path: 'qa', apply_point: 'process_restart', action: 'Restart UMB to rebuild QA providers, limits, and execution policy.' },
 ];
 
@@ -58,7 +58,10 @@ function valueAt(root: unknown, dottedPath: string): unknown {
 }
 
 function redact(path: string, value: unknown): unknown {
-  if (/(?:^|\.)(?:[A-Za-z0-9]*_env|credential_env|token_env)(?:\]|$)/i.test(path)) return value === undefined ? null : 'Environment variable reference hidden';
+  // Environment variable identifiers are configuration, not resolved values. Showing the
+  // identifier lets an operator edit the reference without ever reading process.env.
+  if (path === 'server.auth.token_env') return typeof value === 'string' ? value : null;
+  if (/(?:^|\.)(?:[A-Za-z0-9]*_env|credential_env|token_env)(?:\]|$)/i.test(path)) return value === undefined ? null : 'Environment variable reference configured';
   if (path === 'qa') return value === undefined ? null : 'Configured QA policy; details are listed below';
   if (typeof value === 'string' && /^[a-z][a-z\d+.-]*:\/\//i.test(value)) {
     try {
@@ -138,29 +141,64 @@ export function replaceRuntimeConfig(effective: Config, next: Config): void {
   Object.assign(effective, structuredClone(next));
 }
 
-export function applyRuntimeEdits(config: Config, edits: unknown): Config {
+const clearablePaths = new Set(['application_auth', 'application_auth.workflow_id', 'artifacts', 'security', 'memory.environment', 'memory.python_executable', 'memory.patterns_file']);
+
+export function applyRuntimeEdits(config: Config, edits: unknown, clearPaths: unknown = []): Config {
   if (!edits || typeof edits !== 'object' || Array.isArray(edits)) throw new Error('Configuration edits must be an object.');
   const allowed = new Set(descriptions.filter(item => item.editable).map(item => item.path));
   const entries = Object.entries(edits as Record<string, unknown>);
-  if (entries.some(([key]) => !allowed.has(key))) throw new Error('Only explicitly editable live settings can be changed here.');
+  if (entries.some(([key]) => !allowed.has(key))) throw new Error('Only explicitly editable form fields can be changed here.');
+  if (!Array.isArray(clearPaths) || clearPaths.some(path => typeof path !== 'string' || !clearablePaths.has(path))) throw new Error('Only supported optional fields can be cleared.');
+  const clearing = new Set(clearPaths as string[]);
+  if (clearing.size !== (clearPaths as unknown[]).length || entries.some(([key]) => [...clearing].some(path => key === path || key.startsWith(`${path}.`)))) throw new Error('A field cannot be changed and cleared at the same time.');
   const next = structuredClone(config) as Config;
-  for (const [key, value] of entries) {
+  for (const path of clearing) {
+    if (path === 'application_auth') delete next.application_auth;
+    else if (path === 'artifacts') delete next.artifacts;
+    else if (path === 'security') delete next.security;
+    else if (path.startsWith('memory.')) delete (next.memory as unknown as Record<string, unknown>)[path.slice('memory.'.length)];
+  }
+  // Parent objects are optional in YAML. Create them only for explicitly allowlisted form
+  // leaves, then let the canonical schema validate the complete candidate.
+  const ordered = [...entries].sort(([a], [b]) => a === 'application_auth.mode' ? -1 : b === 'application_auth.mode' ? 1 : a.localeCompare(b));
+  for (const [key, value] of ordered) {
     const path = key.split('.');
     let target = next as unknown as Record<string, any>;
-    for (const part of path.slice(0, -1)) target = target[part] as Record<string, any>;
+    for (const part of path.slice(0, -1)) {
+      if (!target[part] || typeof target[part] !== 'object') target[part] = {};
+      target = target[part] as Record<string, any>;
+    }
     target[path.at(-1)!] = value;
   }
   return parseConfigYaml(stringify(next));
 }
 
+/** Removing/changing any existing approval rule requires an explicit operator confirmation. */
+export function removesSecurityApproval(configured: Config, candidate: Config): boolean {
+  const before = configured.security?.high_risk ?? [], after = new Set((candidate.security?.high_risk ?? []).map(rule => JSON.stringify(rule)));
+  return before.some(rule => !after.has(JSON.stringify(rule)));
+}
+
+/** A review confirmation is required before applying any edit that broadens access or disables a guard. */
+export function weakensRuntimeSecurity(configured: Config, candidate: Config): boolean {
+  if (removesSecurityApproval(configured, candidate)) return true;
+  if (configured.server.auth.mode !== 'none' && candidate.server.auth.mode === 'none') return true;
+  if (!configured.browser.ignore_https_errors && candidate.browser.ignore_https_errors) return true;
+  const origins = new Set(configured.browser.allowed_origins);
+  if (candidate.browser.allowed_origins.some(origin => !origins.has(origin))) return true;
+  return new URL(configured.project.base_url).protocol === 'https:' && new URL(candidate.project.base_url).protocol === 'http:';
+}
+
 /** Apply UI edits to the YAML document while retaining comments and unrelated formatting. */
-export function applyRuntimeEditsToYaml(content: string, edits: unknown): { config: Config; content: string } {
-  const config = parseRuntimeConfig(content), candidate = applyRuntimeEdits(config, edits);
+export function applyRuntimeEditsToYaml(content: string, edits: unknown, clearPaths: unknown = []): { config: Config; content: string } {
+  const config = parseRuntimeConfig(content), candidate = applyRuntimeEdits(config, edits, clearPaths);
   const entries = Object.entries(edits as Record<string, unknown>);
-  if (!entries.length) return { config: candidate, content };
+  const clearing = clearPaths as string[];
+  if (!entries.length && !clearing.length) return { config: candidate, content };
   const document = parseDocument(content, { uniqueKeys: true, version: '1.2' });
   if (document.errors.length) throw new Error('Configuration YAML could not be parsed.');
   for (const [key, value] of entries) document.setIn(key.split('.'), value);
+  for (const key of clearing) document.deleteIn(key.split('.'));
   const updated = document.toString();
   return { config: parseRuntimeConfig(updated), content: updated };
 }

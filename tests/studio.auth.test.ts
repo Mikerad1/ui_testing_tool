@@ -68,13 +68,16 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
         await page.locator('.runtime-drawer > summary').click();
-        const runtimeRow=page.locator('.runtime-row').filter({hasText:'browser.diagnostics.console_errors'});
-        await runtimeRow.getByRole('checkbox').waitFor();
-        await runtimeRow.getByRole('checkbox').uncheck();
-        await page.getByRole('button',{name:'Apply compatible settings'}).click();
-        try { await page.getByText('Compatible settings were saved and applied together. Restart-only changes remain pending.').waitFor({ timeout: 8000 }); }
+        const consoleErrors=page.locator('.runtime-panel').getByLabel('Console errors');
+        await consoleErrors.waitFor();
+        await consoleErrors.uncheck();
+        await page.getByRole('button',{name:'Review diff & impact'}).click();
+        await page.getByRole('region',{name:'Configuration diff and apply impact'}).waitFor();
+        await page.getByText('browser.diagnostics.console_errors',{exact:true}).waitFor();
+        await page.getByRole('button',{name:'Apply reviewed changes'}).click();
+        try { await page.getByText('Reviewed settings were saved. Live and next-run values are active; restart-only values remain pending.').waitFor({ timeout: 8000 }); }
         catch { throw new Error(`Runtime config apply did not complete: ${await page.locator('.runtime-panel').innerText()}`); }
-        assert.match(await runtimeRow.innerText(),/false/,'the Angular workbench displays the newly effective value after a no-restart apply');
+        assert.equal(await consoleErrors.isChecked(),false,'the Angular workbench displays the newly effective value after a reviewed no-restart apply');
         await page.getByRole('button',{name:/Create invoice/}).click();
         await page.locator('.node-card[aria-label*="capture-invoice-number"]').click();
         await page.getByLabel('Capture result as').waitFor();

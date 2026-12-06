@@ -8,7 +8,7 @@ import path from 'node:path';
 import { loadConfig, type Config } from '../src/config/config.js';
 import { serve } from '../src/mcp/server.js';
 import { StudioDraftError, StudioDraftManager } from '../src/studio/drafts.js';
-import { applyCompatibleRuntimeConfig, applyRuntimeEdits, applyRuntimeEditsToYaml, compatibleRuntimeConfig, parseRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig } from '../src/studio/runtime-config.js';
+import { applyCompatibleRuntimeConfig, applyRuntimeEdits, applyRuntimeEditsToYaml, compatibleRuntimeConfig, parseRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../src/studio/runtime-config.js';
 
 const configText = `version: 1
 project:
@@ -57,8 +57,8 @@ test('runtime inventory classifies all supported groups, keeps restart changes p
     assert.ok(rows.some(row => row.path === 'server.port' && row.apply_point === 'listener_restart' && row.pending));
     const envName = rows.find(row => row.path === 'server.auth.token_env')!;
     assert.equal(envName.pending, true, 'redaction must not hide that the configured name differs from the effective one');
-    assert.equal(serialized.includes('STUDIO_TEST_SECRET_NAME'), false);
-    assert.equal(serialized.includes('LIVE_SECRET_ENV_NAME'), false);
+    assert.equal(envName.configured, 'STUDIO_TEST_SECRET_NAME', 'show only the environment-variable identifier needed by the auth form');
+    assert.equal(serialized.includes('LIVE_SECRET_ENV_NAME'), true);
     process.env.STUDIO_TEST_SECRET_NAME = 'very-secret-value';
     assert.equal(serialized.includes('very-secret-value'), false, 'the Studio inventory never reads process.env');
     delete process.env.STUDIO_TEST_SECRET_NAME;
@@ -90,6 +90,47 @@ test('runtime YAML edits preserve comments and an apply-only operation leaves di
   assert.equal(applied.config.browser.diagnostics.console_errors, false);
   const applyOnly = applyRuntimeEditsToYaml(source, {});
   assert.equal(applyOnly.content, source);
+});
+
+test('grouped form patches edit typed leaves, round-trip defaults, and clear optional values without rewriting unrelated YAML', () => {
+  const rule = { action: 'click', target: { by: 'test_id', value: 'delete-record' }, description: 'Destructive control' };
+  const source = `# keep the operator note\n${configText.replace('  persistent_learning_writes: false\n  trust_yaml_seeds: false', '  environment: qa-west\n  python_executable: /usr/bin/python3\n  patterns_file: ./patterns.json\n  persistent_learning_writes: false\n  trust_yaml_seeds: false')}application_auth:\n  mode: workflow\n  workflow_id: old-flow\nartifacts:\n  directory: ./captures\nsecurity:\n  high_risk: []\nqa:\n  enabled: false\n  limits:\n    max_context_tokens: 40000\n    reserved_output_tokens: 3000\n`;
+  const edited = applyRuntimeEditsToYaml(source, {
+    'project.name': 'Updated app', 'server.port': 7444, 'server.auth.token_env': 'NEW_TOKEN_ENV',
+    'browser.engine': 'webkit', 'browser.headless': false, 'browser.ignore_https_errors': false, 'browser.allowed_origins': ['https://qa.example.test'],
+    'browser.diagnostics.capacity': 44, 'browser.snapshot.redact_selectors': ['input.secret'],
+    'application_auth.mode': 'workflow', 'application_auth.workflow_id': 'login-flow',
+    'artifacts.max_count': 22, 'memory.database': './memory-v2.sqlite', 'memory.persistent_learning_writes': true,
+    'memory.trust_yaml_seeds': true, 'memory.environment': 'qa-west', 'memory.python_executable': '/usr/bin/python3.11',
+    'memory.patterns_file': './patterns-v2.json', 'knowledge.path': './knowledge-v2', 'security.high_risk': [rule],
+  });
+  assert.match(edited.content, /^# keep the operator note/m);
+  assert.equal(edited.config.project.name, 'Updated app'); assert.equal(edited.config.server.port, 7444);
+  assert.equal(edited.config.server.auth.token_env, 'NEW_TOKEN_ENV'); assert.equal(edited.config.browser.engine, 'webkit'); assert.equal(edited.config.browser.headless, false);
+  assert.deepEqual(edited.config.browser.allowed_origins, ['https://qa.example.test']);
+  assert.equal(edited.config.browser.diagnostics.capacity, 44); assert.deepEqual(edited.config.browser.snapshot?.redact_selectors, ['input.secret']);
+  assert.deepEqual(edited.config.application_auth, { mode: 'workflow', workflow_id: 'login-flow' });
+  assert.equal(edited.config.artifacts?.max_count, 22); assert.equal(edited.config.memory.database, './memory-v2.sqlite');
+  assert.equal(edited.config.memory.environment, 'qa-west'); assert.equal(edited.config.memory.python_executable, '/usr/bin/python3.11');
+  assert.equal(edited.config.memory.persistent_learning_writes, true); assert.equal(edited.config.knowledge.path, './knowledge-v2');
+  assert.deepEqual(edited.config.security?.high_risk, [rule]);
+  assert.equal(edited.config.qa?.limits.max_context_tokens, 40000, 'unrelated advanced QA settings survive form edits');
+  assert.deepEqual(parseRuntimeConfig(edited.content), edited.config, 'edited YAML round-trips through the CLI parser');
+
+  const cleared = applyRuntimeEditsToYaml(edited.content, {}, ['application_auth', 'artifacts', 'memory.environment', 'memory.python_executable', 'memory.patterns_file']);
+  assert.equal(cleared.config.application_auth, undefined); assert.equal(cleared.config.artifacts, undefined);
+  assert.equal(cleared.config.memory.environment, undefined); assert.equal(cleared.config.memory.python_executable, undefined);
+  assert.equal(cleared.config.memory.patterns_file, undefined); assert.equal(cleared.config.memory.database, './memory-v2.sqlite');
+  assert.equal(cleared.config.qa?.limits.max_context_tokens, 40000);
+  assert.match(cleared.content, /^# keep the operator note/m);
+
+  const untouched = applyRuntimeEditsToYaml(configText, {});
+  assert.equal(untouched.content, configText, 'unchanged implicit defaults do not create a diff or rewrite YAML');
+  assert.equal(untouched.config.browser.diagnostics.capacity, 100);
+  assert.equal(weakensRuntimeSecurity(edited.config, { ...edited.config, security: { high_risk: [] } }), true);
+  const activePolicy = { ...edited.config, security: { high_risk: [rule] } } as Config;
+  const configuredWithoutPolicy = parseRuntimeConfig(configText);
+  assert.equal(weakensRuntimeSecurity(activePolicy, compatibleRuntimeConfig(activePolicy, configuredWithoutPolicy)), true, 'a previously saved but unapplied policy removal is still detected against the active runtime');
 });
 
 test('config-only apply is atomic, live settings take effect without restart, and invalid edits preserve last good state', async () => {
@@ -167,7 +208,11 @@ test('authenticated Studio runtime endpoint applies live controls and reports pe
     await fetch(`${origin}/studio/api/project`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'demo' }) });
     const get = () => fetch(`${origin}/studio/api/runtime-config`, { headers: { cookie } });
     const initialResponse = await get(); assert.equal(initialResponse.status, 200); const initial = await initialResponse.json() as any;
-    assert.equal(JSON.stringify(initial).includes('STUDIO_TEST_SECRET_NAME'), false);
+    assert.equal(initial.instance_mode, true); assert.equal(initial.listener_source, 'instance manifest');
+    assert.equal(initial.settings.find((item: any) => item.path === 'server.port').editable, false, 'manifest-owned listener controls are read-only in project forms');
+    const blockedListenerEdit = await fetch(`${origin}/studio/api/runtime-config/apply`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'demo', source_revision: initial.source_revision, changes: { 'server.port': 7320 } }) });
+    assert.equal(blockedListenerEdit.status, 409); assert.deepEqual(parseRuntimeConfig(await readFile(f.configPath, 'utf8')), published, 'an instance listener cannot be demoted into project configuration');
+    assert.equal(JSON.stringify(initial).includes('STUDIO_TEST_SECRET_NAME'), true, 'only the configured environment-variable name is shown');
     assert.equal(JSON.stringify(initial).includes(process.env.STUDIO_TEST_SECRET_NAME ?? 'unused-secret-value'), false);
     const portSetting = initial.settings.find((item: any) => item.path === 'server.port');
     assert.equal(portSetting.apply_point, 'listener_restart'); assert.equal(portSetting.pending, true);
@@ -188,5 +233,30 @@ test('authenticated Studio runtime endpoint applies live controls and reports pe
     const invalid = await fetch(`${origin}/studio/api/runtime-config/apply`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'demo', source_revision: after.source_revision, changes: { 'browser.diagnostics.capacity': 0 } }) });
     assert.equal(invalid.status, 422); assert.equal(config.browser.diagnostics.capacity, 24);
     assert.equal((await get()).status, 200, 'the same MCP listener remains available; no restart or rebind occurred');
+  } finally { await stop?.(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('unrelated form publish cannot silently apply a weaker pre-existing pending runtime policy', async () => {
+  const f = await fixture(), studioRoot = path.join(f.root, 'studio'); await mkdir(studioRoot); await writeFile(path.join(studioRoot, 'index.html'), '<html>local studio</html>');
+  const port = await freePort(), origin = `http://127.0.0.1:${port}`, operatorCode = 'pending-policy-code';
+  const loaded = await loadConfig(f.configPath, { loadEnv: false }), config = loaded.config;
+  config.server.port = port; config.server.auth.mode = 'none';
+  config.security = { high_risk: [{ action: 'click', target: { by: 'test_id', value: 'delete-record' }, description: 'Confirm delete' }] };
+  const sharedBrowser = {} as any;
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    stop = await serve(config, {} as any, sharedBrowser, { studioRoot, studioOperatorCode: operatorCode, projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot });
+    const login = await fetch(`${origin}/studio/api/session`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ operator_code: operatorCode }) });
+    assert.equal(login.status, 200); const cookie = (login.headers.get('set-cookie') ?? '').split(';', 1)[0]!;
+    await fetch(`${origin}/studio/api/project`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'demo' }) });
+    const before = await (await fetch(`${origin}/studio/api/runtime-config`, { headers: { cookie } })).json() as any;
+    const security = before.settings.find((item: any) => item.path === 'security.high_risk');
+    assert.equal(security.pending, true); assert.equal(security.effective.length, 1); assert.equal(security.configured, null);
+    const body = { project_id: 'demo', source_revision: before.source_revision, changes: { 'project.name': 'Renamed' } };
+    const blocked = await fetch(`${origin}/studio/api/runtime-config/apply`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(blocked.status, 409); assert.equal((await blocked.json() as any).error, 'security_confirmation_required');
+    assert.equal(config.project.name, 'Demo app'); assert.equal(await readFile(f.configPath, 'utf8'), configText, 'blocked unrelated publish makes no disk or runtime change');
+    const confirmed = await fetch(`${origin}/studio/api/runtime-config/apply`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ ...body, confirm_security_changes: true }) });
+    assert.equal(confirmed.status, 200); assert.equal(config.project.name, 'Renamed'); assert.equal(config.security, undefined);
   } finally { await stop?.(); await rm(f.root, { recursive: true, force: true }); }
 });
