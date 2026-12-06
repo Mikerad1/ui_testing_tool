@@ -22,6 +22,7 @@ function issue(key: string): unknown {
       summary: isPrimary ? 'Checkout confirmation' : 'Parent checkout story',
       description: isPrimary ? null : 'Parent context for checkout confirmation.',
       customfield_10000: isPrimary ? 'A valid checkout displays its confirmation.' : null,
+      customfield_10001: isPrimary ? { id: 'team-1', name: 'Checkout Team' } : null,
       issuetype: { id: '1', name: 'Story' },
       status: { id: '100', name: 'Done' },
       created: '2026-01-01T00:00:00.000+0000',
@@ -104,6 +105,26 @@ export function qaCompositionProviderFetch(state: QaCompositionFixtureState): ty
     const url = new URL(href);
     const pathname = decodeURIComponent(url.pathname);
     if (url.hostname === 'jira.example.atlassian.net') {
+      if (pathname.endsWith('/rest/api/3/search/jql') && init?.method === 'POST') {
+        state.xrayCalls.push('POST /rest/api/3/search/jql');
+        return json({ issues: [] });
+      }
+      if (pathname.endsWith('/rest/api/3/field') && (init?.method ?? 'GET') === 'GET') {
+        state.xrayCalls.push('GET /rest/api/3/field');
+        return json([{ id: 'customfield_10001', name: 'Team' }, { id: 'customfield_10002', name: 'Sprint' }]);
+      }
+      if (/\/rest\/api\/3\/issue\/DEMO-1$/u.test(pathname) && url.searchParams.get('fields') === 'customfield_10001') {
+        state.xrayCalls.push('GET /rest/api/3/issue/DEMO-1');
+        return json({ fields: { customfield_10001: { id: 'team-1', name: 'Checkout Team' } } });
+      }
+      if (/\/rest\/api\/3\/issue\/XRAY-10$/u.test(pathname) && init?.method === 'PUT') {
+        state.xrayCalls.push('PUT /rest/api/3/issue/XRAY-10');
+        return new Response(null, { status: 204 });
+      }
+      if (pathname.endsWith('/rest/api/3/issueLink') && init?.method === 'POST') {
+        state.xrayCalls.push('POST /rest/api/3/issueLink');
+        return new Response(null, { status: 201 });
+      }
       const issueMatch = pathname.match(/\/rest\/api\/3\/issue\/(DEMO-[12])$/u);
       if (issueMatch) {
         state.issueReads.push(issueMatch[1]!);
@@ -140,7 +161,7 @@ export function qaCompositionProviderFetch(state: QaCompositionFixtureState): ty
     if (url.hostname === 'xray.cloud.getxray.app') {
       state.xrayCalls.push(`${init?.method ?? 'GET'} ${pathname}`);
       if (pathname === '/api/v2/authenticate' && init?.method === 'POST') return json('fixture-xray-token');
-      if (pathname === '/api/v2/import/feature' && init?.method === 'POST') return json({ issues: [{ key: 'XRAY-10' }] });
+      if (pathname === '/api/v2/graphql' && init?.method === 'POST') return json({ data: { createTest: { test: { issueId: '101', jira: { key: 'XRAY-10' } }, warnings: [] } } });
       return json({ message: 'fixture Xray route not found' }, 404);
     }
     if (url.pathname === '/generate' && ['127.0.0.1', 'localhost'].includes(url.hostname)) {

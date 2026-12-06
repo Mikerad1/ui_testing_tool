@@ -363,6 +363,7 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
     store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
     store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
     assert.equal(store.qa.getRun(project, prepared.runId).lifecycle.status, 'completed');
+    assertQaError(() => store!.qa.claimExecution(project, prepared.runId, { ...prepared.manifest, idempotency_key: 'retry-completed-run' }, 'retry-worker'), 'invalid_state');
     const reportSnapshot = store.qa.getReportSnapshot(project, prepared.runId);
     assert.equal(reportSnapshot.run.run_id, prepared.runId);
     assert.equal(reportSnapshot.latest_decision?.decision_id, prepared.decision.decision_id);
@@ -436,6 +437,59 @@ test('interrupted execution blocks automatic replay until explicit reconciliatio
     const result = resultFor(prepared.decision.selected_scenario_ids[0]!, 'result-after-reconcile');
     store.qa.recordExecutionResult(project, prepared.runId, second.attempt_id, 'second-executor', result);
     store.qa.finishExecution(project, prepared.runId, second.attempt_id, 'second-executor', 'completed', 'Reconciled retry completed.');
+  } finally {
+    store?.close();
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('finished partial, blocked, and cancelled executions can be retried as new attempts', async () => {
+  const f = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(f.filename, 'storefront');
+    for (const outcome of ['partial', 'blocked', 'cancelled'] as const) {
+      const prepared = await prepareApprovedRun(store, `retry-${outcome}`);
+      const firstManifest = { ...prepared.manifest, idempotency_key: `first-${outcome}` };
+      const first = store.qa.claimExecution(project, prepared.runId, firstManifest, 'first-executor');
+      const firstResult = resultFor(prepared.decision.selected_scenario_ids[0]!, `first-result-${outcome}`);
+      store.qa.recordExecutionResult(project, prepared.runId, first.attempt_id, 'first-executor', firstResult);
+      if (outcome === 'blocked') {
+        assert.deepEqual(store.qa.recoverInterrupted(project), { generation_released: 0, execution_interrupted: 1 });
+        assertQaError(() => store!.qa.claimExecution(project, prepared.runId, { ...prepared.manifest, idempotency_key: 'before-reconcile' }, 'retry-executor'), 'execution_reconciliation_required');
+        assert.deepEqual(
+          store.qa.reconcileInterruptedExecution(project, prepared.runId, first.attempt_id, 'reconcile-blocked', 'blocked', 'First attempt was blocked.'),
+          { created: true, resolution: 'blocked' },
+        );
+      } else {
+        if (outcome === 'cancelled') assert.equal(store.qa.requestCancel(project, prepared.runId), true);
+        store.qa.finishExecution(project, prepared.runId, first.attempt_id, 'first-executor', outcome, `First attempt ended ${outcome}.`);
+      }
+
+      const retryManifest = { ...prepared.manifest, idempotency_key: `retry-${outcome}` };
+      const second = store.qa.claimExecution(project, prepared.runId, retryManifest, 'retry-executor');
+      assert.equal(second.created, true);
+      assert.equal(second.attempt_number, 2);
+      const duplicate = store.qa.claimExecution(project, prepared.runId, retryManifest, 'retry-executor');
+      assert.equal(duplicate.created, false);
+      assert.equal(duplicate.attempt_id, second.attempt_id);
+      assertQaError(() => store!.qa.claimExecution(project, prepared.runId, { ...prepared.manifest, idempotency_key: `competing-${outcome}` }, 'competing-executor'), 'active_owner_conflict');
+
+      const retried = store.qa.getRun(project, prepared.runId);
+      assert.equal(retried.lifecycle.execution_status, 'executing');
+      assert.equal(retried.finished_at, undefined);
+      assert.equal(retried.failure, undefined);
+      assert.equal(retried.cancel_requested, false);
+      assert.match(retried.summary, /Re-claimed \(attempt 2\)/);
+      const report = store.qa.getReportSnapshot(project, prepared.runId);
+      assert.equal(report.execution_attempts.length, 2);
+      assert.equal(report.execution_attempts[0]?.status, outcome);
+      assert.equal(report.execution_attempts[0]?.results[0]?.request_id, firstResult.request_id);
+      assert.equal(report.execution_attempts[1]?.attempt_number, 2);
+      assert.equal(report.execution_attempts[1]?.status, 'claimed');
+      assert.equal(report.execution_attempts[1]?.results.length, 0);
+      store.qa.finishExecution(project, prepared.runId, second.attempt_id, 'retry-executor', 'partial', 'Retry attempt ended for test cleanup.');
+    }
   } finally {
     store?.close();
     await rm(f.directory, { recursive: true, force: true });

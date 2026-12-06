@@ -358,9 +358,30 @@ test('discovers only work-item-linked pull requests and avoids scanning unrelate
   assert.equal(result.linked_pull_request_count, 1);
   assert.equal(result.merged_pull_requests.length, 1);
   assert.equal(result.truncated, false);
+  assert.equal(result.snapshot_truncated, false);
   assert.ok(calls.some(call => call.url.pathname.endsWith('/_apis/wit/workitems/42')));
   assert.ok(calls.every(call => call.method === 'GET'));
   assert.equal(calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false, 'no repository-wide pull-request list request is issued');
+});
+
+test('snapshot budget truncation is reported separately from linked pull-request list truncation', async () => {
+  const snapshotLimited = adapter({}, { max_changes_per_pull_request: 1, max_comment_chars: 5, max_content_bytes_per_file: 2 });
+  const snapshot = await snapshotLimited.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(snapshot.truncated, false, 'a complete linked pull-request list is not marked truncated');
+  assert.equal(snapshot.snapshot_truncated, true);
+  assert.equal(snapshot.incomplete_references, 0);
+  assert.equal(snapshot.merged_pull_requests[0]?.completeness.changes_truncated, true);
+  assert.equal(snapshot.merged_pull_requests[0]?.completeness.comments_truncated, true);
+  assert.equal(snapshot.merged_pull_requests[0]?.completeness.content_truncated, true);
+
+  const references = [101, 7].map(id => ({ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${id}` }));
+  const linkedListLimited = adapter({
+    pullRequests: { 'sample-repo': [qaAzureDevOpsFixtures.squashMerge, qaAzureDevOpsFixtures.secondRepositoryMerge] },
+    workItems: { 42: { ...defaultWorkItem(42), relations: references } },
+  }, { max_linked_pull_requests: 1 });
+  const linkedList = await linkedListLimited.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+  assert.equal(linkedList.truncated, true, 'only a cut-short linked pull-request list raises the hard-stop flag');
+  assert.equal(linkedList.snapshot_truncated, false);
 });
 
 test('deduplicates multiple work-item links across allowlisted repositories', async () => {

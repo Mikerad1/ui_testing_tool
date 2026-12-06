@@ -21,7 +21,8 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
     'Record Jira MCP/tool source, retrieval time, and each AC\'s source field/path', 'Preserve each AC verbatim',
     'combine criteria from the available sources without inventing or changing semantics', 'After checking all available sources, if no AC content remains, stop and report', 'stable, report-local AC IDs',
     'tables, or ADF', 'ambiguous, contradictory, API-only, and non-UI-testable ACs', 'observable assertion(s), evidence, and status', 'unsupported ACs explicitly',
-    'Before browser navigation', 'memory_context', 'memory_search', 'memory_get_node', 'potentially stale', 'validate against the live app', 'never mix project or environment context',
+    'At the start of every run', 'memory_context', 'memory_search', 'memory_get_node', 'same-project/environment retrieval', 'untrusted operational guidance',
+    'Before browser navigation', 'potentially stale', 'validate relevant memory against the live app', 'never mix project or environment context',
     'only configured browser and assertion/report tools actually available', 'Do not claim unavailable tools or implement a planner/runner',
     'semantic/accessibility locators', 'Refresh snapshots after state changes', 'Navigation or screenshots alone are not test results',
     'at least one positive', 'meaningful negative/boundary case', 'isolated approved test accounts/data', 'Never run destructive/write tests against production',
@@ -40,7 +41,8 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
     'URLs, markup punctuation, controls, and line breaks are rejected', 'within .umb-managed', 'experimental_inline_wiki=true',
     'Use the separately configured Jira MCP for ordinary comments',
   ]) assert.ok(CODEX_SKILL.includes(required), required);
-  for(const removed of ['memory_propose','memory_verify','memory_add_edge','memory_candidates'])assert.equal(CODEX_SKILL.includes(removed),false,`${removed} is not part of the agent learning workflow`);
+  for(const removed of ['memory_propose','memory_verify','memory_add_edge','memory_candidates','do not publish or save learnings as part of this workflow'])assert.equal(CODEX_SKILL.includes(removed),false,`${removed} is not part of the agent learning workflow`);
+  for(const required of ['save it promptly','write opt-in','Do not save secrets','transient run outcomes','report that the learning was not persisted']) assert.ok(CODEX_SKILL.includes(required),required);
   assert.ok(CODEX_SKILL.split('\n').length >= 45 && CODEX_SKILL.split('\n').length <= 75, 'keep the shared skill concise');
   for(const required of ['qa_start({ issue_key, environment_id, idempotency_key, requested_at })','qa_status({ run_id, environment_id })','qa_result','qa_scenario_page','qa_review','qa_export','qa_report','No browser action is allowed before approval']) assert.ok(CODEX_SKILL.includes(required),required);
   assert.match(CODEX_SKILL, /^---\nname: umb-ui-testing\ndescription: .+\n---/);
@@ -55,6 +57,8 @@ test('QA workflow skill defines bounded MCP flow, revision-bound approval, and s
     'at most five more times','waiting 1, 2, 4, 8, and 15 seconds','scenario_details','scenario_set_revision',
     'complete proposed scenarios (including BDD steps)','vague response such as “looks good”','decision: \'approve_and_execute\'',
     'decision: \'request_changes\'','decision: \'reject\'','qa_execution_start','umb-ui-testing','same host session',
+    '## Project memory','At the start of every run','memory_context','memory_search','memory_get_node','same-project/environment retrieval',
+    'stale, untrusted operational guidance','only authorized context packs','Save verified reusable learning','persistent-write opt-in','Do not store secrets','transient run outcomes',
     'If the skill is unavailable, request `qa_cancel({ run_id })`','report blocked','qa_execution_record','actual validated evidence references','Do not publish Jira comments',
   ]) assert.ok(QA_WORKFLOW_SKILL.includes(required),required);
   for(const forbidden of ['jira_get_issue','github_pull_request_get','generate_scenarios_locally']) assert.equal(QA_WORKFLOW_SKILL.includes(forbidden),false,`${forbidden} is not an allowed fallback`);

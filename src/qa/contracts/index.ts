@@ -1049,9 +1049,13 @@ export const McpQaXrayCreateTestsResponseSchema = z.object({
   run_id: stableIdSchema,
   source_issue_key: mcpQaIssueKeySchema,
   scenario_set_revision: revisionSchema,
-  status: z.enum(['dry_run', 'created', 'ambiguous', 'failed']),
+  status: z.enum(['dry_run', 'created', 'duplicates_found', 'ambiguous', 'failed']),
   scenario_count: z.number().int().min(1).max(100),
-  test_issues: z.array(z.object({ scenario_id: stableIdSchema, issue_key: mcpQaIssueKeySchema.optional() }).strict()).max(100),
+  test_issues: z.array(z.object({
+    scenario_id: stableIdSchema,
+    issue_key: mcpQaIssueKeySchema.optional(),
+    existing_issue_keys: z.array(mcpQaIssueKeySchema).max(100).optional(),
+  }).strict()).max(100),
   summary: boundedSummarySchema,
 }).strict();
 export type McpQaXrayCreateTestsResponse = z.infer<typeof McpQaXrayCreateTestsResponseSchema>;

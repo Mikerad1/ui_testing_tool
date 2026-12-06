@@ -1,133 +1,275 @@
-import { deflateRawSync } from 'node:zlib';
+export type XrayFeatureScenario = { scenario_id: string; summary: string; feature: string };
+export type XrayTestIssue = { scenario_id: string; issue_key?: string; existing_issue_keys?: string[] };
+export type XrayCreateResult = {
+  status: 'completed' | 'duplicates_found' | 'ambiguous' | 'failed';
+  test_issues: XrayTestIssue[];
+  summary: string;
+};
 
-export type XrayFeatureScenario = { scenario_id: string; title: string; feature: string };
-export type XrayImportResult = { status: 'completed' | 'ambiguous' | 'failed'; test_keys: string[]; summary: string };
-
-function crc32(data: Buffer): number {
-  let crc = 0xffff_ffff;
-  for (const byte of data) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb8_8320 : 0);
+const issueKeyPattern = /^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/;
+const maxResponseChars = 2_000_000;
+const graphQlMutation = `mutation CreateCucumberTest($gherkin: String!, $jira: JSON!) {
+  createTest(testType: { name: "Cucumber" }, gherkin: $gherkin, jira: $jira) {
+    test { issueId jira(fields: ["key"]) }
+    warnings
   }
-  return (crc ^ 0xffff_ffff) >>> 0;
+}`;
+
+type JiraMetadata = {
+  teamField?: string;
+  sprintField?: string;
+  teamValue?: unknown;
+  teamValueAvailable: boolean;
+  warnings: string[];
+};
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-/** Small ZIP writer for the one-file-per-scenario Xray feature import payload. */
-export function zipXrayFeatures(features: readonly XrayFeatureScenario[]): Buffer {
-  const local: Buffer[] = [];
-  const central: Buffer[] = [];
-  let offset = 0;
-  for (const item of features) {
-    const name = Buffer.from(`${item.scenario_id.replace(/[^A-Za-z0-9._-]/g, '_')}.feature`);
-    const raw = Buffer.from(item.feature, 'utf8');
-    const compressed = deflateRawSync(raw);
-    const crc = crc32(raw);
-    const header = Buffer.alloc(30 + name.length);
-    header.writeUInt32LE(0x04034b50, 0);
-    header.writeUInt16LE(20, 4);
-    header.writeUInt16LE(0x0800, 6);
-    header.writeUInt16LE(8, 8);
-    header.writeUInt32LE(crc, 14);
-    header.writeUInt32LE(compressed.length, 18);
-    header.writeUInt32LE(raw.length, 22);
-    header.writeUInt16LE(name.length, 26);
-    name.copy(header, 30);
-    local.push(header, compressed);
-    const entry = Buffer.alloc(46 + name.length);
-    entry.writeUInt32LE(0x02014b50, 0);
-    entry.writeUInt16LE(20, 4);
-    entry.writeUInt16LE(20, 6);
-    entry.writeUInt16LE(0x0800, 8);
-    entry.writeUInt16LE(8, 10);
-    entry.writeUInt32LE(crc, 16);
-    entry.writeUInt32LE(compressed.length, 20);
-    entry.writeUInt32LE(raw.length, 24);
-    entry.writeUInt16LE(name.length, 28);
-    entry.writeUInt32LE(offset, 42);
-    name.copy(entry, 46);
-    central.push(entry);
-    offset += header.length + compressed.length;
-  }
-  const centralDirectory = Buffer.concat(central);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(features.length, 8);
-  end.writeUInt16LE(features.length, 10);
-  end.writeUInt32LE(centralDirectory.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...local, centralDirectory, end]);
+function issueKey(value: unknown): string | undefined {
+  return typeof value === 'string' && issueKeyPattern.test(value) ? value : undefined;
 }
 
-function issueKeys(value: unknown): string[] {
+function boundedSummary(value: string): string {
+  if (value.length <= 500) return value;
+  let clipped = value.slice(0, 499);
+  if (/[\uD800-\uDBFF]$/u.test(clipped)) clipped = clipped.slice(0, -1);
+  return `${clipped}…`;
+}
+
+function jiraApiUrl(endpoint: string, path: string, query?: Record<string, string>): URL {
+  const url = new URL(endpoint);
+  const prefix = url.pathname.replace(/\/+$/, '');
+  url.pathname = `${prefix}/rest/api/3/${path}`;
+  url.search = '';
+  url.hash = '';
+  for (const [name, value] of Object.entries(query ?? {})) url.searchParams.set(name, value);
+  return url;
+}
+
+function validateJiraEndpoint(endpoint: string): URL {
+  const url = new URL(endpoint);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new TypeError('Jira endpoint must be an HTTPS URL without credentials, query, or fragment.');
+  }
+  return url;
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  const text = await response.text();
+  if (text.length > maxResponseChars) throw new Error('Provider response exceeded the safe size limit.');
+  if (!text) return undefined;
+  return JSON.parse(text) as unknown;
+}
+
+function exactMatches(payload: unknown, summary: string): string[] {
+  const issues = asRecord(payload)?.issues;
+  if (!Array.isArray(issues)) throw new Error('Jira duplicate search returned an invalid response.');
   const keys = new Set<string>();
-  const visit = (item: unknown, depth: number): void => {
-    if (depth > 5 || keys.size >= 101) return;
-    if (typeof item === 'string') {
-      if (/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/.test(item)) keys.add(item);
-    } else if (Array.isArray(item)) {
-      for (const child of item.slice(0, 200)) visit(child, depth + 1);
-    } else if (item && typeof item === 'object') {
-      for (const [key, child] of Object.entries(item as Record<string, unknown>).slice(0, 100)) {
-        if (/^(key|issuekey)$/i.test(key) && typeof child === 'string' && /^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/.test(child)) keys.add(child);
-        else if (typeof child === 'object' || Array.isArray(child)) visit(child, depth + 1);
-      }
-    }
-  };
-  visit(value, 0);
-  return [...keys].slice(0, 100);
+  for (const raw of issues.slice(0, 100)) {
+    const issue = asRecord(raw);
+    const fields = asRecord(issue?.fields);
+    const type = asRecord(fields?.issuetype);
+    if (fields?.summary !== summary || (typeof type?.name === 'string' && type.name.toLowerCase() !== 'test')) continue;
+    const key = issueKey(issue?.key);
+    if (key) keys.add(key);
+  }
+  return [...keys].sort();
 }
 
+function jiraQuotedText(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function createIssueKey(payload: unknown): string | undefined {
+  const result = asRecord(asRecord(payload)?.data)?.createTest;
+  const test = asRecord(asRecord(result)?.test);
+  const jira = test?.jira;
+  if (typeof jira === 'string') {
+    try { return issueKey(asRecord(JSON.parse(jira) as unknown)?.key); } catch { return undefined; }
+  }
+  return issueKey(asRecord(jira)?.key);
+}
+
+/** Creates one Xray Cucumber Test per scenario after a Jira duplicate preflight. */
 export class XrayCloudPublisher {
+  private readonly jiraEndpoint: URL;
+
   constructor(private readonly input: {
     endpoint: string;
+    jira_endpoint: string;
+    jira_email?: string;
+    jira_token?: string;
     client_id?: string;
     api_key?: string;
     fetcher?: typeof fetch;
-  }) {}
+  }) {
+    this.jiraEndpoint = validateJiraEndpoint(input.jira_endpoint);
+  }
 
-  async importFeatures(projectKey: string, sourceIssueKey: string, features: readonly XrayFeatureScenario[]): Promise<XrayImportResult> {
-    if (!this.input.client_id || !this.input.api_key) return { status: 'failed', test_keys: [], summary: 'Xray Cloud client ID or API key is not configured.' };
+  async createTests(projectKey: string, sourceIssueKey: string, scenarios: readonly XrayFeatureScenario[]): Promise<XrayCreateResult> {
+    if (!this.input.jira_email || !this.input.jira_token) {
+      return { status: 'failed', test_issues: [], summary: 'Jira email or API token is not configured for Xray Test creation.' };
+    }
+    if (!this.input.client_id || !this.input.api_key) {
+      return { status: 'failed', test_issues: [], summary: 'Xray Cloud client ID or API key is not configured.' };
+    }
+    const xrayBase = new URL(this.input.endpoint);
+    if (xrayBase.protocol !== 'https:' || xrayBase.hostname !== 'xray.cloud.getxray.app' || xrayBase.username || xrayBase.password) {
+      return { status: 'failed', test_issues: [], summary: 'Configured Xray endpoint is not an approved Xray Cloud origin.' };
+    }
+    if (!/^[A-Z][A-Z0-9_]{0,19}$/i.test(projectKey) || !issueKeyPattern.test(sourceIssueKey) || scenarios.length < 1 || scenarios.length > 100) {
+      return { status: 'failed', test_issues: [], summary: 'Xray Test creation input is invalid.' };
+    }
     const fetcher = this.input.fetcher ?? globalThis.fetch;
-    const base = new URL(this.input.endpoint);
-    if (base.protocol !== 'https:' || base.hostname !== 'xray.cloud.getxray.app') return { status: 'failed', test_keys: [], summary: 'Configured Xray endpoint is not an approved Xray Cloud origin.' };
-    let token: string;
+    const jiraHeaders = {
+      authorization: `Basic ${Buffer.from(`${this.input.jira_email}:${this.input.jira_token}`, 'utf8').toString('base64')}`,
+      accept: 'application/json',
+      'content-type': 'application/json',
+    };
+
+    const duplicates: XrayTestIssue[] = [];
     try {
-      const response = await fetcher(new URL('/api/v2/authenticate', base), {
+      for (const scenario of scenarios) {
+        const phrase = jiraQuotedText(scenario.summary);
+        const jql = `project = "${jiraQuotedText(projectKey)}" AND issuetype = Test AND summary ~ "\\"${phrase}\\""`;
+        const response = await fetcher(jiraApiUrl(this.jiraEndpoint.href, 'search/jql'), {
+          method: 'POST', headers: jiraHeaders,
+          body: JSON.stringify({ jql, maxResults: 100, fields: ['summary', 'issuetype'] }),
+          redirect: 'manual', signal: AbortSignal.timeout(30_000),
+        });
+        if (!response.ok) return { status: 'failed', test_issues: [], summary: `Jira duplicate search failed with HTTP ${response.status}; no Xray Tests were created.` };
+        const found = exactMatches(await readJson(response), scenario.summary);
+        if (found.length) duplicates.push({ scenario_id: scenario.scenario_id, existing_issue_keys: found });
+      }
+    } catch {
+      return { status: 'failed', test_issues: [], summary: 'Jira duplicate search could not be completed; no Xray Tests were created.' };
+    }
+    if (duplicates.length) {
+      return {
+        status: 'duplicates_found', test_issues: duplicates,
+        summary: boundedSummary(`Matching Jira Test summaries already exist (${duplicates.flatMap(item => item.existing_issue_keys ?? []).join(', ')}); no Xray Tests were created.`),
+      };
+    }
+
+    const metadata = await this.readJiraMetadata(sourceIssueKey, jiraHeaders, fetcher);
+    let xrayToken: string;
+    try {
+      const response = await fetcher(new URL('/api/v2/authenticate', xrayBase), {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ client_id: this.input.client_id, client_secret: this.input.api_key }),
-        signal: AbortSignal.timeout(30_000),
+        redirect: 'manual', signal: AbortSignal.timeout(30_000),
       });
-      if (!response.ok) return { status: 'failed', test_keys: [], summary: `Xray Cloud authentication failed with HTTP ${response.status}.` };
-      const text = await response.text();
-      if (text.length > 20_000) return { status: 'failed', test_keys: [], summary: 'Xray Cloud authentication returned an oversized response.' };
-      const body: unknown = JSON.parse(text);
-      token = typeof body === 'string' ? body : body && typeof body === 'object' && typeof (body as Record<string, unknown>).token === 'string' ? (body as { token: string }).token : '';
-      if (!token || token.length > 20_000) return { status: 'failed', test_keys: [], summary: 'Xray Cloud authentication response did not contain a valid token.' };
+      if (!response.ok) return { status: 'failed', test_issues: [], summary: `Xray Cloud authentication failed with HTTP ${response.status}.` };
+      const body = await readJson(response);
+      xrayToken = typeof body === 'string' ? body : typeof asRecord(body)?.token === 'string' ? asRecord(body)!.token as string : '';
+      if (!xrayToken || xrayToken.length > 20_000) return { status: 'failed', test_issues: [], summary: 'Xray Cloud authentication response did not contain a valid token.' };
     } catch {
-      return { status: 'failed', test_keys: [], summary: 'Xray Cloud authentication could not be completed.' };
+      return { status: 'failed', test_issues: [], summary: 'Xray Cloud authentication could not be completed.' };
     }
 
-    try {
-      const form = new FormData();
-      form.append('file', new Blob([Uint8Array.from(zipXrayFeatures(features))], { type: 'application/zip' }), 'umb-qa-features.zip');
-      const endpoint = new URL('/api/v2/import/feature', base);
-      endpoint.searchParams.set('projectKey', projectKey);
-      // Xray's feature importer associates each scenario with its @REQ_ tag and
-      // updates a repeat import with the same stable feature/scenario identity.
-      const response = await fetcher(endpoint, {
-        method: 'POST', headers: { authorization: `Bearer ${token}` }, body: form,
-        signal: AbortSignal.timeout(60_000),
-      });
-      const text = await response.text();
-      if (text.length > 1_000_000) return { status: response.ok ? 'ambiguous' : 'failed', test_keys: [], summary: 'Xray Cloud returned an oversized feature import response.' };
-      if (!response.ok) return { status: response.status === 401 || response.status === 403 ? 'failed' : 'ambiguous', test_keys: [], summary: `Xray Cloud feature import returned HTTP ${response.status}; the result will not be replayed automatically.` };
-      let payload: unknown;
-      try { payload = text ? JSON.parse(text) : undefined; } catch { payload = text; }
-      const keys = issueKeys(payload).filter(key => key !== sourceIssueKey);
-      if (keys.length !== features.length) return { status: 'ambiguous', test_keys: keys, summary: 'Xray accepted the import, but its response did not prove that one Test was created or updated for every scenario.' };
-      return { status: 'completed', test_keys: keys, summary: `Xray imported ${features.length} Cucumber scenario Test(s) into project ${projectKey}.` };
-    } catch {
-      return { status: 'ambiguous', test_keys: [], summary: 'Xray feature import outcome is unknown; the request will not be replayed automatically.' };
+    const created: XrayTestIssue[] = [];
+    const followUpFailures = [...metadata.warnings];
+    for (const scenario of scenarios) {
+      let testKey: string | undefined;
+      try {
+        const fields: Record<string, unknown> = { summary: scenario.summary, project: { key: projectKey } };
+        const response = await fetcher(new URL('/api/v2/graphql', xrayBase), {
+          method: 'POST',
+          headers: { authorization: `Bearer ${xrayToken}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ query: graphQlMutation, variables: { gherkin: scenario.feature, jira: { fields } } }),
+          redirect: 'manual', signal: AbortSignal.timeout(60_000),
+        });
+        const payload = await readJson(response);
+        testKey = createIssueKey(payload);
+        if (!response.ok || !testKey) {
+          const status = created.length === 0 && (response.status === 400 || response.status === 401 || response.status === 403) ? 'failed' : 'ambiguous';
+          return {
+            status,
+            test_issues: created,
+            summary: status === 'failed'
+              ? `Xray GraphQL Test creation failed with HTTP ${response.status}; no Test was confirmed.`
+              : `Xray GraphQL Test creation outcome is unknown for scenario ${scenario.scenario_id}; this selection will not be replayed automatically. ${created.length} Test(s) were confirmed.`,
+          };
+        }
+      } catch {
+        return {
+          status: 'ambiguous', test_issues: created,
+          summary: `Xray GraphQL Test creation outcome is unknown for scenario ${scenario.scenario_id}; this selection will not be replayed automatically. ${created.length} Test(s) were confirmed.`,
+        };
+      }
+
+      created.push({ scenario_id: scenario.scenario_id, issue_key: testKey });
+      if (metadata.teamField || metadata.sprintField) {
+        const fields: Record<string, unknown> = {};
+        if (metadata.teamField && metadata.teamValueAvailable) fields[metadata.teamField] = metadata.teamValue ?? null;
+        if (metadata.sprintField) fields[metadata.sprintField] = null;
+        if (Object.keys(fields).length) {
+          try {
+            const response = await fetcher(jiraApiUrl(this.jiraEndpoint.href, `issue/${encodeURIComponent(testKey)}`), {
+              method: 'PUT', headers: jiraHeaders, body: JSON.stringify({ fields }),
+              redirect: 'manual', signal: AbortSignal.timeout(30_000),
+            });
+            if (!response.ok) followUpFailures.push(`Team/Sprint update failed for ${testKey} (HTTP ${response.status})`);
+          } catch {
+            followUpFailures.push(`Team/Sprint update outcome is unknown for ${testKey}`);
+          }
+        }
+      }
+      try {
+        const response = await fetcher(jiraApiUrl(this.jiraEndpoint.href, 'issueLink'), {
+          method: 'POST', headers: jiraHeaders,
+          body: JSON.stringify({ inwardIssue: { key: sourceIssueKey }, outwardIssue: { key: testKey }, type: { id: '11000' } }),
+          redirect: 'manual', signal: AbortSignal.timeout(30_000),
+        });
+        if (!response.ok) followUpFailures.push(`"is tested by" link failed for ${testKey} (HTTP ${response.status})`);
+      } catch {
+        followUpFailures.push(`"is tested by" link outcome is unknown for ${testKey}`);
+      }
     }
+
+    const summary = `Created ${created.length} Cucumber Test(s) in project ${projectKey}.${followUpFailures.length ? ` Follow-up issues: ${followUpFailures.join('; ')}.` : ' Team was copied, Sprint was cleared, and the source issue was linked as "is tested by".'}`;
+    return { status: 'completed', test_issues: created, summary: boundedSummary(summary) };
+  }
+
+  private async readJiraMetadata(sourceIssueKey: string, headers: Record<string, string>, fetcher: typeof fetch): Promise<JiraMetadata> {
+    const result: JiraMetadata = { teamValueAvailable: false, warnings: [] };
+    try {
+      const response = await fetcher(jiraApiUrl(this.jiraEndpoint.href, 'field'), {
+        method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error('field lookup failed');
+      const fields = await readJson(response);
+      if (!Array.isArray(fields)) throw new Error('field lookup invalid');
+      const matching = (name: string): string | undefined => {
+        const matches = fields.map(asRecord).filter((field): field is Record<string, unknown> => Boolean(field)
+          && typeof field!.id === 'string' && typeof field!.name === 'string' && (field!.name as string).toLowerCase() === name.toLowerCase());
+        return matches.length === 1 ? matches[0]!.id as string : undefined;
+      };
+      result.teamField = matching('Team');
+      result.sprintField = matching('Sprint');
+      if (!result.teamField) result.warnings.push('Team could not be copied because Jira did not expose one unique Team field');
+      if (!result.sprintField) result.warnings.push('Sprint could not be cleared because Jira did not expose one unique Sprint field');
+    } catch {
+      result.warnings.push('Team and Sprint fields could not be resolved from Jira');
+      return result;
+    }
+    if (result.teamField) {
+      try {
+        const response = await fetcher(jiraApiUrl(this.jiraEndpoint.href, `issue/${encodeURIComponent(sourceIssueKey)}`, { fields: result.teamField }), {
+          method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(30_000),
+        });
+        if (!response.ok) throw new Error('source issue lookup failed');
+        const issue = asRecord(await readJson(response));
+        const fields = asRecord(issue?.fields);
+        if (!fields || !(result.teamField in fields)) throw new Error('Team value unavailable');
+        result.teamValue = fields[result.teamField];
+        result.teamValueAvailable = true;
+      } catch {
+        result.warnings.push('Team could not be copied from the source Jira issue');
+      }
+    }
+    return result;
   }
 }
