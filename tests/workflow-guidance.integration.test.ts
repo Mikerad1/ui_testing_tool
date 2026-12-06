@@ -20,6 +20,7 @@ import type { Config } from '../src/config/config.js';
 async function listen(server: Server) { server.listen(0, '127.0.0.1'); await once(server, 'listening'); return (server.address() as any).port as number; }
 async function close(server: Server) { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
 
+const operatorNoteSentinel='OPERATOR_NOTE_MUST_NOT_REACH_AGENT_OR_RUNTIME';
 const initialFlow = `schema_version: 1
 kind: workflow
 id: payment-flow
@@ -30,6 +31,7 @@ preconditions:
     target: {by: test_id, value: pay}
 steps:
   - id: pay
+    notes: ${operatorNoteSentinel}
     action: click
     target: {by: test_id, value: pay}
   - id: wait-for-confirmation
@@ -144,7 +146,7 @@ test('workflow guidance is read-only, drafts stay private, and an MCP refresh ap
     assert.equal(candidate.workflow_id, 'payment-flow'); assert.equal(candidate.step_id, 'pay');
     assert.equal(candidate.next_action.action, 'click'); assert.equal(candidate.next_action.target.locator_by, 'test_id');
     assert.deepEqual(candidate.blocking_prerequisite.workflow_preconditions.map((item: any) => item.condition), ['visible']);
-    assert(!JSON.stringify(guidance).includes(draftSentinel));
+    assert(!JSON.stringify(guidance).includes(draftSentinel)); assert(!JSON.stringify(guidance).includes(operatorNoteSentinel),'human notes are not exposed as agent workflow guidance');
     const draftLookup = await call('workflow_guidance', { workflow_id: 'draft-only' });
     assert.deepEqual(draftLookup.structuredContent.data.candidates, []);
     assert.equal(Number((store.db.prepare('SELECT count(*) count FROM runs').get() as any).count), beforeRuns, 'guidance must not create a run or mutate memory');
@@ -187,7 +189,7 @@ test('workflow guidance is read-only, drafts stay private, and an MCP refresh ap
     assert.equal(data.status, 'passed', JSON.stringify(data));
     assert.deepEqual(data.step_attempts.filter((step: any) => !step.stepId.startsWith('__')).map((step: any) => step.stepId), ['pay', 'wait-for-confirmation', 'assert-payment', 'refreshed-check']);
     assert.equal(payments, 1, 'a successfully completed payment must never be replayed by refresh');
-    assert.equal(data.actions.filter((action: any) => action.action === 'click').length, 1);
+    assert.equal(data.actions.filter((action: any) => action.action === 'click').length, 1); assert(!JSON.stringify(data.actions).includes(operatorNoteSentinel),'human notes are not executable/action telemetry');
     const applied = await call('workflow_guidance', { run_id: runId });
     assert.deepEqual(applied.structuredContent.data.run_revision.last_refresh, { status: 'applied', checkpoint_step_id: 'assert-payment' });
     assert.equal(applied.structuredContent.data.candidates[0].step_id, 'refreshed-check');

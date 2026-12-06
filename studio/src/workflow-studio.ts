@@ -8,6 +8,7 @@ import { QaConfigurationComponent } from './qa-configuration';
 import { CoordinationConfigurationComponent } from './coordination-configuration';
 import { InstanceConfigurationComponent } from './instance-configuration';
 import { ScreenDiscoveryComponent } from './screen-discovery';
+import { FlowRecordingComponent } from './flow-recording';
 import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
@@ -17,7 +18,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent],
+  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -31,6 +32,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
         </div>
       </header>
 
+      <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
       <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
       <details class="runtime-drawer"><summary>Runtime configuration <span>Effective values · pending apply points</span></summary><umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration></details>
       <details class="runtime-drawer"><summary>QA &amp; coordination <span>Project-scoped providers · resource rules</span></summary><umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration><umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration></details>
@@ -331,6 +333,10 @@ export class WorkflowStudioComponent implements OnChanges {
   async reload(): Promise<void> { if (this.dirty() && !confirm('Discard your unsaved diagram changes and reload the project?')) return; await this.load(); }
   private mutate(update: (doc: WorkflowDoc) => void): void { const old = this.doc(); if (!old) return; const next = structuredClone(old); update(next); this.doc.set(next); this.dirty.set(true); this.reflowMissingPoints(next); }
   private reflowMissingPoints(doc: WorkflowDoc): void { const layout = { ...this.points() }; const automatic = readLayout('__no_saved_layout__', `__${Date.now()}__`, doc); for (const step of doc.steps) if (!layout[step.id]) layout[step.id] = automatic[step.id] ?? { x: 64 + Object.keys(layout).length * 270, y: 64 }; this.points.set(layout); }
+  onRecordedFlowSaved(event: { snapshot: StudioDraftSnapshot; workflowId: string }): void {
+    this.snapshot.set(event.snapshot); this.validation.set(event.snapshot.validation); this.flowFiles.set(readWorkflowFiles(event.snapshot.files));
+    const recorded=this.flowFiles().find(item=>item.doc.id===event.workflowId); if(recorded){this.openFlow(recorded);this.notice.set('Recorded YAML draft opened in the flow editor. It remains unpublished and has not been run.');}
+  }
   onKnowledgeUpdated(snapshot: StudioDraftSnapshot): void {
     const previous = this.selectedPath(); this.snapshot.set(snapshot); this.validation.set(snapshot.validation); this.flowFiles.set(readWorkflowFiles(snapshot.files));
     if (!this.dirty()) { const selected = this.flowFiles().find(item => item.path === previous) ?? this.flowFiles()[0]; if (selected) this.openFlow(selected); else { this.selectedPath.set(''); this.doc.set(null); } }
