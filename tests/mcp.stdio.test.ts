@@ -30,7 +30,7 @@ test('stdio CLI serves MCP tools over official transport and releases resources 
  const client=new Client({name:'stdio-test',version:'1.0.0'});
  try{
   await client.connect(transport);
-      const listed=await client.listTools();assert.ok(listed.tools.some(tool=>tool.name==='browser_status'));assert.ok(listed.tools.some(tool=>tool.name==='browser_refresh'));assert.ok(listed.tools.some(tool=>tool.name==='browser_set_viewport'));
+      const listed=await client.listTools();assert.ok(listed.tools.some(tool=>tool.name==='browser_status'));assert.ok(listed.tools.some(tool=>tool.name==='browser_refresh'));assert.ok(listed.tools.some(tool=>tool.name==='browser_set_viewport'));assert.ok(listed.tools.some(tool=>tool.name==='browser_diagnostics'));assert.ok(listed.tools.some(tool=>tool.name==='browser_errors'));
       assert.equal(listed.tools.some(tool=>tool.name.startsWith('qa_')),false,'projects without enabled QA retain the legacy tool list');
          const saveTool=listed.tools.find(tool=>tool.name==='memory_save')!,saveSchema=saveTool.inputSchema as any;
          assert.deepEqual(saveSchema.required,['content']);assert.ok(saveSchema.properties.content);assert.ok(saveSchema.properties.title);assert.match(saveTool.description!,/immediately persistent.*available through normal memory retrieval/i);
@@ -50,6 +50,7 @@ test('stdio CLI serves MCP tools over official transport and releases resources 
     const appReady=new Promise<void>(resolve=>app.listen(port,'127.0.0.1',resolve));await appReady;
     const refreshed=await client.callTool({name:'browser_refresh',arguments:{}});assert.equal((refreshed as any).structuredContent.data.application_ready,true);
      const readyStatus=await client.callTool({name:'browser_status',arguments:{}});assert.equal((readyStatus as any).structuredContent.data.application_ready,true);
+    const diagnostics=await client.callTool({name:'browser_diagnostics',arguments:{limit:10}}) as any;assert.equal(diagnostics.structuredContent.ok,true);assert.ok(Array.isArray(diagnostics.structuredContent.data.events));assert.equal(typeof diagnostics.structuredContent.data.truncated,'boolean');const diagnosticsAlias=await client.callTool({name:'browser_errors',arguments:{limit:10}}) as any;assert.equal(diagnosticsAlias.structuredContent.ok,true);
     const resized=await client.callTool({name:'browser_set_viewport',arguments:{width:1024,height:768}});assert.equal((resized as any).structuredContent.ok,true);assert.deepEqual((resized as any).structuredContent.data.viewport,{width:1024,height:768});
     const invalidViewport=await client.callTool({name:'browser_set_viewport',arguments:{width:10001,height:768}});assert.equal(invalidViewport.isError,true);
    await new Promise(resolve=>setTimeout(resolve,20));
