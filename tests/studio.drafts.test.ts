@@ -1,0 +1,235 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { loadConfig } from '../src/config/config.js';
+import { StudioDraftError, StudioDraftManager } from '../src/studio/drafts.js';
+import { serve } from '../src/mcp/server.js';
+import type { Config } from '../src/config/config.js';
+
+const configText = `# Keep this existing YAML formatting.\nversion: 1\nproject:\n  id: demo\n  name: Demo app\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: 7317\n  auth:\n    mode: none\nmemory:\n  database: ./.umb/memory.sqlite\nknowledge:\n  path: ./knowledge\n`;
+const appYaml = `schema_version: 1\nkind: application\nid: demo-app\nname: Demo application\n`;
+
+async function fixture(options: { activateKnowledge?: () => Promise<void> } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-studio-drafts-'));
+  const configPath = path.join(root, 'umb.config.yaml'), knowledgeRoot = path.join(root, 'knowledge');
+  await mkdir(knowledgeRoot, { recursive: true });
+  await writeFile(configPath, configText);
+  await writeFile(path.join(knowledgeRoot, 'app.yaml'), appYaml);
+  const manager = new StudioDraftManager({ projectRoot: root, configPath, knowledgeRoot, ...options });
+  return { root, configPath, knowledgeRoot, manager };
+}
+
+async function save(manager: StudioDraftManager, sourceRevision: string, changes: Array<{ path: string; content: string | null }>, draftRevision: string | null = null) {
+  return manager.save({ base_revision: sourceRevision, draft_revision: draftRevision, changes });
+}
+
+const freePort = async () => {
+  const server = createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const port = (server.address() as { port: number }).port; await new Promise<void>(resolve => server.close(() => resolve())); return port;
+};
+
+ test('drafts preserve untouched legacy YAML, publish a stable disk revision, and activate knowledge once', async () => {
+  const f = await fixture(); let activations = 0;
+  const manager = new StudioDraftManager({ projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot, activateKnowledge: async () => { activations++; } });
+  try {
+    const before = await manager.get(); assert.equal(before.validation.valid, true); assert.equal(before.validation.document_count, 1);
+    const edited = `${appYaml}# reviewed in Studio\n`;
+    const saved = await save(manager, before.source_revision, [{ path: 'knowledge/app.yaml', content: edited }]);
+    assert.equal(saved.validation.valid, true); assert.ok(saved.draft_revision);
+    const published = await manager.publish({ base_revision: before.source_revision, draft_revision: saved.draft_revision });
+    assert.equal(published.published, true); assert.equal(published.config_apply, 'unchanged'); assert.equal(published.knowledge_apply, 'live_current_project_root');
+    assert.match(published.published_revision, /^[a-f0-9]{64}$/); assert.equal(activations, 1);
+    assert.equal(await readFile(f.configPath, 'utf8'), configText, 'untouched config retains its exact formatting and comments');
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'app.yaml'), 'utf8'), edited);
+    const reloaded = await loadConfig(f.configPath, { loadEnv: false }); assert.equal(reloaded.config.project.id, 'demo');
+    const after = await manager.get(); assert.equal(after.draft_revision, null); assert.equal(after.stale, false);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('validation is strict, reports safe relative file/field locations, and never echoes YAML values', async () => {
+  const f = await fixture();
+  try {
+    const initial = await f.manager.get();
+    const invalidConfig = `${configText}\nprivate_key: do-not-return-this-secret\n`;
+    const invalidKnowledge = `${appYaml}\nprivate_value: also-do-not-return-this-secret\n`;
+    const saved = await save(f.manager, initial.source_revision, [
+      { path: 'config', content: invalidConfig }, { path: 'knowledge/app.yaml', content: invalidKnowledge },
+    ]);
+    assert.equal(saved.validation.valid, false);
+    const paths = saved.validation.diagnostics.map((item: { path: string }) => item.path);
+    assert.ok(paths.some((item: string) => item.startsWith('config')));
+    assert.ok(paths.includes('knowledge/app.yaml'));
+    const serialized = JSON.stringify(saved.validation);
+    assert.equal(serialized.includes('do-not-return-this-secret'), false);
+    assert.equal(serialized.includes('also-do-not-return-this-secret'), false);
+    await assert.rejects(() => f.manager.publish({ base_revision: initial.source_revision, draft_revision: saved.draft_revision }), (error: unknown) => error instanceof StudioDraftError && error.status === 422);
+    assert.equal(await readFile(f.configPath, 'utf8'), configText, 'invalid drafts cannot alter canonical files');
+    await f.manager.discard();
+    const referenceError = await save(f.manager, initial.source_revision, [{ path: 'knowledge/app.yaml', content: `${appYaml}start_screen: missing-screen\n` }]);
+    assert.equal(referenceError.validation.valid, false);
+    assert.ok(referenceError.validation.diagnostics.some((item: { path: string; code: string }) => item.path === 'knowledge/app.yaml' && item.code === 'invalid_reference'));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('runtime identity/path changes are bounded and explicitly restart-scoped', async () => {
+  const f = await fixture();
+  try {
+    const initial = await f.manager.get();
+    const moved = configText.replace('path: ./knowledge', 'path: ./next-knowledge');
+    const configDraft = await save(f.manager, initial.source_revision, [{ path: 'config', content: moved }]);
+    assert.equal(configDraft.validation.valid, true);
+    assert.deepEqual(configDraft.validation.effects.map((item: { path: string }) => item.path), ['config.knowledge.path']);
+    assert.equal(configDraft.validation.knowledge_scope, 'currently_configured_root');
+    const changedRootAndDocs = await save(f.manager, initial.source_revision, [
+      { path: 'config', content: moved }, { path: 'knowledge/app.yaml', content: `${appYaml}# changed\n` },
+    ], configDraft.draft_revision);
+    assert.equal(changedRootAndDocs.validation.valid, false);
+    assert.ok(changedRootAndDocs.validation.diagnostics.some((item: { path: string; code: string }) => item.path === 'config.knowledge.path' && item.code === 'restart_required'));
+    await f.manager.discard();
+    const changedDatabase = await save(f.manager, initial.source_revision, [{ path: 'config', content: configText.replace('database: ./.umb/memory.sqlite', 'database: ./.umb/other.sqlite') }]);
+    assert.equal(changedDatabase.validation.valid, false);
+    assert.ok(changedDatabase.validation.diagnostics.some((item: { path: string }) => item.path === 'config.memory.database'));
+    await f.manager.discard();
+    const newIdentity = configText.replace('id: demo', 'id: other').replace('database: ./.umb/memory.sqlite', 'database: ./.umb/other.sqlite');
+    const identityDraft = await save(f.manager, initial.source_revision, [{ path: 'config', content: newIdentity }]);
+    assert.equal(identityDraft.validation.valid, false);
+    assert.ok(identityDraft.validation.diagnostics.some((item: { path: string }) => item.path === 'config.project.id'));
+    assert.ok(identityDraft.validation.diagnostics.some((item: { path: string }) => item.path === 'config.memory.database'));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('source and draft revision conflicts preserve external CLI/Git edits', async () => {
+  const f = await fixture();
+  try {
+    const initial = await f.manager.get();
+    const editedDraft = await save(f.manager, initial.source_revision, [{ path: 'knowledge/app.yaml', content: `${appYaml}# Studio draft\n` }]);
+    await assert.rejects(() => save(f.manager, initial.source_revision, [{ path: 'config', content: `${configText}# another window\n` }]), (error: unknown) => error instanceof StudioDraftError && error.code === 'draft_changed');
+    const external = `${appYaml}# edited externally\n`;
+    await writeFile(path.join(f.knowledgeRoot, 'app.yaml'), external);
+    await assert.rejects(() => f.manager.publish({ base_revision: initial.source_revision, draft_revision: editedDraft.draft_revision }), (error: unknown) => error instanceof StudioDraftError && error.code === 'source_changed');
+    const state = await f.manager.get(); assert.equal(state.stale, true);
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'app.yaml'), 'utf8'), external);
+    await assert.rejects(() => save(f.manager, state.source_revision, [{ path: 'config', content: `${configText}# second window\n` }], editedDraft.draft_revision), (error: unknown) => error instanceof StudioDraftError && error.code === 'source_changed');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('unsafe YAML paths and symlinked canonical knowledge sources are rejected', async t => {
+  const f = await fixture();
+  try {
+    const state = await f.manager.get();
+    await assert.rejects(() => save(f.manager, state.source_revision, [{ path: 'knowledge/../../outside.yaml', content: appYaml }]), (error: unknown) => error instanceof StudioDraftError && error.code === 'invalid_path');
+    const external = path.join(f.root, 'outside.yaml'); await writeFile(external, appYaml);
+    await rm(path.join(f.knowledgeRoot, 'app.yaml'));
+    try { await symlink(external, path.join(f.knowledgeRoot, 'app.yaml')); }
+    catch { t.skip('symlink creation is unavailable in this environment'); return; }
+    await assert.rejects(() => f.manager.get(), (error: unknown) => error instanceof StudioDraftError && error.code === 'unsafe_source');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('a partial multi-file write failure restores earlier files and keeps the draft', async () => {
+  const f = await fixture();
+  try {
+    const before = await f.manager.get();
+    const changedConfig = `${configText}# pending config\n`, changedKnowledge = `${appYaml}# pending knowledge\n`;
+    const managerWithActivation = new StudioDraftManager({ projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot, activateKnowledge: async () => {} });
+    const draft = await save(managerWithActivation, before.source_revision, [{ path: 'config', content: changedConfig }, { path: 'knowledge/app.yaml', content: changedKnowledge }]);
+    const manager = managerWithActivation as any, replace = manager.replaceTarget.bind(manager); let writes = 0;
+    manager.replaceTarget = async (...args: unknown[]) => { if (++writes === 2) throw new Error('simulated disk failure'); return replace(...args); };
+    await assert.rejects(() => managerWithActivation.publish({ base_revision: before.source_revision, draft_revision: draft.draft_revision }), (error: unknown) => error instanceof StudioDraftError && error.code === 'publish_failed');
+    assert.equal(await readFile(f.configPath, 'utf8'), configText);
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'app.yaml'), 'utf8'), appYaml);
+    const after = await f.manager.get(); assert.equal(after.source_revision, before.source_revision); assert.ok(after.draft_revision);
+    assert.equal(await readFile(path.join(f.root, '.umb', 'studio-drafts', 'transaction.json')).then(() => true, () => false), false);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('knowledge activation failure rolls disk back and re-applies the previous tree', async () => {
+  const f = await fixture(); let calls = 0;
+  const manager = new StudioDraftManager({ projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot, activateKnowledge: async () => { if (++calls === 1) throw new Error('activation failed'); } });
+  try {
+    const before = await manager.get(), changed = `${appYaml}# pending\n`;
+    const draft = await save(manager, before.source_revision, [{ path: 'knowledge/app.yaml', content: changed }]);
+    await assert.rejects(() => manager.publish({ base_revision: before.source_revision, draft_revision: draft.draft_revision }), (error: unknown) => error instanceof StudioDraftError && error.code === 'publish_failed');
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'app.yaml'), 'utf8'), appYaml);
+    assert.equal(calls, 2);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('startup recovery restores an interrupted publish and malformed journals fail closed', async () => {
+  const f = await fixture();
+  try {
+    const tx = randomUUID(), target = f.configPath, backup = `${target}.${tx}.bak`;
+    const changed = `${configText}# applied but not committed\n`;
+    const oldHash = createHash('sha256').update(configText).digest('hex'), newHash = createHash('sha256').update(changed).digest('hex'), mode = (await lstat(target)).mode & 0o777;
+    await mkdir(path.join(f.root, '.umb', 'studio-drafts'), { recursive: true });
+    await writeFile(backup, configText, { mode: 0o600 }); await writeFile(target, changed);
+    await writeFile(path.join(f.root, '.umb', 'studio-drafts', 'transaction.json'), JSON.stringify({
+      schema_version: 1, transaction_id: tx, project_root_realpath: await realpath(f.root),
+      config_target: 'umb.config.yaml', knowledge_root: 'knowledge', changes: [{ path: 'config', existed: true, old_hash: oldHash, new_hash: newHash, old_mode: mode, new_mode: mode }],
+    }), { mode: 0o600 });
+    const recovered = new StudioDraftManager({ projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot });
+    assert.equal(await recovered.recoverBeforeStartup(), true);
+    assert.equal(await readFile(target, 'utf8'), configText);
+    assert.equal(await readFile(path.join(f.root, '.umb', 'studio-drafts', 'transaction.json')).then(() => true, () => false), false);
+    assert.equal(await new StudioDraftManager({ projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot }).recoverBeforeStartup(), false);
+    await writeFile(path.join(f.root, '.umb', 'studio-drafts', 'transaction.json'), JSON.stringify({ schema_version: 1, transaction_id: tx, changes: [{ path: '../../outside', existed: true }] }));
+    await assert.rejects(() => new StudioDraftManager({ projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot }).recoverBeforeStartup(), (error: unknown) => error instanceof StudioDraftError && error.code === 'recovery_required');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('CLI restores an interrupted config before it can start with pending settings', async () => {
+  const f = await fixture();
+  try {
+    const tx = randomUUID(), target = f.configPath, backup = `${target}.${tx}.bak`;
+    const pending = configText.replace('name: Demo app', 'name: Uncommitted settings');
+    const oldHash = createHash('sha256').update(configText).digest('hex'), newHash = createHash('sha256').update(pending).digest('hex'), mode = (await lstat(target)).mode & 0o777;
+    await mkdir(path.join(f.root, '.umb', 'studio-drafts'), { recursive: true });
+    await writeFile(backup, configText, { mode: 0o600 }); await writeFile(target, pending);
+    await writeFile(path.join(f.root, '.umb', 'studio-drafts', 'transaction.json'), JSON.stringify({
+      schema_version: 1, transaction_id: tx, project_root_realpath: await realpath(f.root),
+      config_target: 'umb.config.yaml', knowledge_root: 'knowledge', changes: [{ path: 'config', existed: true, old_hash: oldHash, new_hash: newHash, old_mode: mode, new_mode: mode }],
+    }), { mode: 0o600 });
+    const result = spawnSync(process.execPath, ['--import', 'tsx/esm', path.resolve('src/cli/index.ts'), 'knowledge', 'reload', '--config', f.configPath], { cwd: process.cwd(), encoding: 'utf8', timeout: 30000 });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /rolled back an interrupted YAML publication.*Rerun this command/s);
+    assert.equal(await readFile(target, 'utf8'), configText, 'the CLI exits after recovery, so pending settings are not consumed');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('authenticated Studio draft API is project scoped and publishes only explicit YAML revisions', async () => {
+  const f = await fixture(); const studioRoot = path.join(f.root, 'studio'); await mkdir(studioRoot); await writeFile(path.join(studioRoot, 'index.html'), '<html>studio</html>');
+  const port = await freePort(), origin = `http://127.0.0.1:${port}`, operatorCode = 'test-operator-code';
+  const config = {
+    project: { id: 'demo', name: 'Demo app', base_url: 'http://127.0.0.1:3000' },
+    server: { host: '127.0.0.1', port, auth: { mode: 'none' } }, browser: { allowed_origins: [] },
+    memory: { database: './.umb/memory.sqlite' }, knowledge: { path: './knowledge' },
+  } as unknown as Config;
+  const project = { config, store: {} as any, projectRoot: f.root, configPath: f.configPath, knowledgeRoot: f.knowledgeRoot, createBrowser: () => ({} as any) };
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    stop = await serve(config, project.store, {} as any, { projects: [project], studioRoot, studioOperatorCode: operatorCode });
+    assert.equal((await fetch(`${origin}/studio/api/draft`)).status, 401);
+    const login = await fetch(`${origin}/studio/api/session`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ operator_code: operatorCode }) });
+    assert.equal(login.status, 200); const cookie = (login.headers.get('set-cookie') ?? '').split(';', 1)[0]!;
+    const selected = await fetch(`${origin}/studio/api/project`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'demo' }) }); assert.equal(selected.status, 200);
+    const status = await (await fetch(`${origin}/studio/api/draft/status`, { headers: { cookie } })).json() as any;
+    assert.equal(Object.hasOwn(status, 'files'), false, 'the summary endpoint does not send YAML values to the UI');
+    const snapshot = await (await fetch(`${origin}/studio/api/draft`, { headers: { cookie } })).json() as any;
+    assert.equal(snapshot.validation.valid, true); assert.equal(snapshot.files.length, 2);
+    const changed = `${configText}# saved through authenticated Studio\n`;
+    const savedResponse = await fetch(`${origin}/studio/api/draft`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ base_revision: snapshot.source_revision, draft_revision: null, changes: [{ path: 'config', content: changed }] }) });
+    assert.equal(savedResponse.status, 200); const saved = await savedResponse.json() as any;
+    const crossOrigin = await fetch(`${origin}/studio/api/draft/publish`, { method: 'POST', headers: { origin: 'http://evil.invalid', cookie, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(crossOrigin.status, 403);
+    const publish = await fetch(`${origin}/studio/api/draft/publish`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ base_revision: snapshot.source_revision, draft_revision: saved.draft_revision }) });
+    assert.equal(publish.status, 200); const result = await publish.json() as any;
+    assert.equal(result.config_apply, 'restart_required'); assert.equal(result.knowledge_apply, 'unchanged');
+    assert.equal(await readFile(f.configPath, 'utf8'), changed);
+  } finally { await stop?.(); await rm(f.root, { recursive: true, force: true }); }
+});

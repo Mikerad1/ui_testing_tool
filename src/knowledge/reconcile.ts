@@ -211,19 +211,37 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
 export async function validateKnowledge(root: string): Promise<number> {
   let all: string[] = [];
   try { all = await walk(root); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const contents:Array<{path:string;content:string}>=[];
+  for(const file of all){if(!(await lstat(file)).isFile())continue;contents.push({path:toPosixRelative(root,file),content:await readFile(file,'utf8')});}
+  return validateKnowledgeContents(contents);
+}
+
+export class KnowledgeContentValidationError extends Error {
+  constructor(readonly sourcePath: string, readonly code: string) { super('Knowledge document failed validation safely'); }
+}
+
+/** Validate a complete virtual knowledge tree without writing it to disk. */
+export async function validateKnowledgeContents(contents:Array<{path:string;content:string}>):Promise<number>{
+  if(contents.length>4096)throw new Error('Knowledge tree has too many YAML documents');
   const docs: Doc[] = [];
-  for (const file of all) {
-    if (!(await lstat(file)).isFile()) continue;
-    const text = await readFile(file, 'utf8');
-    if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new Error(`YAML too large: ${file}`);
-    const raw = parse(text, { uniqueKeys: true });
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !schemas[(raw as any).kind]) throw new Error(`Invalid or unsupported document kind in ${file}`);
-    docs.push({ file, doc: schemas[(raw as any).kind]!.parse(raw), hash: createHash('sha256').update(text).digest('hex') });
+  for (const entry of contents) {
+    const {path:sourcePath,content:text}=entry;
+    if(!sourcePath||path.isAbsolute(sourcePath)||sourcePath.includes('\\')||sourcePath.split('/').some(segment=>!segment||segment==='.'||segment==='..'))throw new KnowledgeContentValidationError('knowledge','invalid_path');
+    if(!/\.ya?ml$/i.test(sourcePath))throw new KnowledgeContentValidationError(sourcePath,'invalid_extension');
+    if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new KnowledgeContentValidationError(sourcePath,'file_too_large');
+    let raw: unknown;
+    try { raw = parse(text, { uniqueKeys: true }); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_yaml'); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !schemas[(raw as any).kind]) throw new KnowledgeContentValidationError(sourcePath,'unsupported_document');
+    let doc: any;
+    try { doc = schemas[(raw as any).kind]!.parse(raw); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_document'); }
+    docs.push({ file:sourcePath, doc, hash: createHash('sha256').update(text).digest('hex') });
   }
+  const duplicatePath=contents.find((entry,index)=>contents.findIndex(other=>other.path===entry.path)!==index);
+  if(duplicatePath)throw new KnowledgeContentValidationError(duplicatePath.path,'duplicate_path');
   const byKey = new Map<string, Doc>();
   for (const entry of docs) {
     const key = `${entry.doc.kind}:${entry.doc.id}`;
-    if (byKey.has(key)) throw new Error(`Duplicate knowledge id ${key}`);
+    if (byKey.has(key)) throw new KnowledgeContentValidationError(entry.file,'duplicate_id');
     byKey.set(key, entry);
   }
   const ref = (value: string, kind: string) => {
@@ -235,6 +253,7 @@ export async function validateKnowledge(root: string): Promise<number> {
   for (const entry of docs) {
     const doc = entry.doc;
     const key = `${doc.kind}:${doc.id}`;
+    try {
     if (doc.kind === 'screen') {
       for (const action of doc.actions ?? []) {
         if (!(doc.elements ?? []).some((element: any) => element.id === action.element)) throw new Error(`Unknown local element ${action.element} in ${key}`);
@@ -258,6 +277,7 @@ export async function validateKnowledge(root: string): Promise<number> {
       for (const step of doc.steps) checkTarget(step.target);
     }
     if (doc.kind === 'navigation_rules') for (const rule of doc.rules) { ref(rule.from, 'screen'); ref(rule.to, 'screen'); }
+    } catch (error) { if (error instanceof KnowledgeContentValidationError) throw error; throw new KnowledgeContentValidationError(entry.file,'invalid_reference'); }
   }
   return docs.length;
 }
