@@ -599,7 +599,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 const prior=capture.screens.get(screen.id);
                 if(prior){const controls=new Map(prior.controls.map(item=>[item.id,item]));for(const item of screen.controls)controls.set(item.id,item);screen.controls=[...controls.values()].sort((a,b)=>a.label.localeCompare(b.label)||a.id.localeCompare(b.id));screen.partial=prior.partial||screen.partial;screen.skipped=Math.max(prior.skipped,screen.skipped);screen.unsupported=Math.max(prior.unsupported,screen.unsupported);screen.name=prior.name;}
                 capture.screens.set(screen.id,screen);capture.lastRevision=controller.revision;capture.notice=undefined;
-              }catch{capture.lastRevision=controller.revision;capture.notice='The page changed during the read-only scan. Navigate to a stable screen and scan again.';}
+              }catch{capture.notice='The page changed during the read-only scan. Navigate to a stable screen and scan again.';}
             }
           }
           const byKey=studioDiscoveryCandidates.get(auth)??new Map<string,StudioDiscoveryCandidate>();studioDiscoveryCandidates.set(auth,byKey);
