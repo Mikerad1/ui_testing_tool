@@ -145,7 +145,8 @@ All tools return machine-readable result objects with `{ ok, project_id, session
 | --- | --- | --- |
 | `browser_status` | `{}` | Active tab, URL, title, load state, session, tabs, pending dialogs, last error. |
 | `browser_navigate` | `{url, wait_until?, timeout_ms?}` | Final URL, title, revision, optional snapshot. |
-| `browser_snapshot` | `{mode?: interactive|compact|full, depth?, scope?}` | Accessibility text plus ephemeral element references. |
+| `browser_snapshot` | `{mode?: compact|detailed|raw, depth?, interactive_only?, types?, parent_id?, text?, visible_only?, max_elements?, cursor?}` | Structured page and element data with stable session-scoped `umbId` values, filter and pagination metadata. |
+| `browser_element_details` | `{umb_id}` | Current detailed data for one snapshot element; detached or replaced IDs fail explicitly. |
 | `browser_find` | `{text?, role?, name?, selector?}` | Matching elements with evidence and ref. |
 | `browser_click` | `{target, expected_revision?}` | Click outcome and updated state. |
 | `browser_fill` | `{target, value}` | Field confirmation, redacted if secret. |
