@@ -49,6 +49,8 @@ export const KNOWLEDGE_FORM_COVERAGE = [
   'role.schema_version', 'role.kind', 'role.id', 'role.name', 'role.permissions[]',
   'screen.schema_version', 'screen.kind', 'screen.id', 'screen.name', 'screen.route', 'screen.landmarks[].locator',
   'screen.elements[].id', 'screen.elements[].description', 'screen.elements[].locator', 'screen.elements[].fallback_locators[]',
+  'screen.elements[].state.visible', 'screen.elements[].state.enabled', 'screen.elements[].options[].id', 'screen.elements[].options[].label',
+  'screen.elements[].options[].value', 'screen.elements[].options[].locator', 'screen.elements[].options[].selected', 'screen.elements[].options[].disabled',
   'screen.actions[].id', 'screen.actions[].element', 'screen.actions[].effect.navigates_to',
   'navigation_rules.schema_version', 'navigation_rules.kind', 'navigation_rules.id', 'navigation_rules.name',
   'navigation_rules.rules[].id', 'navigation_rules.rules[].from', 'navigation_rules.rules[].to',

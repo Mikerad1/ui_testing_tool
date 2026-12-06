@@ -52,7 +52,7 @@ function schemaPaths(schema: unknown, prefix: string): string[] {
 }
 
 const JSON_CONTROL_PATHS = [
-  'screen.landmarks[].locator', 'screen.elements[].locator', 'screen.elements[].fallback_locators[]',
+  'screen.landmarks[].locator', 'screen.elements[].locator', 'screen.elements[].fallback_locators[]', 'screen.elements[].options[].locator',
   'navigation_rules.rules[].via.target', 'navigation_rules.rules[].preconditions[]',
   'workflow.preconditions[]', 'workflow.steps[].target', 'workflow.steps[].inputs.*',
 ];
