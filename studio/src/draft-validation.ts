@@ -15,6 +15,7 @@ export type StudioDraftSnapshot = {
   knowledge_apply: 'pending_publish' | 'unchanged';
 };
 export type StudioDraftStatus = Omit<StudioDraftSnapshot, 'files' | 'deletions'>;
+export type StudioWorkflowRun = { run_id: string; status: 'running' | 'failed' | 'interrupted'; workflow_id: string | null; step_id?: string; action?: string; error_code?: string; pinned_revision?: string };
 
 @Injectable({ providedIn: 'root' })
 export class StudioDraftApi {
@@ -28,6 +29,13 @@ export class StudioDraftApi {
     const response = await fetch('/studio/api/draft/status', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
     if (!response.ok) throw new Error(response.status === 503 ? 'Drafts are unavailable for this project.' : 'Could not load project YAML status.');
     return await response.json() as StudioDraftStatus;
+  }
+
+  async getWorkflowRuns(): Promise<StudioWorkflowRun[]> {
+    const response = await fetch('/studio/api/workflow-runs', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error('Could not load blocked workflow runs.');
+    const result = await response.json() as { runs?: StudioWorkflowRun[] };
+    return Array.isArray(result.runs) ? result.runs.slice(0, 12) : [];
   }
 
   async save(input: { base_revision: string; draft_revision: string | null; changes: Array<{ path: string; content: string | null }> }): Promise<StudioDraftSaveResult> {

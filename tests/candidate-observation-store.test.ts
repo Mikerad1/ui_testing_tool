@@ -33,7 +33,7 @@ test('v13 candidate ledger is scoped, append-only by identity, and exact retries
   let store:Store|undefined,other:Store|undefined,otherProject:Store|undefined;
   try{
     store=await Store.open(filename,'ledger-project','local');
-     assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as {version:number}).version,20);
+     assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as {version:number}).version,21);
     assert.equal('appendCandidateObservation' in store,false,'raw candidate writes are not exposed on Store');
     const original=observation(),inserted=appendObservation(store,filename,original),replayed=appendObservation(store,filename,{...original,created_at:'2026-01-01T00:00:00.000Z'});
     assert.equal(inserted.id,replayed.id);
@@ -135,6 +135,6 @@ test('v13 migration failure is atomic and can be retried',async()=>{
     }finally{inspect.close();}
     const retry=new Database(filename);retry.exec('DROP TRIGGER fail_v13');retry.close();
     store=await Store.open(filename,'migration-project');
-      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as {version:number}).version,20);
+      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as {version:number}).version,21);
   }finally{store?.close();await rm(dir,{recursive:true,force:true});}
 });

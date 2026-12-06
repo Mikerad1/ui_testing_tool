@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 /** Remove the QA-03 namespace when a migration fixture simulates a pre-v19 database. */
 export function resetQaPersistenceSchemaForLegacyFixture(database: Database.Database): void {
   database.exec(`
+    DROP TABLE IF EXISTS workflow_run_state;
     DROP TABLE IF EXISTS qa_execution_reconciliations;
     DROP TABLE IF EXISTS qa_execution_results;
     DROP TABLE IF EXISTS qa_execution_attempts;
@@ -18,5 +19,5 @@ export function resetQaPersistenceSchemaForLegacyFixture(database: Database.Data
     DROP TABLE IF EXISTS qa_run_sources;
     DROP TABLE IF EXISTS qa_runs;
   `);
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20)').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21)').run();
 }

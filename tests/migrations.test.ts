@@ -108,9 +108,9 @@ test('populated v1 database upgrades without losing graph or YAML source data', 
     assert.equal((store.get('v1-screen') as any).content_hash, 'screen-hash');
     assert.equal((store.listEdges() as any[]).find(e => e.id === 'v1-edge').relation_type, 'HAS_SCREEN');
     assert.equal((store.db.prepare('SELECT hash FROM yaml_sources WHERE path=?').get('screens/home.yaml') as any).hash, 'source-hash');
-      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version, 20);
+      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version, 21);
     assert.deepEqual(store.db.pragma('foreign_key_check'), []);
-      const backupName=(await readdir(dir)).find(name=>name.startsWith('memory.sqlite.pre-v20-')&&name.endsWith('.sqlite'));
+      const backupName=(await readdir(dir)).find(name=>name.startsWith('memory.sqlite.pre-v21-')&&name.endsWith('.sqlite'));
     assert(backupName,'legacy migration creates a pre-upgrade backup');
     const backup=new Database(path.join(dir,backupName),{readonly:true,fileMustExist:true});
     try{
@@ -135,7 +135,7 @@ test('populated v3 database upgrades preserving runs, evidence, ownership and ed
     assert.equal((store.listEdges() as any[]).find(e => e.id === 'v3-edge').relation_type, 'HAS_SCREEN');
     assert.equal((store.readEvidence('v3-screen', 'v3-run') as any[])[0].id, 'v3-evidence');
     assert.equal((store.db.prepare('SELECT hash FROM yaml_ownership WHERE entity_id=?').get('v3-screen') as any).hash, 'v3-source-hash');
-      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version, 20);
+      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version, 21);
     assert.deepEqual(store.db.pragma('foreign_key_check'), []);
   } finally {
     store?.close();
@@ -213,7 +213,7 @@ test('v12 backfill and fingerprint tables migrate atomically behind a validated 
     }finally{failed.close();}
     const retry=new Database(filename);retry.exec('DROP TRIGGER fail_v12');retry.close();
     store=await Store.open(filename,'v12-project');
-      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version,20);
+      assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as any).version,21);
     assert.deepEqual(store.db.pragma('foreign_key_check'),[]);
   }finally{store?.close();await rm(dir,{recursive:true,force:true});}
 });
