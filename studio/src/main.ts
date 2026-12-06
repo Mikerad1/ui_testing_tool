@@ -1,6 +1,7 @@
 import { Component, ChangeDetectionStrategy, signal } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Button } from '@ui-sdk/angular/button';
+import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftStatus } from './draft-validation';
 
 type Project = { project_id: string; name: string };
 type StudioSession = { authenticated: boolean; selected_project_id: string | null; projects: Project[] };
@@ -8,7 +9,7 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
 @Component({
   selector: 'umb-root',
   standalone: true,
-  imports: [Button],
+  imports: [Button, DraftValidationSummaryComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main class="shell">
@@ -45,6 +46,7 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
           <div class="workspace-kicker"><span class="project-id">{{selectedProject()?.project_id}}</span><span class="status"><i></i> PROJECT CONNECTED</span></div>
           <h1 id="workspace-title">Good work starts<br>with a clear flow.</h1>
           <p class="intro">This workspace is ready. Visual flow editing is the next step.</p>
+          <umb-draft-validation-summary [loading]="draftLoading()" [error]="draftError()" [validation]="draft()?.validation ?? null" [sourceRevision]="draft()?.source_revision ?? ''" [draftRevision]="draft()?.draft_revision ?? null" [configApply]="draft()?.config_apply ?? 'unchanged'" [knowledgeApply]="draft()?.knowledge_apply ?? 'unchanged'" [stale]="draft()?.stale ?? false"></umb-draft-validation-summary>
           <div class="empty-state"><svg class="empty-icon" aria-hidden="true" viewBox="0 0 40 40"><rect x="4" y="7" width="11" height="9" rx="2"/><rect x="25" y="24" width="11" height="9" rx="2"/><path d="M15 11.5h5a5 5 0 0 1 5 5v7.5"/></svg><div><b>Your workflows will live here.</b><p>Draft, validate and publish diagrams without leaving your machine.</p></div><span class="soon">FLOW EDITOR · COMING NEXT</span></div>
           <button class="switch-project" type="button" (click)="switchProject()">Choose another project <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 10h11M10 5l5 5-5 5"/></svg></button>
         </section>
@@ -68,8 +70,11 @@ class StudioApp {
   readonly session = signal<StudioSession | null>(null);
   readonly authenticated = signal(false);
   selectedProject = signal<Project | null>(null);
+  readonly draft = signal<StudioDraftStatus | null>(null);
+  readonly draftLoading = signal(false);
+  readonly draftError = signal('');
 
-  constructor() { void this.refresh(); }
+  constructor(private readonly draftApi: StudioDraftApi) { void this.refresh(); }
   inputValue(event: Event): string { return (event.target as HTMLInputElement).value; }
   async refresh(): Promise<void> {
     try {
@@ -79,6 +84,7 @@ class StudioApp {
       this.session.set(state);
       this.authenticated.set(state.authenticated);
       this.selectedProject.set(state.projects.find(project => project.project_id === state.selected_project_id) ?? null);
+      if (state.selected_project_id) void this.refreshDraft();
     } catch { this.error.set('Could not reach the local UMB server. Check that it is still running.'); }
   }
   async signIn(event: Event): Promise<void> {
@@ -89,6 +95,7 @@ class StudioApp {
       if (!response.ok) throw new Error(response.status === 401 ? 'That code didn’t match. Check your UMB terminal and try again.' : 'Could not start a secure session.');
       const state = await response.json() as StudioSession; this.session.set(state); this.authenticated.set(true);
       this.selectedProject.set(state.projects.find(project => project.project_id === state.selected_project_id) ?? null);
+      if (state.selected_project_id) void this.refreshDraft();
     } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not connect to UMB.'); }
     finally { this.busy.set(false); }
   }
@@ -99,13 +106,21 @@ class StudioApp {
       if (!response.ok) throw new Error('Could not select that project. Refresh Studio and try again.');
       const state = await response.json() as StudioSession; this.session.set(state);
       this.selectedProject.set(state.projects.find(project => project.project_id === state.selected_project_id) ?? null);
+      if (state.selected_project_id) void this.refreshDraft();
     } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not select project.'); }
   }
   async switchProject(): Promise<void> {
     const state = this.session(); if (!state) return;
     this.selectedProject.set(null); this.session.set({ ...state, selected_project_id: null });
+    this.draft.set(null); this.draftError.set('');
     // Session selection is reset by posting a blank ID, which the server treats as deselection.
     await this.selectProject('');
+  }
+  async refreshDraft(): Promise<void> {
+    this.draftLoading.set(true); this.draftError.set('');
+    try { this.draft.set(await this.draftApi.getStatus()); }
+    catch (error) { this.draft.set(null); this.draftError.set(error instanceof Error ? error.message : 'Could not load project YAML status.'); }
+    finally { this.draftLoading.set(false); }
   }
 }
 

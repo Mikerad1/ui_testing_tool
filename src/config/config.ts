@@ -15,6 +15,11 @@ export type Config=Omit<ParsedConfig,'browser'>&{browser:Omit<ParsedConfig['brow
 export type { QaConfig, QaExecutionEnvironment };
 export type InstanceManifest=z.infer<typeof instanceSchema>;
 export type LoadedProject={config:Config;root:string;configPath:string};
+/** Parse and strictly validate an in-memory project config without loading adjacent env files. */
+export function parseConfigYaml(text:string):Config {
+ const data=parse(text,{uniqueKeys:true,version:'1.2'});
+ return schema.parse(data) as Config;
+}
 function decodeDoubleQuoted(value:string){let output='';for(let i=0;i<value.length;i++){const current=value[i]!;if(current==='\\'&&i+1<value.length){const next=value[++i]!;output+=next==='n'?'\n':next==='r'?'\r':next==='"'?'"':next==='\\'?'\\':`\\${next}`;}else output+=current;}return output;}
 function parseEnv(content:string):Record<string,string>{
  const text=content.replace(/^\uFEFF/,'');const result:Record<string,string>={};let index=0;
@@ -26,7 +31,7 @@ function parseEnv(content:string):Record<string,string>{
 }
 /** Load an optional dotenv file next to a config/manifest without replacing host-provided variables. */
 export async function loadEnvFile(filename:string):Promise<void>{const envPath=path.join(path.dirname(path.resolve(filename)),'.env');let content:string;try{content=await readFile(envPath,'utf8');}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}for(const[key,value]of Object.entries(parseEnv(content)))if(process.env[key]===undefined)process.env[key]=value;}
-export async function loadConfig(filename:string,options:{loadEnv?:boolean}={}){const absolute=path.resolve(filename),root=path.dirname(absolute);if(options.loadEnv!==false)await loadEnvFile(absolute);const data=parse(await readFile(absolute,'utf8'),{uniqueKeys:true,version:'1.2'});return{config:schema.parse(data),root};}
+export async function loadConfig(filename:string,options:{loadEnv?:boolean}={}){const absolute=path.resolve(filename),root=path.dirname(absolute);if(options.loadEnv!==false)await loadEnvFile(absolute);return{config:parseConfigYaml(await readFile(absolute,'utf8')),root};}
 export function permittedQaExecutionEnvironment(config: Pick<Config,'qa'>, environmentId: string): QaExecutionEnvironment {
  return requireQaExecutionEnvironment(config.qa, environmentId);
 }

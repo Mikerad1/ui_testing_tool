@@ -17,6 +17,7 @@ import type { LearningWriter } from '../memory/learning-writer.js';
 import type { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
 import { reconcile } from '../knowledge/reconcile.js';
+import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules } from '../security/coordination.js';
@@ -49,7 +50,7 @@ export function originAllowed(origin: string | undefined, tokenMode: boolean, po
   } catch { return false; }
 }
 
-export type ServeProject={config:Config;store:Store;projectRoot:string;knowledgeRoot:string;learningWriter?:LearningWriter;createBrowser:()=>BrowserController};
+export type ServeProject={config:Config;store:Store;projectRoot:string;configPath?:string;knowledgeRoot:string;learningWriter?:LearningWriter;createBrowser:()=>BrowserController};
 function projectListing(project: ServeProject) {
   return {
     project_id: project.config.project.id,
@@ -59,6 +60,7 @@ function projectListing(project: ServeProject) {
 }
 type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
+const MAX_STUDIO_DRAFT_BODY = 8 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_MEMORY_SEARCH_CALL_RESULT_BYTES=48*1024;
 
@@ -71,14 +73,14 @@ export function memorySearchCallToolResult(envelope:Record<string,any>,pageSize:
   return result;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknown> {
   const chunks: Buffer[] = []; let size = 0;
-  for await (const chunk of req) { const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += b.length; if (size > MAX_BODY) throw new Error('Request body too large'); chunks.push(b); }
+  for await (const chunk of req) { const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += b.length; if (size > limit) throw new Error('Request body too large'); chunks.push(b); }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new Error('Invalid JSON request body'); }
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
 
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string};
 const STUDIO_SESSION_COOKIE='umb_studio_session';
@@ -110,7 +112,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   if (!options.stdio && config.server.auth.mode === 'none') console.warn('WARNING: MCP HTTP authentication disabled');
   const sessions = new Map<string, Session>();
   const multiProject=Boolean(options.projects?.length);
-  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
+  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),...(options.configPath?{configPath:options.configPath}:{}),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
   const projectById=new Map(projects.map(project=>[project.config.project.id,project]));
   const studioRoot=options.studioRoot??STUDIO_STATIC_ROOT;
   let studioAvailable=false;
@@ -118,6 +120,14 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const studioOperatorCode=studioAvailable?(options.studioOperatorCode??randomBytes(24).toString('base64url')):undefined;
   const studioSessions=new Map<string,StudioAuthSession>();
   const studioOrigin=studioAvailable?`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`:undefined;
+  const studioDraftManagers=new Map<string,StudioDraftManager>();
+  if(studioAvailable)for(const project of projects){
+    if(!project.configPath)continue;
+    studioDraftManagers.set(project.config.project.id,new StudioDraftManager({
+      projectRoot:project.projectRoot,configPath:project.configPath,knowledgeRoot:project.knowledgeRoot,
+      ...(project.learningWriter?{activateKnowledge:async()=>{await reconcile(project.knowledgeRoot,project.store,project.learningWriter!);}}:{}),
+    }));
+  }
   const qaRuntimes=new Map<string,QaProjectRuntime>();
   for(const project of projects){
     if(!project.config.qa?.enabled||options.qaWorkflowProvider)continue;
@@ -541,6 +551,18 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           return true;
         };
         const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name}))});
+        const studioSession=()=>{const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;if(!session||session.expiresAt<Date.now()){if(cookie)studioSessions.delete(cookie);return undefined;}return session;};
+        const selectedDraftManager=(session:StudioAuthSession)=>{
+          const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
+          if(!project)throw new StudioDraftError(409,'project_selection_required','Select a project before editing YAML.');
+          const manager=studioDraftManagers.get(project.config.project.id);
+          if(!manager)throw new StudioDraftError(503,'draft_unavailable','Studio drafts require a project config path and a built local Studio.');
+          return manager;
+        };
+        const sendDraftError=(error:unknown)=>{
+          if(error instanceof StudioDraftError){studioJson(res,error.status,error.toJSON());return;}
+          studioJson(res,500,{error:'internal_error',message:'Studio could not complete the draft operation.'});
+        };
         if(isStudioApi){
           if(req.method==='GET'&&requestPath==='/studio/api/session'){
             const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;
@@ -567,6 +589,33 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
             else{studioJson(res,404,{error:'unknown_project'});return;}
             studioJson(res,200,state(session));return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/draft'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            try{studioJson(res,200,await selectedDraftManager(session).get());}catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/draft/status'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            try{studioJson(res,200,await selectedDraftManager(session).status());}catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='POST'&&['/studio/api/draft','/studio/api/draft/validate','/studio/api/draft/publish','/studio/api/draft/discard'].includes(requestPath)){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:unknown;try{body=await readJsonBody(req,MAX_STUDIO_DRAFT_BODY);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request'});return;}
+            try{
+              const manager=selectedDraftManager(session);
+              if(requestPath==='/studio/api/draft')studioJson(res,200,await manager.save(body));
+              else if(requestPath==='/studio/api/draft/validate'){
+                if(!body||typeof body!=='object'||Array.isArray(body))throw new StudioDraftError(400,'invalid_request','Validation request is invalid.');
+                const value=body as Record<string,unknown>;
+                if(Object.keys(value).some(key=>key!=='draft_revision'))throw new StudioDraftError(400,'invalid_request','Validation request contains unsupported fields.');
+                studioJson(res,200,await manager.validateDraft(value.draft_revision));
+              }else if(requestPath==='/studio/api/draft/publish')studioJson(res,200,await manager.publish(body));
+              else{
+                if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body as object).length)throw new StudioDraftError(400,'invalid_request','Discard request is invalid.');
+                studioJson(res,200,await manager.discard());
+              }
+            }catch(error){sendDraftError(error);}return;
           }
           if(req.method==='POST'&&requestPath==='/studio/api/logout'){
             if(!requireSameOriginWrite())return;
@@ -644,8 +693,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         const watcherRoot=await safePath(options.projectRoot??process.cwd(),projects[0]!.knowledgeRoot);
         knowledgeWatchers.push(startKnowledgeWatcher(watcherRoot,async()=>{
           if(closing)return;
+          const manager=studioDraftManagers.get(projects[0]!.config.project.id);
           await runBrowserGlobal(async()=>{
-            try{if(!options.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,store,options.learningWriter);}
+            try{
+              if(!options.learningWriter)throw new Error('NLP sidecar request failed');
+              const reload=()=>reconcile(watcherRoot,store,options.learningWriter!);
+              if(manager)await manager.runExclusive(reload);else await reload();
+            }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
           });
         },{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)}));
@@ -654,7 +708,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const watcherRoot=await safePath(project.projectRoot,project.knowledgeRoot);
           knowledgeWatchers.push(startKnowledgeWatcher(watcherRoot,async()=>{
             if(closing)return;
-            try{if(!project.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,project.store,project.learningWriter);}
+            const manager=studioDraftManagers.get(project.config.project.id);
+            try{
+              if(!project.learningWriter)throw new Error('NLP sidecar request failed');
+              const reload=()=>reconcile(watcherRoot,project.store,project.learningWriter!);
+              if(manager)await manager.runExclusive(reload);else await reload();
+            }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
           },{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)}));
         }
