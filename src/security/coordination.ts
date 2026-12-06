@@ -11,7 +11,7 @@ const claimSchema = z.object({ resource: id, mode: z.enum(['shared', 'exclusive'
 const screenRuleSchema = z.object({ uses: z.array(claimSchema).max(100) }).strict();
 const actionRuleSchema = z.object({ uses: z.array(claimSchema).max(100) }).strict();
 const scopeSchema = z.object({ screens: z.array(id).min(1).max(200), uses: z.array(claimSchema).max(100).default([]) }).strict();
-const coordinationSchema = z.object({
+export const coordinationSchema = z.object({
   version: z.literal(1),
   resources: z.array(id).max(500),
   screens: z.record(id, screenRuleSchema).default({}),
@@ -31,7 +31,34 @@ const coordinationSchema = z.object({
 });
 
 export type ResourceClaim = z.infer<typeof claimSchema>;
-type ParsedRules = z.infer<typeof coordinationSchema>;
+export type ParsedRules = z.infer<typeof coordinationSchema>;
+export type CoordinationReferenceCatalog = { screens: Array<{ id: string; actions: string[] }>; workflows: string[] };
+
+/** The same strict parser used by the CLI, exposed for local Studio forms and coverage tests. */
+export function parseCoordinationRules(value: unknown): ParsedRules { return coordinationSchema.parse(value); }
+
+/** Validate authored coordination rules against this project's loaded YAML knowledge only. */
+export function validateCoordinationDocument(project: { config: Config; projectRoot: string; store: Store }, value: unknown): ParsedRules {
+  const parsed = parseCoordinationRules(value);
+  const validator = new CoordinationRules(project.config.project.id, parsed, project.store, project.config.coordination?.path ?? './umb-coordination.yaml');
+  validator.loadKnowledge();
+  validator.validateReferences(validator.filename);
+  return parsed;
+}
+
+/** Reference choices are deliberately scoped to one selected project/store. */
+export function coordinationReferenceCatalog(store: Store): CoordinationReferenceCatalog {
+  const screenRows = store.db.prepare("SELECT canonical_key,attributes_json FROM nodes WHERE project_id=? AND environment=? AND type='screen' AND origin='yaml' AND tombstone=0 ORDER BY canonical_key COLLATE BINARY").all(store.projectId, store.memoryEnvironment) as Array<{ canonical_key: string; attributes_json: string }>;
+  const screens = screenRows.flatMap(row => {
+    try {
+      const value = JSON.parse(row.attributes_json) as { actions?: Array<{ id?: unknown }> };
+      const id = screenKey(row.canonical_key);
+      return [{ id, actions: Array.isArray(value.actions) ? value.actions.flatMap(action => typeof action.id === 'string' ? [action.id] : []).sort() : [] }];
+    } catch { return []; }
+  });
+  const workflowRows = store.db.prepare("SELECT canonical_key FROM nodes WHERE project_id=? AND environment=? AND type='workflow' AND origin='yaml' AND tombstone=0 AND conflict_status='none' ORDER BY canonical_key COLLATE BINARY").all(store.projectId, store.memoryEnvironment) as Array<{ canonical_key: string }>;
+  return { screens, workflows: workflowRows.map(row => row.canonical_key.replace(/^workflow:/, '')).sort() };
+}
 export type LeasePlan = {
   kind: 'project' | 'workflow' | 'scope';
   selector: string;
@@ -68,7 +95,7 @@ export class CoordinationRules {
   readonly #applicationRoutes: Array<{ screen: string; route: string }> = [];
   #baseUrl?: string;
 
-  private constructor(readonly projectId: string, readonly config: ParsedRules, readonly store: Store, readonly filename: string) {}
+  constructor(readonly projectId: string, readonly config: ParsedRules, readonly store: Store, readonly filename: string) {}
 
   static async load(project: { config: Config; projectRoot: string; store: Store }): Promise<CoordinationRules | undefined> {
     const filename = project.config.coordination?.path;
@@ -88,7 +115,7 @@ export class CoordinationRules {
     return rules;
   }
 
-  private loadKnowledge() {
+  loadKnowledge() {
     this.#screens.clear();this.#screenRoutes.length=0;this.#applicationRoutes.length=0;this.#baseUrl=undefined;
     const screens = this.store.db.prepare("SELECT canonical_key,attributes_json FROM nodes WHERE project_id=? AND environment=? AND type='screen' AND origin='yaml' AND tombstone=0").all(this.store.projectId, this.store.memoryEnvironment) as Array<{ canonical_key: string; attributes_json: string }>;
     for (const row of screens) {
@@ -108,7 +135,7 @@ export class CoordinationRules {
     }
   }
 
-  private validateReferences(filename: string) {
+  validateReferences(filename: string) {
     const fail = (message: string): never => { throw new Error(`Invalid coordination file ${filename}: ${message}`); };
     for (const screenId of Object.keys(this.config.screens)) if (!this.#screens.has(screenId)) fail(`unknown screen ${screenId}`);
     for (const [screenId, actions] of Object.entries(this.config.actions)) {

@@ -162,7 +162,7 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
       }
       if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
       const first=runtimeProjects[0]!;
-      stop=await serve(first.config,first.store,first.createBrowser(),{projects:runtimeProjects,maxBrowserContexts:loaded.manifest.max_browser_contexts,watchKnowledge:Boolean(o.watchKnowledge),approver});
+      stop=await serve(first.config,first.store,first.createBrowser(),{projects:runtimeProjects,instanceManifestPath:path.resolve(o.instance),instanceProjectPaths:loaded.manifest.projects,maxBrowserContexts:loaded.manifest.max_browser_contexts,watchKnowledge:Boolean(o.watchKnowledge),approver});
       lifecycle.markReady();console.error(`UMB instance listening at http://${first.config.server.host}:${first.config.server.port}/mcp with ${runtimeProjects.length} project(s)`);
     }else{
       const configPath=path.resolve(o.config??'umb.config.yaml'),{config,root}=await loadConfig(configPath);maybeCheckForUpdate();

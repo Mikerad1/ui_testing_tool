@@ -67,7 +67,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
         await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
-        await page.locator('.runtime-drawer > summary').click();
+        await page.locator('.runtime-drawer').filter({has:page.getByText('Runtime configuration',{exact:false})}).locator(':scope > summary').click();
         const consoleErrors=page.locator('.runtime-panel').getByLabel('Console errors');
         await consoleErrors.waitFor();
         await consoleErrors.uncheck();

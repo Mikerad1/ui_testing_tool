@@ -4,7 +4,7 @@ import { Button } from '@ui-sdk/angular/button';
 import { WorkflowStudioComponent } from './workflow-studio';
 
 type Project = { project_id: string; name: string };
-type StudioSession = { authenticated: boolean; selected_project_id: string | null; projects: Project[] };
+type StudioSession = { authenticated: boolean; selected_project_id: string | null; instance_mode: boolean; projects: Project[] };
 
 @Component({
   selector: 'umb-root',
@@ -43,7 +43,7 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
         </section>
       } @else {
         <section class="editor-workspace" aria-label="Project workflow workspace">
-          <umb-workflow-studio [projectId]="selectedProject()?.project_id ?? ''" [projectName]="selectedProject()?.name ?? 'Workspace'" (switchProject)="switchProject()"></umb-workflow-studio>
+          <umb-workflow-studio [projectId]="selectedProject()?.project_id ?? ''" [projectName]="selectedProject()?.name ?? 'Workspace'" [instanceMode]="session()?.instance_mode ?? false" (switchProject)="switchProject()"></umb-workflow-studio>
         </section>
       }
       <footer><span>UMB <b>STUDIO</b> <span class="dot">·</span> RUNNING ON YOUR MACHINE</span><span>v1.0</span></footer>

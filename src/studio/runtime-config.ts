@@ -50,7 +50,7 @@ const descriptions: Array<{ path: string; apply_point: RuntimeApplyPoint; action
   { path: 'memory.persistent_learning_writes', apply_point: 'live', action: 'Applies to the next learning-write request.', editable: true },
   { path: 'memory.trust_yaml_seeds', apply_point: 'live', action: 'Applies to the next memory read.', editable: true },
   { path: 'knowledge.path', apply_point: 'process_restart', action: 'Restart UMB to load knowledge from the configured directory.', editable: true },
-  { path: 'qa', apply_point: 'process_restart', action: 'Restart UMB to rebuild QA providers, limits, and execution policy.' },
+  { path: 'qa', apply_point: 'process_restart', action: 'Restart UMB to rebuild QA providers, limits, and execution policy.', editable: true },
 ];
 
 function valueAt(root: unknown, dottedPath: string): unknown {
@@ -187,6 +187,32 @@ export function weakensRuntimeSecurity(configured: Config, candidate: Config): b
   const origins = new Set(configured.browser.allowed_origins);
   if (candidate.browser.allowed_origins.some(origin => !origins.has(origin))) return true;
   return new URL(configured.project.base_url).protocol === 'https:' && new URL(candidate.project.base_url).protocol === 'http:';
+}
+
+/** Require explicit review when QA edits expand an external source or execution scope. */
+export function broadensQaAccess(before: Config['qa'], after: Config['qa']): boolean {
+  const current = before, next = after;
+  if (!next) return false;
+  if (next.enabled && !current?.enabled) return true;
+  const previousSources = current?.sources, nextSources = next.sources;
+  if (nextSources) {
+    if (nextSources.allowed_providers.some(provider => !previousSources?.allowed_providers.includes(provider))) return true;
+    const previousMappings = new Map((previousSources?.project_repository_mappings ?? []).map(mapping => [mapping.project_id, new Set(mapping.repositories.map(repository => `${repository.provider}:${repository.project_id}:${repository.repository}`))]));
+    if (nextSources.project_repository_mappings.some(mapping => mapping.repositories.some(repository => !previousMappings.get(mapping.project_id)?.has(`${repository.provider}:${repository.project_id}:${repository.repository}`)))) return true;
+    if (current?.enabled && previousSources && nextSources.providers.some(provider => {
+      const prior = previousSources.providers.find(candidate => candidate.id === provider.id);
+      return !prior || prior.endpoint !== provider.endpoint || prior.credential_env !== provider.credential_env;
+    })) return true;
+  }
+  if (next.model) {
+    const sharingEnabled = next.model.external_data_policy?.allow_source_data === true;
+    if (sharingEnabled && current?.model?.external_data_policy?.allow_source_data !== true) return true;
+    if (current?.model && sharingEnabled && (current.model.endpoint !== next.model.endpoint || current.model.credential_env !== next.model.credential_env)) return true;
+  }
+  if (next.xray?.enabled && (!current?.xray?.enabled || current.xray.endpoint !== next.xray.endpoint || current.xray.client_id_env !== next.xray.client_id_env || current.xray.api_key_env !== next.xray.api_key_env)) return true;
+  const priorEnvironments = new Map((current?.execution.environments ?? []).map(environment => [environment.id, environment.base_url]));
+  if (next.execution.environments.some(environment => priorEnvironments.get(environment.id) !== environment.base_url)) return true;
+  return false;
 }
 
 /** Apply UI edits to the YAML document while retaining comments and unrelated formatting. */

@@ -33,7 +33,7 @@ test('runtime configuration workbench previews changes before applying through t
     await page.goto(`${origin}/studio/`);
     await page.getByLabel('Operator code').fill(operatorCode);
     await page.getByRole('button', { name: 'Open Studio' }).click();
-    await page.locator('.runtime-drawer > summary').click();
+    await page.locator('.runtime-drawer > summary').filter({ hasText: 'Runtime configuration' }).click();
     const displayName = page.getByLabel('Display name');
     await displayName.waitFor({ state: 'visible' });
     assert.equal(await displayName.inputValue(), 'Demo app');

@@ -17,7 +17,7 @@ const locator = z.object({
   exact: z.boolean().optional(),
 }).strict();
 const common = { schema_version: z.literal(1), id: z.string().min(1).max(120).regex(/^[\w-]+$/), name: z.string().min(1).max(300) };
-const schemas: Record<string, z.ZodTypeAny> = {
+export const knowledgeDocumentSchemas: Record<string, z.ZodTypeAny> = {
   application: z.object({ ...common, kind: z.literal('application'), base_url: z.string().url().optional(), start_screen: z.string().optional(), route_patterns: z.array(z.object({ screen: z.string(), path: z.string() }).strict()).optional() }).strict(),
   role: z.object({ ...common, kind: z.literal('role'), permissions: z.array(z.string().max(150)).optional() }).strict(),
   screen: z.object({ ...common, kind: z.literal('screen'), route: z.string().optional(), landmarks: z.array(z.object({ locator }).strict()).optional(), elements: z.array(z.object({ id: z.string().min(1).max(120), description: z.string().optional(), locator, fallback_locators: z.array(locator).optional() }).strict()).optional(), actions: z.array(z.object({ id: z.string(), element: z.string(), effect: z.object({ navigates_to: z.string().optional() }).strict().optional() }).strict()).optional() }).strict(),
@@ -115,10 +115,10 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
     if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new Error('Knowledge document is too large');
     let raw: unknown;
     try { raw = parse(text, { uniqueKeys: true }); } catch { throw new Error('Knowledge document could not be parsed safely'); }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof (raw as any).kind !== 'string' || !schemas[(raw as any).kind]) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof (raw as any).kind !== 'string' || !knowledgeDocumentSchemas[(raw as any).kind]) {
       throw new Error('Invalid or unsupported knowledge document');
     }
-    const schema = schemas[(raw as any).kind]!;
+    const schema = knowledgeDocumentSchemas[(raw as any).kind]!;
     let parsed: any;
     try { parsed = schema.parse(raw); } catch { throw new Error('Knowledge document failed validation'); }
     const rawHash=createHash('sha256').update(text).digest('hex');
@@ -127,7 +127,7 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
 
   const validatedDocs:ValidatedDoc[]=[];
   for(const entry of rawDocs){
-    const sourcePath=toPosixRelative(root,entry.file),schema=schemas[entry.doc.kind]!;
+    const sourcePath=toPosixRelative(root,entry.file),schema=knowledgeDocumentSchemas[entry.doc.kind]!;
     const validated=await writer.validateYamlDocument(entry.doc,{sourcePath,documentKind:entry.doc.kind,documentId:entry.doc.id,rawHash:entry.hash,projectionVersion:YAML_PROJECTION_VERSION},value=>{
       try{return schema.parse(value);}catch{throw new Error('Knowledge document failed validation');}
     });
@@ -255,9 +255,9 @@ export async function validateKnowledgeContents(contents:Array<{path:string;cont
     if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new KnowledgeContentValidationError(sourcePath,'file_too_large');
     let raw: unknown;
     try { raw = parse(text, { uniqueKeys: true }); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_yaml'); }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !schemas[(raw as any).kind]) throw new KnowledgeContentValidationError(sourcePath,'unsupported_document');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !knowledgeDocumentSchemas[(raw as any).kind]) throw new KnowledgeContentValidationError(sourcePath,'unsupported_document');
     let doc: any;
-    try { doc = schemas[(raw as any).kind]!.parse(raw); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_document'); }
+    try { doc = knowledgeDocumentSchemas[(raw as any).kind]!.parse(raw); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_document'); }
     docs.push({ file:sourcePath, doc, hash: createHash('sha256').update(text).digest('hex') });
   }
   const duplicatePath=contents.find((entry,index)=>contents.findIndex(other=>other.path===entry.path)!==index);
