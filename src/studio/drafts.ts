@@ -363,6 +363,7 @@ export class StudioDraftManager {
       const files = this.merged(source.files, stale ? [] : changes);
       return {
         source_revision: source.revision, draft_revision: this.draftRevision(draft), stale,
+        source_paths: [...source.files.keys()].sort(),
         files: [...files].sort(([a], [b]) => a.localeCompare(b)).map(([pathname, file]) => ({
           path: pathname, content: file.content, is_draft: changes.some(change => change.path === pathname),
         })),
@@ -421,7 +422,7 @@ export class StudioDraftManager {
         if ((source.files.get(pathname)?.content ?? null) !== content) changes.push({ path: pathname, content: content as string | null });
       }
       if (total > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'draft_too_large', 'Draft files exceed the 768 KiB total limit.');
-      if (Object.keys(body).some(key => !['base_revision', 'draft_revision', 'changes'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Draft update contains unsupported fields.');
+      if (Object.keys(body).some(key => !['base_revision', 'draft_revision', 'changes', 'project_id'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Draft update contains unsupported fields.');
       const draft = changes.length ? { schema_version: DRAFT_SCHEMA as 1, base_revision: source.revision, changes: changes.sort((a, b) => a.path.localeCompare(b.path)) } : null;
       if(guard&&!guard())throw new StudioDraftError(409,'project_changed','The selected project changed while this draft was being prepared. Reload Studio before importing.');
       await this.persist(draft);
@@ -468,13 +469,13 @@ export class StudioDraftManager {
     });
   }
 
-  async publish(input: unknown) {
+  async publish(input: unknown, guard?: () => boolean) {
     return this.serial(async () => {
       await this.recoverInterrupted();
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new StudioDraftError(400, 'invalid_request', 'Publish request is invalid.');
       const body = input as Record<string, unknown>, source = await this.source(), draft = await this.saved();
       if (!draft) throw new StudioDraftError(404, 'no_draft', 'There is no saved draft to publish.');
-      if (Object.keys(body).some(key => !['base_revision', 'draft_revision'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Publish request contains unsupported fields.');
+      if (Object.keys(body).some(key => !['base_revision', 'draft_revision', 'project_id'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Publish request contains unsupported fields.');
       if (body.base_revision !== source.revision || draft.base_revision !== source.revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed since this draft began. Reload before publishing.', { source_revision: source.revision });
       if (body.draft_revision !== this.draftRevision(draft)) throw new StudioDraftError(409, 'draft_changed', 'Draft changed since it was loaded. Reload before publishing.');
       if (draft.changes.some(change => change.content === null && !source.files.has(change.path))) throw new StudioDraftError(500, 'draft_corrupt', 'Saved Studio draft contains a deletion for a missing source file.');
@@ -482,6 +483,7 @@ export class StudioDraftManager {
       if (!validation.valid) throw new StudioDraftError(422, 'validation_failed', 'Draft has validation errors and was not published.', validation.diagnostics);
       const knowledgeChanges = draft.changes.some(change => change.path.startsWith('knowledge/'));
       const configChanged = draft.changes.some(change => change.path === 'config');
+      if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while this draft was being prepared. Reload Studio before publishing.');
       if (knowledgeChanges && !this.options.activateKnowledge) throw new StudioDraftError(503, 'activation_unavailable', 'Knowledge changes cannot be activated safely in this UMB session.');
       const staged = new Map<string, { target: string; temp?: string; backup?: string }>();
       const transactionId = randomUUID();
@@ -515,6 +517,7 @@ export class StudioDraftManager {
         transactionRecorded = true;
         this.recovered = false;
         for (const change of draft.changes) {
+          if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while this draft was being prepared. Reload Studio before publishing.');
           const safeTarget = await this.targetFor(change.path);
           await mkdir(path.dirname(safeTarget), { recursive: true, mode: 0o755 });
           await this.targetFor(change.path);
@@ -535,13 +538,15 @@ export class StudioDraftManager {
         const beforeCommit = await this.source(false);
         if (beforeCommit.revision !== source.revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed while publishing. Nothing was applied.', { source_revision: beforeCommit.revision });
         for (const change of draft.changes) {
+          if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while this draft was being applied.');
           const record = staged.get(change.path)!;
           const current = await this.readTarget(change.path);
           const original = source.files.get(change.path);
           if ((current?.content ?? null) !== (original?.content ?? null) || (current?.mode ?? null) !== (original?.mode ?? null)) throw new StudioDraftError(409, 'source_changed', 'Project files changed while publishing. Nothing was applied.', { source_revision: await this.source(false).then(value => value.revision) });
           await this.replaceTarget(change, record);
         }
-        if (knowledgeChanges) await this.options.activateKnowledge!();
+        if (knowledgeChanges) { if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed before knowledge activation.'); await this.options.activateKnowledge!(); }
+        if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed before the publish was committed.');
         // Removing the journal is the disk commit point. If the process stops before it,
         // startup recovery still has the draft; after it, a leftover draft is stale and harmless.
         await rm(manifestPath!, { force: true });
