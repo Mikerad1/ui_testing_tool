@@ -396,8 +396,8 @@ requires:
     - local
     - staging
 variables:
-  email: { from_env: UMB_TEST_EMAIL, sensitive: true }
-  password: { from_env: UMB_TEST_PASSWORD, sensitive: true }
+  email: { from_env: UMB_TEST_EMAIL }
+  password: { from_env: UMB_TEST_PASSWORD }
 steps:
   - id: open-login
     action: navigate
@@ -416,7 +416,7 @@ steps:
   - id: confirm-dashboard
     action: assert
     condition: url_matches
-    pattern: /dashboard
+    expected: /dashboard
   - id: confirm-heading
     action: assert
     condition: visible

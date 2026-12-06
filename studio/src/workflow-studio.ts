@@ -1,0 +1,408 @@
+import { ChangeDetectionStrategy, Component, EventEmitter, HostListener, Input, OnChanges, Output, signal } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { Button } from '@ui-sdk/angular/button';
+import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation } from './draft-validation';
+import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
+
+type NodeCategory = 'action' | 'decision' | 'run_flow' | 'verify';
+type CanvasNode = { id: string; action: string; label?: string; kind: string; title: string; x: number; y: number; selected: boolean };
+
+@Component({
+  selector: 'umb-workflow-studio',
+  standalone: true,
+  imports: [CommonModule, Button, DraftValidationSummaryComponent],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <section class="studio" aria-label="Workflow studio">
+      <header class="workbench-head">
+        <div class="heading"><div class="heading-line"><h1>Flows</h1><span class="local-badge"><i></i> LOCAL</span></div><p>{{projectName}} <span>·</span> Visual workflow authoring</p></div>
+        <div class="head-actions">
+          <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
+          <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
+          <button uiButton class="primary-button" type="button" (click)="saveDraft()" [disabled]="busy() || !doc()">Save draft</button>
+          <button uiButton class="publish-button" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !snapshot()?.validation?.valid || snapshot()?.stale">Publish</button>
+        </div>
+      </header>
+
+      @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
+      @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
+
+      <div class="workbench">
+        <aside class="flow-rail" aria-label="Project flows">
+          <div class="rail-heading"><span>PROJECT FLOWS</span><button class="new-flow" type="button" (click)="newFlow()" aria-label="Create a flow">+</button></div>
+          <div class="flow-list">
+            @for (flow of flows(); track flow.path) {
+              <button type="button" class="flow-link" [class.active]="flow.path === selectedPath()" (click)="selectFlow(flow.path)" [attr.aria-current]="flow.path === selectedPath() ? 'page' : null">
+                <span class="flow-icon" aria-hidden="true">{{flow.doc.name.slice(0, 1).toUpperCase()}}</span>
+                <span class="flow-copy"><b>{{flow.doc.name}}</b><small>{{flow.doc.id}}</small></span>
+                @if (flow.isDraft) { <i class="draft-dot" aria-label="Draft"></i> }
+              </button>
+            } @empty { <p class="rail-empty">No YAML workflows in this project yet.</p> }
+          </div>
+          <details class="node-list-details" open>
+            <summary>Steps <span>{{doc()?.steps?.length ?? 0}}</span></summary>
+            <nav class="node-list" aria-label="Accessible step list">
+              @for (step of doc()?.steps ?? []; track step.id) {
+                <button type="button" [class.active]="step.id === selectedStepId()" (click)="selectStep(step.id)"><span class="node-list-kind">{{nodeKindLabel(step)}}</span><span>{{step.label || step.id}}</span></button>
+              }
+            </nav>
+          </details>
+          <button type="button" class="switch-project" (click)="switchProject.emit()">Choose another project <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7" /></svg></button>
+        </aside>
+
+        <main class="diagram-workspace" aria-label="Workflow diagram workspace">
+          @if (doc(); as current) {
+            <div class="diagram-toolbar">
+              <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span></div>
+              <div class="add-actions" aria-label="Add workflow node">
+                <button uiButton class="add-step" type="button" (click)="addNode('action')">+ Action</button>
+                <button uiButton class="add-step" type="button" (click)="addNode('decision')">+ Decision</button>
+                <button uiButton class="add-step" type="button" (click)="addNode('run_flow')">+ Run flow</button>
+                <button uiButton class="add-step" type="button" (click)="addNode('verify')">+ Verify</button>
+              </div>
+            </div>
+            <div class="canvas-scroll" aria-label="Flow canvas. Use the step list and details panel to edit connections with a keyboard.">
+              <div class="canvas" [style.width.px]="canvasWidth()" [style.height.px]="canvasHeight()">
+                <svg class="wires" [attr.width]="canvasWidth()" [attr.height]="canvasHeight()" [attr.viewBox]="'0 0 ' + canvasWidth() + ' ' + canvasHeight()" aria-hidden="true">
+                  <defs><marker id="flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" /></marker></defs>
+                  @for (edge of edges(); track edge.from + ':' + edge.to + ':' + (edge.label ?? '')) {
+                    <path class="wire" [attr.d]="edgePath(edge.from, edge.to)" marker-end="url(#flow-arrow)" />
+                    @if (edge.label) { <text class="wire-label" [attr.x]="edgeLabelX(edge.from, edge.to)" [attr.y]="edgeLabelY(edge.from, edge.to)">{{edge.label}}</text> }
+                  }
+                </svg>
+                @for (node of canvasNodes(); track node.id) {
+                  <button type="button" class="node-card" [class]="'node-card ' + node.kind" [class.selected]="node.selected" [style.left.px]="node.x" [style.top.px]="node.y" [attr.aria-pressed]="node.selected" [attr.aria-label]="node.title + ': ' + node.id" (pointerdown)="beginDrag($event, node.id)" (click)="selectStep(node.id)">
+                    <span class="node-top"><span class="node-type">{{nodeKindLabel(node)}}</span><span class="drag-hint" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="5" cy="4" r="1"/><circle cx="11" cy="4" r="1"/><circle cx="5" cy="8" r="1"/><circle cx="11" cy="8" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="11" cy="12" r="1"/></svg></span></span>
+                    <strong>{{node.title}}</strong>
+                    <span class="node-summary">{{nodeSummary(node.id)}}</span>
+                    @if (node.action === 'decision') { <span class="decision-mark" aria-hidden="true">?</span> }
+                  </button>
+                }
+                @if (!current.steps.length) { <div class="canvas-empty"><b>This flow is empty.</b><span>Add a node to start building its path.</span></div> }
+              </div>
+            </div>
+            <div class="canvas-foot"><span>{{current.steps.length}} steps <i>·</i> {{edges().length}} connections</span><span>Drag nodes to arrange · details on the right</span></div>
+          } @else {
+            <div class="no-flow"><span class="no-flow-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 18 18 6M8 6h10v10" /></svg></span><h2>Choose a flow to begin.</h2><p>YAML workflows in this project appear in the left rail. New diagrams save back as canonical YAML drafts.</p><button uiButton class="primary-button" type="button" (click)="newFlow()">Create a flow</button></div>
+          }
+        </main>
+
+        <aside class="inspector" aria-label="Workflow details">
+          @if (doc(); as current) {
+            <div class="inspector-head"><span>DETAILS</span><span class="inspect-id">{{selectedStepId() || 'FLOW'}}</span></div>
+            <div class="inspector-scroll">
+              <section class="flow-settings">
+                <h2>Workflow</h2>
+                <label>Flow name<input type="text" [value]="current.name" (input)="setWorkflowField('name', inputValue($event))"></label>
+                <details class="settings-details"><summary>Inputs and outputs <span>String values</span></summary>
+                  <div class="settings-block"><h3>Run context</h3>
+                    <label>Start screen ID<input type="text" [value]="current.start_screen ?? ''" (input)="setOptionalWorkflowField('start_screen', inputValue($event))" placeholder="Optional screen ID"></label>
+                    <label>End screen ID<input type="text" [value]="current.end_screen ?? ''" (input)="setOptionalWorkflowField('end_screen', inputValue($event))" placeholder="Optional screen ID"></label>
+                    <label>Required role ID<input type="text" [value]="current.requires?.role ?? ''" (input)="setRequirement('role', inputValue($event))" placeholder="Optional role ID"></label>
+                    <label>Allowed environments<input type="text" [value]="(current.requires?.environment ?? []).join(', ')" (input)="setEnvironments(inputValue($event))" placeholder="local, staging"><small>Comma-separated. Leave blank to allow any environment.</small></label>
+                    <h3>Environment variable names</h3>
+                    @for (item of environmentVariables(); track item.name) { <div class="mapping-row"><label>{{item.name}}<small>From process environment · {{item.value.from_env}}</small></label><button class="remove-small" type="button" (click)="removeEnvironmentVariable(item.name)" [attr.aria-label]="'Remove environment variable ' + item.name"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2 2 8 8M10 2 2 10"/></svg></button></div> }
+                    <div class="inline-add env-add"><input aria-label="Workflow variable name" placeholder="USERNAME" [value]="envVariableNameDraft()" (input)="envVariableNameDraft.set(inputValue($event))"><input aria-label="Process environment variable" placeholder="APP_USER" [value]="envNameDraft()" (input)="envNameDraft.set(inputValue($event))"><button type="button" (click)="addEnvironmentVariable()">Add env variable</button></div>
+                  </div>
+                  <div class="settings-block"><h3>Inputs</h3>
+                    @for (item of flowInputs(); track item.name) { <div class="mapping-row"><label>{{item.name}}<small>{{item.value.required ? 'Required' : 'Optional'} · string</small></label><button class="remove-small" type="button" (click)="removeFlowInput(item.name)" [attr.aria-label]="'Remove input ' + item.name"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2 2 8 8M10 2 2 10"/></svg></button></div> }
+                    @if (!flowInputs().length) { <p class="quiet-help">No inputs. Add one when a flow should accept a value from the agent or another flow.</p> }
+                    <div class="inline-add"><input aria-label="New input name" placeholder="e.g. invoiceId" [value]="inputNameDraft()" (input)="inputNameDraft.set(inputValue($event))"><select aria-label="Input requirement" [value]="inputRequiredDraft()" (change)="inputRequiredDraft.set(inputValue($event))"><option value="required">Required</option><option value="optional">Optional</option></select><button type="button" (click)="addFlowInput()" aria-label="Add input">Add</button></div>
+                  </div>
+                  <div class="settings-block"><h3>Outputs</h3>
+                    @for (item of flowOutputs(); track item.name) { <div class="output-row"><label>{{item.name}}<small>String</small></label><select (change)="setFlowOutput(item.name, inputValue($event))" [attr.aria-label]="'Source variable for ' + item.name">@for (name of flowVariables(); track name) { <option [value]="name" [selected]="name === item.value.from_variable">{{name}}</option> }</select><button class="remove-small" type="button" (click)="removeFlowOutput(item.name)" [attr.aria-label]="'Remove output ' + item.name"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2 2 8 8M10 2 2 10"/></svg></button></div> }
+                    @if (!flowOutputs().length) { <p class="quiet-help">No outputs.</p> }
+                    <div class="inline-add"><input aria-label="New output name" placeholder="e.g. invoiceId" [value]="outputNameDraft()" (input)="outputNameDraft.set(inputValue($event))"><select aria-label="Output source variable" (change)="flowOutputVariableDraft.set(inputValue($event))"><option value="" [selected]="!flowOutputVariableDraft()">Choose variable</option>@for (name of flowVariables(); track name) { <option [value]="name" [selected]="name === flowOutputVariableDraft()">{{name}}</option> }</select><button type="button" (click)="addFlowOutput()" aria-label="Add output">Add</button></div>
+                  </div>
+                  <div class="settings-block"><h3>Flow variables</h3><p class="quiet-help">Flow variables hold inputs and captured values. Their values are not added to the diagram layout.</p><div class="inline-add"><input aria-label="New variable name" placeholder="e.g. invoiceId" [value]="variableNameDraft()" (input)="variableNameDraft.set(inputValue($event))"><button type="button" (click)="addFlowVariable()">Add variable</button></div><div class="variable-chips">@for (name of flowVariables(); track name) { <span>{{name}} <i>string</i></span> }</div></div>
+                  <div class="settings-block"><h3>Preconditions</h3><p class="quiet-help">Checks run before the first action. A failed check stops the workflow.</p>
+                    @for (check of preconditions(); track $index) { <div class="precondition-card"><div class="precondition-head"><b>Check {{ $index + 1 }}</b><button class="remove-small" type="button" (click)="removePrecondition($index)" [attr.aria-label]="'Remove precondition ' + ($index + 1)"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2 2 8 8M10 2 2 10"/></svg></button></div>
+                      <label>Condition<select [value]="check.condition" (change)="changePreconditionCondition($index, inputValue($event))"><option value="visible">Visible</option><option value="hidden">Hidden</option><option value="enabled">Enabled</option><option value="present">Present</option><option value="text">Text contains / matches</option><option value="value">Value contains / matches</option><option value="url_matches">URL contains</option><option value="count">Element count</option></select></label>
+                      @if (check.condition !== 'url_matches') { <label>Target kind<select [value]="check.target?.by ? 'locator' : 'screen'" (change)="changePreconditionTargetMode($index, inputValue($event))"><option value="locator">Accessible locator</option><option value="screen">Screen element</option></select></label>
+                        @if (check.target?.screen) { <label>Screen ID<input [value]="check.target.screen" (input)="setPreconditionTarget($index, 'screen', inputValue($event))"></label><label>Element ID<input [value]="check.target.element" (input)="setPreconditionTarget($index, 'element', inputValue($event))"></label> }
+                        @else { <label>Find by<select [value]="check.target?.by ?? 'test_id'" (change)="changePreconditionLocator($index, inputValue($event))"><option value="role">Role</option><option value="label">Label</option><option value="placeholder">Placeholder</option><option value="test_id">Test ID</option><option value="text">Text</option><option value="css">CSS selector</option></select></label>@if (check.target?.by === 'role') { <label>Role<input [value]="check.target.role" (input)="setPreconditionTarget($index, 'role', inputValue($event))"></label><label>Name<input [value]="check.target.name ?? ''" (input)="setPreconditionTarget($index, 'name', inputValue($event))"></label> } @else { <label>Target value<input [value]="check.target?.value ?? ''" (input)="setPreconditionTarget($index, 'value', inputValue($event))"></label> } }
+                      }
+                      @if (['text', 'value', 'url_matches', 'count'].includes(check.condition)) { <label>Expected {{check.condition === 'count' ? 'count' : 'value'}}<input [type]="check.condition === 'count' ? 'number' : 'text'" [value]="check.expected" (input)="setPreconditionField($index, 'expected', check.condition === 'count' ? numberValue($event) : inputValue($event))"></label> }
+                      @if (check.condition === 'text' || check.condition === 'value') { <label>Match<select [value]="check.match ?? 'contains'" (change)="setPreconditionField($index, 'match', inputValue($event))"><option value="contains">Contains</option><option value="exact">Exactly</option></select></label> }
+                    </div> }
+                    <button class="add-precondition" type="button" (click)="addPrecondition()">+ Add precondition</button>
+                  </div>
+                  <div class="settings-block"><h3>On failure</h3><p class="quiet-help">Failure stops the flow. Capture evidence to help diagnose the failed step; no automatic recovery is performed.</p>
+                    <label class="capture-option"><input type="checkbox" [checked]="failureCaptureEnabled('snapshot')" (change)="toggleFailureCapture('snapshot', checked($event))">Compact page snapshot</label>
+                    <label class="capture-option"><input type="checkbox" [checked]="failureCaptureEnabled('screenshot')" (change)="toggleFailureCapture('screenshot', checked($event))">Screenshot</label>
+                    <label class="capture-option"><input type="checkbox" [checked]="failureCaptureEnabled('console_errors')" (change)="toggleFailureCapture('console_errors', checked($event))">Console errors</label>
+                    <label class="stop-option"><input type="checkbox" checked disabled>Stop after failure <small>Required</small></label>
+                  </div>
+                </details>
+              </section>
+
+              @if (selectedStep(); as step) {
+                <section class="step-settings">
+                  <div class="step-heading"><span class="type-pill" [class]="'type-pill ' + nodeKind(step)">{{nodeKindLabel(step)}}</span><button class="delete-step" type="button" (click)="removeStep(step.id)" aria-label="Remove this step">Remove</button></div>
+                  <label>Step label<input type="text" maxlength="120" [value]="step.label ?? ''" (input)="setStepField(step.id, 'label', inputValue($event))" placeholder="Optional label"></label>
+                <label>Stable step ID<input type="text" [value]="step.id" readonly><small>References use this ID. It stays fixed.</small></label>
+                <label>Timeout (ms)<input type="number" min="1" max="30000" [value]="step.timeout_ms ?? ''" (input)="setOptionalNumberField(step.id, 'timeout_ms', inputValue($event))" placeholder="30000"><small>Leave empty to use the 30-second default.</small></label>
+
+                  @if (nodeKind(step) === 'action') {
+                    <label>Action<select [value]="step.action" (change)="changeAction(step.id, inputValue($event))"><option value="navigate">Navigate</option><option value="click">Click</option><option value="fill">Fill</option><option value="type">Type</option><option value="press">Press</option><option value="select">Select</option><option value="scroll">Scroll</option><option value="wait">Wait</option></select></label>
+                    @if (step.action === 'navigate') { <label>Path<input type="text" [value]="step.path" (input)="setStepField(step.id, 'path', inputValue($event))" placeholder="/invoices"></label> }
+                    @if (step.action === 'click' || step.action === 'fill' || step.action === 'type' || step.action === 'press' || step.action === 'select' || step.action === 'wait') { <ng-container *ngTemplateOutlet="targetEditor; context: {$implicit: step}"></ng-container> }
+                    @if (step.action === 'fill' || step.action === 'type' || step.action === 'select') { <label>{{step.action === 'select' ? 'Option' : 'Value'}}<textarea rows="3" [value]="step.value" (input)="setStepField(step.id, 'value', inputValue($event))"></textarea></label> }
+                    @if (step.action === 'press') { <label>Key<input type="text" [value]="step.key" (input)="setStepField(step.id, 'key', inputValue($event))" placeholder="Enter"></label> }
+                    @if (step.action === 'scroll') { <label>Direction<select [value]="step.direction" (change)="setStepField(step.id, 'direction', inputValue($event))"><option value="down">Down</option><option value="up">Up</option></select></label><label>Amount<input type="number" min="1" max="3000" [value]="step.amount ?? 500" (input)="setStepField(step.id, 'amount', numberValue($event))"></label> }
+                    @if (step.action === 'wait') { <label>Wait condition<select [value]="step.condition" (change)="setStepField(step.id, 'condition', inputValue($event))"><option value="visible">Visible</option><option value="hidden">Hidden</option><option value="attached">Attached</option><option value="detached">Detached</option><option value="enabled">Enabled</option><option value="url">URL contains</option></select></label><label>Maximum attempts<input type="number" min="2" max="3" [value]="step.max_attempts ?? 2" (input)="setStepField(step.id, 'max_attempts', numberValue($event))"></label> }
+                    <ng-container *ngTemplateOutlet="connectionEditor; context: {$implicit: step}"></ng-container>
+                  }
+
+                  @if (nodeKind(step) === 'verify') {
+                    <label>Condition<select [value]="step.condition" (change)="changeVerifyCondition(step.id, inputValue($event))"><option value="visible">Visible</option><option value="hidden">Hidden</option><option value="enabled">Enabled</option><option value="present">Present</option><option value="text">Text contains / matches</option><option value="value">Value contains / matches</option><option value="url_matches">URL contains</option><option value="count">Element count</option></select></label>
+                    @if (step.condition !== 'url_matches') { <ng-container *ngTemplateOutlet="targetEditor; context: {$implicit: step}"></ng-container> }
+                    @if (step.condition === 'text' || step.condition === 'value' || step.condition === 'url_matches' || step.condition === 'count') { <label>Expected {{step.condition === 'count' ? 'count' : 'value'}}<input [type]="step.condition === 'count' ? 'number' : 'text'" [value]="step.expected" (input)="setStepField(step.id, 'expected', step.condition === 'count' ? numberValue($event) : inputValue($event))"></label> }
+                    @if (step.condition === 'text' || step.condition === 'value') { <label>Match<select [value]="step.match ?? 'contains'" (change)="setStepField(step.id, 'match', inputValue($event))"><option value="contains">Contains</option><option value="exact">Exactly</option></select></label><label>Capture result as<input type="text" [value]="step.capture_as ?? ''" (input)="setCaptureVariable(step.id, inputValue($event))" placeholder="Optional flow variable"><small>Capturing stores the observed text without showing it in the step report.</small></label> }
+                    <ng-container *ngTemplateOutlet="connectionEditor; context: {$implicit: step}"></ng-container>
+                  }
+
+                  @if (nodeKind(step) === 'decision') {
+                    <label>Variable<select (change)="setStepField(step.id, 'variable', inputValue($event))"><option value="" [selected]="!step.variable">Choose a workflow variable</option>@for (name of allVariables(); track name) { <option [value]="name" [selected]="name === step.variable">{{name}}</option> }</select></label>
+                    <label>Check<select [value]="step.operator" (change)="changeDecisionOperator(step.id, inputValue($event))"><option value="present">Has a value</option><option value="equals">Equals</option></select></label>
+                    @if (step.operator === 'equals') { <label>Value<input type="text" [value]="step.value ?? ''" (input)="setStepField(step.id, 'value', inputValue($event))"></label> }
+                    <label>Yes, go to<select (change)="setStepField(step.id, 'on_true', inputValue($event))">@for (candidate of doc()?.steps ?? []; track candidate.id) { <option [value]="candidate.id" [selected]="candidate.id === step.on_true">{{candidate.label || candidate.id}}</option> }</select></label>
+                    <label>No, go to<select (change)="setStepField(step.id, 'on_false', inputValue($event))">@for (candidate of doc()?.steps ?? []; track candidate.id) { <option [value]="candidate.id" [selected]="candidate.id === step.on_false">{{candidate.label || candidate.id}}</option> }</select></label>
+                  }
+
+                  @if (nodeKind(step) === 'run_flow') {
+                    <label>Reusable workflow<select (change)="changeSubflow(step.id, inputValue($event))"><option value="" [selected]="!childFlow(step.workflow_id)">Choose a flow</option>@for (flow of flows(); track flow.path) { @if (flow.path !== selectedPath()) { <option [value]="flow.doc.id" [selected]="flow.doc.id === step.workflow_id">{{flow.doc.name}}</option> } }</select></label>
+                    @if (childFlow(step.workflow_id); as child) {
+                      <div class="mapping-group"><h3>Input mapping <span>string</span></h3>
+                        @for (item of childInputMappings(step, child); track item.name) { <div class="field-mapping"><label>{{item.name}}<small>{{item.required ? 'Required' : 'Optional'}} · string</small></label><select [value]="item.mapping.variable ? 'variable' : 'value'" (change)="setInputMappingMode(step.id, item.name, inputValue($event))"><option value="variable">From variable</option><option value="value">Fixed value</option></select>@if (item.mapping.variable) { <select (change)="setInputMapping(step.id, item.name, 'variable', inputValue($event))"><option value="" [selected]="!item.mapping.variable">Choose variable</option>@for (name of flowVariables(); track name) { <option [value]="name" [selected]="name === item.mapping.variable">{{name}}</option> }</select> } @else { <input type="text" [value]="item.mapping.value ?? ''" (input)="setInputMapping(step.id, item.name, 'value', inputValue($event))" placeholder="Value"> }</div> }
+                        @if (!childInputMappings(step, child).length) { <p class="quiet-help">This flow has no declared inputs.</p> }
+                      </div>
+                      <div class="mapping-group"><h3>Output mapping <span>string</span></h3>
+                        @for (item of childOutputMappings(step, child); track item.name) { <div class="field-mapping"><label>{{item.name}}<small>Returned value</small></label><select (change)="setOutputMapping(step.id, item.name, inputValue($event))"><option value="" [selected]="!item.variable">Choose flow variable</option>@for (name of flowVariables(); track name) { <option [value]="name" [selected]="name === item.variable">{{name}}</option> }</select></div> }
+                        @if (!childOutputMappings(step, child).length) { <p class="quiet-help">This flow has no declared outputs.</p> }
+                      </div>
+                    }
+                    <ng-container *ngTemplateOutlet="connectionEditor; context: {$implicit: step}"></ng-container>
+                  }
+
+                  @if (nodeKind(step) === 'unsupported') { <p class="unsupported-note">This step uses a type the diagram editor does not edit. It will be preserved in YAML. Use a newer editor to change it.</p> }
+                </section>
+              } @else { <p class="quiet-help select-help">Select a step to edit it. Connections can be changed here without dragging a wire.</p> }
+
+              <ng-template #targetEditor let-step>
+                <label>Target kind<select [value]="targetMode(step)" (change)="changeTargetMode(step.id, inputValue($event))"><option value="locator">Accessible locator</option><option value="screen">Screen element</option></select></label>
+                @if (targetMode(step) === 'screen') { <label>Screen ID<input type="text" [value]="step.target?.screen ?? ''" (input)="setScreenTarget(step.id, 'screen', inputValue($event))" placeholder="invoice-list"></label><label>Element ID<input type="text" [value]="step.target?.element ?? ''" (input)="setScreenTarget(step.id, 'element', inputValue($event))" placeholder="save-button"></label> }
+                @else { <label>Find by<select [value]="step.target?.by ?? 'label'" (change)="changeLocator(step.id, inputValue($event))"><option value="role">Role</option><option value="label">Label</option><option value="placeholder">Placeholder</option><option value="test_id">Test ID</option><option value="text">Text</option><option value="css">CSS selector</option></select></label>
+                  @if (step.target?.by === 'role') { <label>Role<input type="text" [value]="step.target?.role ?? ''" (input)="setLocatorField(step.id, 'role', inputValue($event))" placeholder="button"></label><label>Name<input type="text" [value]="step.target?.name ?? ''" (input)="setLocatorField(step.id, 'name', inputValue($event))" placeholder="Save invoice"></label> }
+                  @else { <label>Target value<input type="text" [value]="step.target?.value ?? ''" (input)="setLocatorField(step.id, 'value', inputValue($event))" placeholder="Save invoice"></label> }
+                }
+              </ng-template>
+              <!-- Bind selectedness on dynamic options after their value is rendered. A select.value write can run before @for adds its options. -->
+              <ng-template #connectionEditor let-step>
+                @if (step.action !== 'decision') { <label>Continue to<select (change)="setNext(step.id, inputValue($event))"><option value="" [selected]="!step.next">End flow</option>@for (candidate of doc()?.steps ?? []; track candidate.id) { @if (candidate.id !== step.id) { <option [value]="candidate.id" [selected]="candidate.id === step.next">{{candidate.label || candidate.id}}</option> } }</select></label> }
+              </ng-template>
+            </div>
+          } @else { <div class="inspector-empty">Details appear here when a flow is selected.</div> }
+        </aside>
+      </div>
+
+      @if (validation()?.diagnostics?.length) { <section class="validation-panel" aria-live="polite"><h2>Needs attention <span>{{validation()!.diagnostics.length}}</span></h2><ul>@for (item of validation()!.diagnostics; track item.path + item.code) { <li><code>{{item.path}}</code><span>{{item.message}}</span></li> }</ul></section> }
+      @if (snapshot(); as state) { <details class="project-checks"><summary>Project validation <span>{{state.validation.valid ? 'Valid' : 'Needs attention'}}</span></summary><umb-draft-validation-summary [loading]="busy()" [error]="''" [validation]="state.validation" [sourceRevision]="state.source_revision" [draftRevision]="state.draft_revision" [configApply]="state.config_apply" [knowledgeApply]="state.knowledge_apply" [stale]="state.stale"></umb-draft-validation-summary></details> }
+    </section>
+  `,
+  styles: [`
+    :host{display:block;width:min(1600px,100%);color:#edf3f5;font:inherit}*{box-sizing:border-box}button,input,select,textarea{font:inherit}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #f2b185;outline-offset:2px}
+    .studio{display:flex;flex-direction:column;gap:12px;padding:0 0 20px}.workbench-head{min-height:83px;display:flex;align-items:center;justify-content:space-between;gap:18px;border-bottom:1px solid #2a3c48;padding:4px 0 14px}.heading-line{display:flex;align-items:center;gap:11px}.heading h1{margin:0;color:#f2f1e9;font-size:27px;font-weight:560;letter-spacing:-.03em}.heading p{margin:5px 0 0;color:#9fb1b5;font-size:11px}.heading p span{color:#f1a576;margin:0 4px}.local-badge{display:inline-flex;align-items:center;gap:6px;color:#a7e5c5;font-size:9px;font-weight:700;letter-spacing:.13em}.local-badge i{width:6px;height:6px;border-radius:50%;background:#74d0a8}.head-actions{display:flex;align-items:center;gap:8px}.save-state{color:#aebdc0;font-size:10px;min-width:95px}.save-state.dirty{color:#f5bd93}.quiet-button,.primary-button,.publish-button,.add-step{border-radius:5px;min-height:34px;padding:0 12px;font-size:11px;font-weight:650;cursor:pointer}.quiet-button{border:1px solid #425660;background:#142430;color:#d7e0df}.quiet-button:hover{background:#1b303b}.primary-button{border:1px solid #f0a172;background:#f0a172;color:#17252c}.primary-button:hover:not(:disabled){background:#ffc092}.publish-button{border:1px solid #3a6554;background:#26483d;color:#d6f2e3}.publish-button:disabled,.quiet-button:disabled,.primary-button:disabled{opacity:.5;cursor:not-allowed}.banner{padding:9px 12px;border-radius:5px;font-size:11px}.error-banner{border:1px solid #7b4f4b;background:#33292c;color:#ffc0b4}.notice-banner{border:1px solid #435e56;background:#20362f;color:#c4ead5}
+    .workbench{display:grid;grid-template-columns:190px minmax(360px,1fr) 304px;min-height:660px;height:min(76vh,840px);border:1px solid #2d414b;border-radius:7px;background:#12212b;overflow:hidden}.flow-rail{display:flex;flex-direction:column;min-height:0;border-right:1px solid #2c3e48;background:#111f29}.rail-heading{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 15px;color:#91a4aa;font-size:9px;font-weight:750;letter-spacing:.14em}.new-flow{width:25px;height:25px;border:1px solid #465c65;border-radius:4px;background:#192b35;color:#e9a376;font-size:17px;line-height:1;cursor:pointer}.new-flow:hover{border-color:#e9a376;background:#223741}.flow-list{display:grid;align-content:start;gap:2px;padding:0 6px;max-height:38%;overflow:auto}.flow-link{display:flex;align-items:center;gap:9px;width:100%;min-height:51px;padding:7px 8px;border:1px solid transparent;border-radius:5px;text-align:left;color:#c8d3d3;background:transparent;cursor:pointer}.flow-link:hover{background:#192c36}.flow-link.active{border-color:#435960;background:#1b303a;color:#f1f1e9}.flow-icon{width:25px;height:25px;display:grid;place-items:center;flex:none;border-radius:5px;background:#273c44;color:#f0a172;font-size:10px;font-weight:750}.flow-copy{min-width:0;display:grid;gap:3px}.flow-copy b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:650}.flow-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#91a5a9;font-size:9px}.draft-dot{width:6px;height:6px;flex:none;border-radius:50%;background:#f0a172}.rail-empty{padding:10px;color:#a4b4b7;font-size:10px;line-height:1.6}.node-list-details{margin-top:10px;border-top:1px solid #293d47;padding:10px 0 0}.node-list-details summary{display:flex;justify-content:space-between;padding:0 14px;color:#c7d2d2;font-size:10px;font-weight:650;list-style:none;cursor:pointer}.node-list-details summary::-webkit-details-marker{display:none}.node-list-details summary span{color:#91a5a9;font-variant-numeric:tabular-nums}.node-list{display:grid;gap:1px;padding:8px 6px 0;max-height:190px;overflow:auto}.node-list button{display:flex;align-items:center;gap:7px;width:100%;min-height:28px;padding:4px 7px;border:0;border-radius:4px;background:transparent;color:#abbabd;text-align:left;font-size:9px;cursor:pointer}.node-list button:hover,.node-list button.active{background:#20343e;color:#f5f1e8}.node-list button span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.node-list-kind{flex:none;color:#e7a77d;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}.switch-project{margin:auto 13px 13px;padding:8px 0 0;border:0;border-top:1px solid #293d47;background:none;color:#9dafb2;text-align:left;font-size:9px;cursor:pointer}.switch-project:hover{color:#f3a576}.switch-project span{float:right;color:#e6a278}
+    .diagram-workspace{display:flex;flex-direction:column;min-width:0;min-height:0;background:#14242e}.diagram-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:53px;padding:8px 13px;border-bottom:1px solid #2e414a;background:#152630}.flow-title{display:grid;gap:3px;min-width:100px}.flow-title strong{font-size:12px;font-weight:650;color:#f2f1e9}.flow-title span{font-size:9px;color:#94a7ab}.add-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px}.add-step{min-height:28px;padding:0 8px;border:1px solid #3b5059;background:#1a2e38;color:#ccd7d6;font-size:9px}.add-step:hover{border-color:#e9a376;color:#ffd0aa}.canvas-scroll{flex:1;min-height:0;overflow:auto;background-color:#162731;background-image:radial-gradient(#3d4e55 .65px,transparent .65px);background-size:19px 19px;scrollbar-color:#40535c #14242e}.canvas{position:relative;min-width:100%;min-height:100%;}.wires{position:absolute;inset:0;overflow:visible;pointer-events:none}.wire{fill:none;stroke:#789096;stroke-width:1.6;opacity:.84}.wires marker path{fill:#91a7ac}.wire-label{fill:#f0b28b;font-family:inherit;font-size:10px;font-weight:650}.node-card{position:absolute;z-index:1;width:232px;min-height:106px;padding:11px 12px 12px;border:1px solid #455b64;border-radius:6px;background:#20343e;color:#edf2ec;text-align:left;box-shadow:0 7px 20px rgba(3,10,16,.22);cursor:grab;touch-action:none;transition:border-color .16s,box-shadow .16s,background .16s}.node-card:hover{border-color:#d0916c;background:#263d47}.node-card.selected{border-color:#f0a172;box-shadow:0 0 0 2px rgba(240,161,114,.14),0 8px 22px rgba(3,10,16,.3)}.node-card:active{cursor:grabbing}.node-card.decision{border-color:#a47a4c;background:#302f2b}.node-card.run_flow{border-color:#537e74;background:#203b38}.node-card.verify{border-color:#5d7890;background:#233645}.node-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px}.node-type{font-size:8px;font-weight:750;letter-spacing:.12em;color:#e6a77d;text-transform:uppercase}.decision .node-type{color:#f1c887}.run_flow .node-type{color:#a9dfc8}.verify .node-type{color:#b6d4e7}.drag-hint{color:#81969b;font-size:13px}.node-card strong{display:block;padding-right:14px;color:#f0f1e9;font-size:11px;font-weight:650}.node-summary{display:block;overflow:hidden;margin-top:6px;color:#aebdc0;font-size:9px;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}.decision-mark{position:absolute;right:11px;bottom:10px;display:grid;place-items:center;width:20px;height:20px;border:1px solid #b68c55;border-radius:3px;transform:rotate(45deg);color:#f0cc8d;font-size:10px}.canvas-empty{position:absolute;left:50%;top:45%;display:grid;gap:8px;transform:translate(-50%,-50%);color:#d4deda;text-align:center;font-size:12px}.canvas-empty span{color:#9fb0b3;font-size:10px}.canvas-foot{height:28px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-top:1px solid #2b404a;color:#91a5a9;font-size:9px}.canvas-foot i{padding:0 4px;color:#e9a376}.no-flow{display:grid;align-content:center;justify-items:center;gap:10px;height:100%;padding:30px;text-align:center}.no-flow-mark{display:grid;place-items:center;width:38px;height:38px;border:1px solid #715d4d;border-radius:9px;color:#efa576;font-size:20px}.no-flow h2{margin:7px 0 0;color:#f2f1e9;font-size:20px;font-weight:550;letter-spacing:-.02em}.no-flow p{max-width:320px;margin:0;color:#aebdc0;font-size:11px;line-height:1.6}
+    .inspector{display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid #2c3e48;background:#14232d}.inspector-head{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid #2d414b;color:#9baeb1;font-size:9px;font-weight:750;letter-spacing:.14em}.inspect-id{max-width:155px;overflow:hidden;color:#e2a57c;font-size:9px;letter-spacing:.02em;text-overflow:ellipsis;white-space:nowrap}.inspector-scroll{min-height:0;overflow:auto;padding:13px 14px 18px;scrollbar-color:#435660 #14232d}.flow-settings h2,.step-settings h2{margin:0 0 11px;color:#f0f1e9;font-size:13px;font-weight:650}.flow-settings>label,.step-settings>label,.step-settings label{display:grid;gap:5px;margin:0 0 10px;color:#bfcccd;font-size:9px;font-weight:600}.flow-settings input,.step-settings input,.step-settings select,.step-settings textarea,.flow-settings select{width:100%;min-width:0;min-height:31px;padding:6px 8px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:10px}.flow-settings input:focus,.step-settings input:focus,.step-settings select:focus,.step-settings textarea:focus{border-color:#e7a278}.step-settings textarea{resize:vertical;line-height:1.5}.step-settings label small,.flow-settings label small,.mapping-row small,.output-row small{color:#90a4a9;font-size:8px;font-weight:400}.settings-details{margin:10px 0;border-top:1px solid #30434d;border-bottom:1px solid #30434d}.settings-details summary{display:flex;justify-content:space-between;padding:10px 0;color:#c8d2d1;font-size:9px;font-weight:650;cursor:pointer;list-style:none}.settings-details summary::-webkit-details-marker{display:none}.settings-details summary span{color:#8ea2a6;font-size:8px;font-weight:400}.settings-block{padding:9px 0 11px;border-top:1px solid #273c46}.settings-block h3,.mapping-group h3{margin:0 0 8px;color:#d9e0dc;font-size:9px;font-weight:700}.settings-block h3{display:flex;justify-content:space-between}.mapping-row,.output-row{display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #293d47}.mapping-row label,.output-row label{display:grid;gap:3px;flex:1;min-width:0;color:#e0e5e0;font-size:9px}.output-row select{flex:1;max-width:120px}.remove-small{width:23px;height:23px;border:1px solid #43565f;border-radius:4px;background:#192b35;color:#d5b7a5;font-size:15px;cursor:pointer}.remove-small:hover{border-color:#c37b6e;color:#ffc0b4}.inline-add{display:grid;grid-template-columns:minmax(75px,1fr) auto;gap:5px;margin-top:8px}.inline-add input,.inline-add select{min-width:0;height:28px;padding:4px 6px;border:1px solid #3c515a;border-radius:4px;background:#172a34;color:#e4eae5;font-size:9px}.inline-add button{grid-column:2;grid-row:1;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:9px;padding:0 8px;cursor:pointer}.inline-add select{grid-column:1/-1;grid-row:2}.inline-add:has(select[aria-label="Input requirement"]){grid-template-columns:1fr auto}.variable-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}.variable-chips span{padding:4px 6px;border:1px solid #3c555a;border-radius:4px;color:#c8d9d2;font-size:8px}.variable-chips i{margin-left:4px;color:#8ea7a4;font-style:normal}.quiet-help{margin:7px 0;color:#91a4a8;font-size:9px;line-height:1.55}.step-settings{margin-top:13px;padding-top:12px;border-top:1px solid #30434d}.step-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:11px}.type-pill{padding:4px 6px;border:1px solid #4d6167;border-radius:3px;color:#e8a679;font-size:8px;font-weight:750;letter-spacing:.1em;text-transform:uppercase}.type-pill.decision{border-color:#786644;color:#f0ca8e}.type-pill.run_flow{border-color:#456e60;color:#a7dfc4}.type-pill.verify{border-color:#58748a;color:#b6d4e7}.delete-step{border:0;background:none;color:#bd9283;font-size:9px;cursor:pointer}.delete-step:hover{color:#ffc0b4}.mapping-group{margin:10px 0;padding:9px;border:1px solid #334a52;border-radius:5px;background:#172a33}.mapping-group h3{display:flex;justify-content:space-between}.mapping-group h3 span{color:#87aaa0;font-size:8px;font-weight:450}.field-mapping{display:grid;gap:5px;margin-top:9px;padding-top:8px;border-top:1px solid #293e46}.field-mapping>label{display:grid;gap:3px;margin:0;color:#e0e5e0;font-size:9px}.field-mapping>label small{color:#90a4a9;font-size:8px}.field-mapping select,.field-mapping input{width:100%;height:28px;padding:4px 6px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:9px}.unsupported-note{padding:9px;border:1px solid #725f4e;border-radius:4px;background:#292b2a;color:#e9c291;font-size:9px;line-height:1.5}.select-help{padding:10px 0}.inspector-empty{padding:17px;color:#95a7ab;font-size:10px;line-height:1.6}.validation-panel,.project-checks{border:1px solid #584744;border-radius:5px;background:#1a292f}.validation-panel{padding:12px 14px}.validation-panel h2{display:flex;justify-content:space-between;margin:0 0 8px;color:#f1b7a2;font-size:11px}.validation-panel h2 span{font-size:10px}.validation-panel ul{display:grid;gap:6px;margin:0;padding:0;list-style:none}.validation-panel li{display:flex;gap:12px;color:#c6d1cf;font-size:9px;line-height:1.4}.validation-panel code{flex:0 0 210px;color:#e4a37a;font-size:8px}.project-checks{padding:0 13px;border-color:#30434d;background:#15252e}.project-checks summary{padding:10px 0;color:#b8c7c7;font-size:10px;font-weight:650;cursor:pointer}.project-checks summary span{float:right;color:#a5ddbe;font-weight:500}.project-checks umb-draft-validation-summary{display:block;padding-bottom:12px}.project-checks :host{display:block}
+    @media(max-width:1180px){.workbench{grid-template-columns:170px minmax(320px,1fr) 280px}.node-card{width:214px}.add-actions{max-width:60%}}
+    @media(max-width:900px){.workbench{grid-template-columns:160px minmax(340px,1fr);height:auto;min-height:700px}.inspector{grid-column:1/-1;border-left:0;border-top:1px solid #2c3e48;max-height:560px}.flow-rail{grid-row:1/3}.diagram-workspace{min-height:540px}.workbench-head{align-items:flex-start;flex-direction:column}.head-actions{width:100%;justify-content:flex-end}.save-state{margin-right:auto}}
+    @media(max-width:600px){.studio{gap:8px}.workbench{grid-template-columns:1fr;min-height:0;height:auto}.flow-rail{grid-row:auto;border-right:0;border-bottom:1px solid #2c3e48}.flow-list{display:flex;max-height:106px;overflow:auto}.flow-link{min-width:150px;width:auto}.node-list-details{display:none}.switch-project{margin-top:10px}.diagram-workspace{min-height:560px}.diagram-toolbar{align-items:flex-start;flex-direction:column}.add-actions{max-width:none;justify-content:flex-start}.canvas-foot span:last-child{display:none}.inspector{grid-column:auto;max-height:none}.head-actions{flex-wrap:wrap;gap:5px}.save-state{min-width:80px;font-size:9px}.heading p{font-size:10px}}
+    .env-add{grid-template-columns:1fr 1fr auto}.env-add button{grid-column:1/-1;grid-row:2}.precondition-card{margin:9px 0;padding:8px;border:1px solid #344a54;border-radius:5px;background:#172932}.precondition-card label{display:grid;gap:5px;margin:8px 0;color:#becbcb;font-size:9px}.precondition-head{display:flex;align-items:center;justify-content:space-between;color:#e5a87d;font-size:9px}.add-precondition{margin-top:7px;padding:6px 8px;border:1px solid #465b63;border-radius:4px;background:#1b3039;color:#e8ad82;font-size:9px;cursor:pointer}.capture-option,.stop-option{display:flex;align-items:center;gap:7px;margin:7px 0;color:#c1cecc;font-size:9px}.capture-option input,.stop-option input{width:13px;height:13px;min-height:0;padding:0;accent-color:#e9a376}.stop-option small{color:#8da2a5;font-size:8px}.switch-project svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.drag-hint svg{width:14px;height:14px;fill:currentColor}.no-flow-mark svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.remove-small svg{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round}
+    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+  `]
+})
+export class WorkflowStudioComponent implements OnChanges {
+  @Input() projectId = '';
+  @Input() projectName = 'Workspace';
+  @Output() switchProject = new EventEmitter<void>();
+  readonly snapshot = signal<StudioDraftSnapshot | null>(null);
+  readonly validation = signal<StudioValidation | null>(null);
+  readonly doc = signal<WorkflowDoc | null>(null);
+  readonly selectedPath = signal('');
+  readonly selectedStepId = signal('');
+  readonly dirty = signal(false);
+  readonly busy = signal(false);
+  readonly error = signal('');
+  readonly notice = signal('');
+  readonly inputNameDraft = signal('');
+  readonly inputRequiredDraft = signal('required');
+  readonly outputNameDraft = signal('');
+  readonly flowOutputVariableDraft = signal('');
+  readonly variableNameDraft = signal('');
+  readonly envVariableNameDraft = signal('');
+  readonly envNameDraft = signal('');
+  readonly points = signal<Record<string, DiagramPoint>>({});
+  private drag: { id: string; offsetX: number; offsetY: number; canvas: HTMLElement } | null = null;
+  private flowFiles = signal<WorkflowFile[]>([]);
+  constructor(private readonly api: StudioDraftApi) {}
+
+  ngOnChanges(): void { if (this.projectId) void this.load(); }
+  async load(): Promise<void> {
+    this.error.set(''); this.notice.set('');
+    try { const data = await this.api.get(); this.snapshot.set(data); this.validation.set(data.validation); this.flowFiles.set(readWorkflowFiles(data.files));
+      const selected = this.flowFiles().find(flow => flow.path === this.selectedPath()) ?? this.flowFiles()[0];
+      if (selected) this.openFlow(selected); else { this.selectedPath.set(''); this.doc.set(null); this.selectedStepId.set(''); }
+      this.dirty.set(false);
+    } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not load workflow drafts.'); }
+  }
+  flows(): WorkflowFile[] { return this.flowFiles(); }
+  selectedStep(): any | null { return this.doc()?.steps.find(step => step.id === this.selectedStepId()) ?? null; }
+  flowInputs(): Array<{ name: string; value: any }> { return Object.entries(this.doc()?.inputs ?? {}).map(([name, value]) => ({ name, value })); }
+  flowOutputs(): Array<{ name: string; value: any }> { return Object.entries(this.doc()?.outputs ?? {}).map(([name, value]) => ({ name, value })); }
+  flowVariables(): string[] { return Object.entries(this.doc()?.variables ?? {}).filter(([, value]: [string, any]) => value?.source === 'flow').map(([name]) => name).sort(); }
+  allVariables(): string[] { const doc = this.doc(); return [...new Set([...Object.keys(doc?.variables ?? {}), ...Object.keys(doc?.inputs ?? {})])].sort(); }
+  environmentVariables(): Array<{ name: string; value: any }> { return Object.entries(this.doc()?.variables ?? {}).filter(([, value]: [string, any]) => typeof value?.from_env === 'string').map(([name, value]) => ({ name, value })); }
+  preconditions(): any[] { return this.doc()?.preconditions ?? []; }
+  nodeKind(step: any): string { return nodeKind(step); }
+  nodeKindLabel(step: any): string { return ({ action: 'Action', decision: 'Decision', run_flow: 'Run flow', verify: 'Verify', unsupported: 'Unsupported' } as Record<string, string>)[nodeKind(step)] ?? 'Step'; }
+  canvasNodes(): CanvasNode[] { const doc = this.doc(); if (!doc) return []; const points = this.points(); return doc.steps.map(step => ({ id: step.id, action: step.action, label: step.label, kind: nodeKind(step), title: nodeTitle(step), x: points[step.id]?.x ?? 64, y: points[step.id]?.y ?? 64, selected: step.id === this.selectedStepId() })); }
+  edges(): ReturnType<typeof flowEdges> { return this.doc() ? flowEdges(this.doc()!) : []; }
+  canvasWidth(): number { return Math.max(780, ...Object.values(this.points()).map(point => point.x + 330)); }
+  canvasHeight(): number { return Math.max(560, ...Object.values(this.points()).map(point => point.y + 180)); }
+  edgePath(from: string, to: string): string { const points = this.points(), a = points[from], b = points[to]; if (!a || !b) return ''; const x1 = a.x + 232, y1 = a.y + 54, x2 = b.x, y2 = b.y + 54, bend = Math.max(45, Math.abs(x2 - x1) * .46); return `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2 - 8} ${y2}`; }
+  edgeLabelX(from: string, to: string): number { const a = this.points()[from], b = this.points()[to]; return a && b ? (a.x + b.x + 232) / 2 - 12 : 0; }
+  edgeLabelY(from: string, to: string): number { const a = this.points()[from], b = this.points()[to]; return a && b ? (a.y + b.y) / 2 + 44 : 0; }
+  nodeSummary(id: string): string { const step = this.doc()?.steps.find(item => item.id === id); if (!step) return ''; if (step.action === 'decision') return `${step.variable || 'Choose a variable'} · ${step.operator === 'equals' ? 'equals' : 'has value'}`; if (step.action === 'run_flow') return this.flows().find(flow => flow.doc.id === step.workflow_id)?.doc.name ?? step.workflow_id; if (step.action === 'assert') return `${step.condition}${step.capture_as ? ` · captures ${step.capture_as}` : ''}`; if (step.action === 'navigate') return step.path; if (step.target?.by) return `${step.target.by}: ${step.target.value ?? step.target.role ?? ''}`; if (step.target?.screen) return `${step.target.screen} / ${step.target.element}`; return step.direction ?? step.condition ?? ''; }
+  inputValue(event: Event): string { return (event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value; }
+  checked(event: Event): boolean { return (event.target as HTMLInputElement).checked; }
+  numberValue(event: Event): number { return Number((event.target as HTMLInputElement).value); }
+  private openFlow(file: WorkflowFile): void { this.selectedPath.set(file.path); this.doc.set(structuredClone(file.doc)); this.selectedStepId.set(file.doc.steps[0]?.id ?? ''); this.points.set(readLayout(this.projectId, file.doc.id, file.doc)); this.dirty.set(false); this.validation.set(this.snapshot()?.validation ?? null); }
+  selectFlow(path: string): void { if (path === this.selectedPath()) return; if (this.dirty() && !confirm('Discard your unsaved diagram changes?')) return; const file = this.flows().find(item => item.path === path); if (file) this.openFlow(file); }
+  selectStep(id: string): void { this.selectedStepId.set(id); }
+  async reload(): Promise<void> { if (this.dirty() && !confirm('Discard your unsaved diagram changes and reload the project?')) return; await this.load(); }
+  private mutate(update: (doc: WorkflowDoc) => void): void { const old = this.doc(); if (!old) return; const next = structuredClone(old); update(next); this.doc.set(next); this.dirty.set(true); this.reflowMissingPoints(next); }
+  private reflowMissingPoints(doc: WorkflowDoc): void { const layout = { ...this.points() }; const automatic = readLayout('__no_saved_layout__', `__${Date.now()}__`, doc); for (const step of doc.steps) if (!layout[step.id]) layout[step.id] = automatic[step.id] ?? { x: 64 + Object.keys(layout).length * 270, y: 64 }; this.points.set(layout); }
+  setWorkflowField(key: string, value: string): void { this.mutate(doc => { (doc as any)[key] = value; }); }
+  setOptionalWorkflowField(key: string, value: string): void { this.mutate(doc => { if (value.trim()) doc[key] = value.trim(); else delete doc[key]; }); }
+  setOptionalNumberField(id: string, key: string, value: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; if (value === '') delete step[key]; else step[key] = Number(value); }); }
+  setRequirement(key: 'role', value: string): void { this.mutate(doc => { doc.requires ??= {}; if (value.trim()) doc.requires[key] = value.trim(); else delete doc.requires[key]; if (!doc.requires.role && !doc.requires.environment?.length) delete doc.requires; }); }
+  setEnvironments(value: string): void { this.mutate(doc => { const environment = value.split(',').map(item => item.trim()).filter(Boolean); doc.requires ??= {}; if (environment.length) doc.requires.environment = environment; else delete doc.requires.environment; if (!doc.requires.role && !doc.requires.environment?.length) delete doc.requires; }); }
+  addEnvironmentVariable(): void { const name = this.envVariableNameDraft().trim(), envName = this.envNameDraft().trim(); if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(name) || !/^[A-Z_][A-Z0-9_]{0,127}$/.test(envName)) { this.error.set('Use a simple variable name and an uppercase process variable name, such as USERNAME and APP_USER.'); return; } this.mutate(doc => { doc.variables ??= {}; doc.variables[name] = { from_env: envName }; }); this.envVariableNameDraft.set(''); this.envNameDraft.set(''); this.error.set(''); }
+  removeEnvironmentVariable(name: string): void { this.mutate(doc => { if (typeof doc.variables?.[name]?.from_env === 'string') delete doc.variables[name]; }); }
+  addPrecondition(): void { this.mutate(doc => { doc.preconditions ??= []; if (doc.preconditions.length >= 20) return; doc.preconditions.push({ condition: 'visible', target: { by: 'test_id', value: 'ready' } }); }); }
+  removePrecondition(index: number): void { this.mutate(doc => { doc.preconditions?.splice(index, 1); if (!doc.preconditions?.length) delete doc.preconditions; }); }
+  setPreconditionField(index: number, key: string, value: unknown): void { this.mutate(doc => { const check = doc.preconditions?.[index]; if (!check) return; if (value === '' && ['match', 'expected'].includes(key)) delete check[key]; else check[key] = value; }); }
+  changePreconditionCondition(index: number, condition: string): void { this.mutate(doc => { const check = doc.preconditions?.[index]; if (!check) return; check.condition = condition; delete check.expected; delete check.match; if (condition === 'url_matches') delete check.target; else check.target ??= { by: 'test_id', value: 'ready' }; if (['text', 'value', 'url_matches'].includes(condition)) check.expected = ''; if (condition === 'count') check.expected = 1; }); }
+  changePreconditionTargetMode(index: number, mode: string): void { this.mutate(doc => { const check = doc.preconditions?.[index]; if (check) check.target = mode === 'screen' ? { screen: '', element: '' } : { by: 'test_id', value: '' }; }); }
+  changePreconditionLocator(index: number, by: string): void { this.mutate(doc => { const check = doc.preconditions?.[index]; if (check) check.target = by === 'role' ? { by, role: 'button' } : { by, value: '' }; }); }
+  setPreconditionTarget(index: number, key: string, value: string): void { this.mutate(doc => { const target = doc.preconditions?.[index]?.target; if (!target) return; if (!value && key === 'name') delete target[key]; else target[key] = value; }); }
+  failureCaptureEnabled(mode: 'snapshot' | 'screenshot' | 'console_errors'): boolean { return this.doc()?.on_failure?.capture?.includes(mode) ?? false; }
+  toggleFailureCapture(mode: 'snapshot' | 'screenshot' | 'console_errors', enabled: boolean): void { this.mutate(doc => { doc.on_failure ??= { stop: true }; const selected = new Set(doc.on_failure.capture ?? []); if (enabled) selected.add(mode); else selected.delete(mode); if (selected.size) doc.on_failure.capture = [...selected]; else delete doc.on_failure.capture; doc.on_failure.stop = true; }); }
+  setStepField(id: string, key: string, value: unknown): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; if (value === '' && ['label', 'next', 'capture_as', 'value'].includes(key)) delete step[key]; else step[key] = value; }); }
+  private graphDocument(): WorkflowDoc | null { const current = this.doc(); if (!current) return null; const next = structuredClone(current); connectGraph(next); this.doc.set(next); this.dirty.set(true); return next; }
+  private newId(doc: WorkflowDoc): string { let n = 1, candidate = ''; const ids = new Set(doc.steps.map(step => step.id)); do { candidate = `step_${n++}`; } while (ids.has(candidate)); return candidate; }
+  private appendConnected(step: any, doc: WorkflowDoc): void {
+    connectGraph(doc); const selected = doc.steps.find(item => item.id === this.selectedStepId());
+    if (selected && selected.action === 'decision') { const previousTrue = selected.on_true; selected.on_true = step.id; if (step.action === 'decision') step.on_true = previousTrue; else step.next = previousTrue; }
+    else if (selected) { if (selected.next) step.next = selected.next; else delete step.next; selected.next = step.id; }
+    else { const terminal = [...doc.steps].reverse().find(item => item.action === 'decision' ? false : !item.next); if (terminal) terminal.next = step.id; }
+    doc.steps.push(step);
+  }
+  addNode(kind: NodeCategory): void {
+    const current = this.doc(); if (!current) return;
+    const doc = structuredClone(current); connectGraph(doc); const id = this.newId(doc);
+    if (kind === 'decision') {
+      const variable = this.flowVariables()[0] ?? 'flowValue';
+      if (!doc.variables) doc.variables = {};
+      if (!doc.variables[variable]) doc.variables[variable] = { source: 'flow', type: 'string' };
+      if (!doc.inputs) doc.inputs = {}; if (!doc.inputs[variable]) doc.inputs[variable] = { type: 'string', required: false };
+      const verifyId = this.newId({ ...doc, steps: [...doc.steps, { id }] });
+      const decision = { id, label: 'Choose a path', action: 'decision', variable, operator: 'present', on_true: verifyId, on_false: verifyId };
+      this.appendConnected(decision, doc);
+      doc.steps.push({ id: verifyId, label: 'Continue', action: 'assert', condition: 'visible', target: { by: 'label', value: 'Element' }, next: undefined });
+      delete doc.steps.at(-1)!.next;
+      this.doc.set(doc); this.selectedStepId.set(id); this.dirty.set(true); this.reflowMissingPoints(doc); return;
+    }
+    if (kind === 'run_flow') {
+      const child = this.flows().find(flow => flow.path !== this.selectedPath());
+      const step = { id, label: 'Run reusable flow', action: 'run_flow', workflow_id: child?.doc.id ?? 'choose-flow', inputs: {}, outputs: {} };
+      this.appendConnected(step, doc); this.doc.set(doc); this.selectedStepId.set(id); this.dirty.set(true); this.reflowMissingPoints(doc); return;
+    }
+    const step = kind === 'verify'
+      ? { id, label: 'Verify result', action: 'assert', condition: 'visible', target: { by: 'label', value: 'Element' } }
+      : { id, label: 'Click a control', action: 'click', target: { by: 'role', role: 'button', name: 'Continue' } };
+    this.appendConnected(step, doc); this.doc.set(doc); this.selectedStepId.set(id); this.dirty.set(true); this.reflowMissingPoints(doc);
+  }
+  removeStep(id: string): void {
+    this.mutate(doc => {
+      const index = doc.steps.findIndex(step => step.id === id); if (index < 0) return;
+      const removed = doc.steps[index]!; const fallback = removed.action === 'decision' ? removed.on_false : removed.next;
+      for (const step of doc.steps) {
+        if (step.action === 'decision') { if (step.on_true === id) step.on_true = fallback || step.on_false; if (step.on_false === id) step.on_false = fallback || step.on_true; }
+        else if (step.next === id) { if (fallback && fallback !== step.id) step.next = fallback; else delete step.next; }
+      }
+      doc.steps.splice(index, 1); if (!doc.steps.length) delete doc.control_flow; else if (doc.control_flow?.start === id) doc.control_flow.start = doc.steps[0]!.id;
+      const layout = { ...this.points() }; delete layout[id]; this.points.set(layout); this.selectedStepId.set(doc.steps[Math.max(0, index - 1)]?.id ?? doc.steps[0]?.id ?? '');
+    });
+  }
+  changeAction(id: string, action: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (step) changeWorkflowAction(step, action); }); }
+  changeVerifyCondition(id: string, condition: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; step.condition = condition; for (const key of ['expected', 'match', 'capture_as']) delete step[key]; if (['text', 'value', 'url_matches'].includes(condition)) step.expected = ''; if (condition === 'count') step.expected = 1; if (condition === 'url_matches') delete step.target; else if (!step.target) step.target = { by: 'label', value: 'Element' }; }); }
+  changeDecisionOperator(id: string, operator: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; step.operator = operator; if (operator === 'present') delete step.value; else step.value = ''; }); }
+  changeSubflow(id: string, workflowId: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; step.workflow_id = workflowId; const child = this.flows().find(flow => flow.doc.id === workflowId); step.inputs = {}; step.outputs = {}; if (!child) return; for (const [name] of Object.entries(child.doc.inputs ?? {})) step.inputs[name] = { value: '' }; for (const [name] of Object.entries(child.doc.outputs ?? {})) { let variable = name; if (!doc.variables) doc.variables = {}; if (!doc.variables[variable]) doc.variables[variable] = { source: 'flow', type: 'string' }; step.outputs[name] = variable; } }); }
+  childFlow(id: string): WorkflowDoc | null { return this.flows().find(flow => flow.doc.id === id)?.doc ?? null; }
+  childInputMappings(step: any, child: WorkflowDoc): Array<{ name: string; required: boolean; mapping: any }> { return Object.entries(child.inputs ?? {}).map(([name, value]: [string, any]) => ({ name, required: value.required !== false, mapping: step.inputs?.[name] ?? { value: '' } })); }
+  childOutputMappings(step: any, child: WorkflowDoc): Array<{ name: string; variable: string }> { return Object.keys(child.outputs ?? {}).map(name => ({ name, variable: step.outputs?.[name] ?? '' })); }
+  setInputMappingMode(stepId: string, name: string, mode: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === stepId); if (!step) return; if (mode === 'variable') step.inputs[name] = { variable: '' }; else step.inputs[name] = { value: '' }; }); }
+  setInputMapping(stepId: string, name: string, mode: 'variable' | 'value', value: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === stepId); if (step) step.inputs[name] = mode === 'variable' ? { variable: value } : { value }; }); }
+  setOutputMapping(stepId: string, name: string, value: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === stepId); if (!step) return; if (!value) delete step.outputs[name]; else { if (!doc.variables) doc.variables = {}; if (!doc.variables[value]) doc.variables[value] = { source: 'flow', type: 'string' }; step.outputs[name] = value; } }); }
+  setNext(id: string, target: string): void { this.mutate(doc => { connectGraph(doc); const step = doc.steps.find(item => item.id === id); if (!step) return; if (target) step.next = target; else delete step.next; }); }
+  targetMode(step: any): string { return step.target?.screen ? 'screen' : 'locator'; }
+  changeTargetMode(id: string, mode: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; step.target = mode === 'screen' ? { screen: '', element: '' } : { by: 'label', value: '' }; }); }
+  setScreenTarget(id: string, key: 'screen' | 'element', value: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (step) { if (!step.target || !step.target.screen) step.target = { screen: '', element: '' }; step.target[key] = value; } }); }
+  changeLocator(id: string, by: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; step.target = by === 'role' ? { by, role: 'button', name: '' } : { by, value: '' }; }); }
+  setLocatorField(id: string, key: string, value: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (step?.target?.by) { if (value === '' && key === 'name') delete step.target[key]; else step.target[key] = value; } }); }
+  setCaptureVariable(id: string, name: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; if (!doc.variables) doc.variables = {}; if (name) { doc.variables[name] ??= { source: 'flow', type: 'string' }; step.capture_as = name; } else delete step.capture_as; }); }
+  addFlowInput(): void { const name = this.inputNameDraft().trim(); if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(name)) { this.error.set('Use a simple input name, such as invoiceId.'); return; } this.mutate(doc => { doc.inputs ??= {}; doc.variables ??= {}; doc.inputs[name] = { type: 'string', required: this.inputRequiredDraft() === 'required' }; doc.variables[name] = { source: 'flow', type: 'string' }; }); this.inputNameDraft.set(''); this.error.set(''); }
+  removeFlowInput(name: string): void { this.mutate(doc => { delete doc.inputs?.[name]; if (doc.variables?.[name]?.source === 'flow') delete doc.variables[name]; }); }
+  addFlowVariable(): void { const name = this.variableNameDraft().trim(); if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(name)) { this.error.set('Use a simple variable name, such as invoiceId.'); return; } this.mutate(doc => { doc.variables ??= {}; doc.variables[name] = { source: 'flow', type: 'string' }; }); this.variableNameDraft.set(''); this.error.set(''); }
+  addFlowOutput(): void { const name = this.outputNameDraft().trim(), variable = this.flowOutputVariableDraft(); if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(name) || !variable) { this.error.set('Give the output a name and choose its source variable.'); return; } this.mutate(doc => { doc.outputs ??= {}; doc.outputs[name] = { type: 'string', from_variable: variable }; }); this.outputNameDraft.set(''); this.error.set(''); }
+  setFlowOutput(name: string, variable: string): void { this.mutate(doc => { if (doc.outputs?.[name] && variable) doc.outputs[name].from_variable = variable; }); }
+  removeFlowOutput(name: string): void { this.mutate(doc => { delete doc.outputs?.[name]; }); }
+
+  newFlow(): void {
+    const snapshot = this.snapshot(); if (!snapshot) { this.error.set('Load the project before creating a flow.'); return; }
+    if (this.dirty() && !confirm('Discard your unsaved diagram changes and create a new flow?')) return;
+    let id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}`, suffix = 1;
+    const existing = new Set(this.flows().map(flow => flow.doc.id)); while (existing.has(id)) id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}_${suffix++}`;
+    const doc = createWorkflow(id); const filePath = `knowledge/workflows/${id}.yaml`;
+    this.flowFiles.set([...this.flowFiles(), { path: filePath, doc, isDraft: true }]); this.selectedPath.set(filePath); this.doc.set(doc); this.selectedStepId.set(doc.steps[0]!.id); this.points.set(readLayout(this.projectId, doc.id, doc)); this.dirty.set(true); this.notice.set('New flow created in the editor. Save draft to validate it.');
+  }
+  async saveDraft(): Promise<void> {
+    const current = this.doc(), state = this.snapshot(); if (!current || !state) return;
+    if (state.stale) { this.error.set('Project YAML changed outside Studio. Reload the project before saving.'); return; }
+    this.busy.set(true); this.error.set(''); this.notice.set('');
+    try {
+      const result = await this.api.save({ base_revision: state.source_revision, draft_revision: state.draft_revision, changes: [{ path: this.selectedPath(), content: dumpWorkflow(current) }] });
+      if (result.stale) throw new Error('Project YAML changed outside Studio. Reload before saving.');
+      if (!result.draft_revision) throw new Error('Studio saved the file without creating a draft revision. Reload the project and try again.');
+      const valid = await this.api.validate(result.draft_revision);
+      const refreshed = await this.api.get(); this.snapshot.set(refreshed); this.validation.set(valid); this.flowFiles.set(readWorkflowFiles(refreshed.files));
+      const active = this.flowFiles().find(flow => flow.path === this.selectedPath()); if (active) this.doc.set(structuredClone(active.doc));
+      this.dirty.set(false); writeLayout(this.projectId, current.id, this.points());
+      this.notice.set(valid.valid ? 'Draft saved and validated. It is not active until you publish it.' : 'Draft saved. Resolve the validation issues below before publishing.');
+    } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not save the workflow draft.'); }
+    finally { this.busy.set(false); }
+  }
+  async publish(): Promise<void> {
+    const state = this.snapshot(); if (!state?.draft_revision || !state.validation.valid || state.stale || this.dirty()) { this.error.set('Save and validate a clean draft before publishing.'); return; }
+    this.busy.set(true); this.error.set(''); this.notice.set('');
+    try { const result = await this.api.publish(state.source_revision, state.draft_revision); await this.load(); this.notice.set(result.published ? 'Validated workflows published to the current project.' : 'The workflow draft was not published.'); }
+    catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not publish the workflow draft.'); }
+    finally { this.busy.set(false); }
+  }
+  @HostListener('window:pointermove', ['$event']) moveDrag(event: PointerEvent): void { if (!this.drag) return; const rect = this.drag.canvas.getBoundingClientRect(); const x = Math.max(20, Math.round(event.clientX - rect.left - this.drag.offsetX)), y = Math.max(20, Math.round(event.clientY - rect.top - this.drag.offsetY)); this.points.set({ ...this.points(), [this.drag.id]: { x, y } }); this.dirty.set(true); }
+  @HostListener('window:pointerup') endDrag(): void { this.drag = null; }
+  beginDrag(event: PointerEvent, id: string): void { if ((event.target as HTMLElement).closest('input,select,textarea')) return; const canvas = (event.currentTarget as HTMLElement).parentElement; if (!canvas) return; const rect = (event.currentTarget as HTMLElement).getBoundingClientRect(); this.drag = { id, offsetX: event.clientX - rect.left, offsetY: event.clientY - rect.top, canvas }; }
+}

@@ -7,15 +7,16 @@
     "typecheck": "ngc -p tsconfig.app.json"
   },
   "dependencies": {
-    "@fontsource-variable/ibm-plex-sans": "5.3.0",
     "@angular/common": "21.2.27",
     "@angular/compiler": "21.2.27",
     "@angular/core": "21.2.27",
     "@angular/platform-browser": "21.2.27",
+    "@fontsource-variable/ibm-plex-sans": "5.3.0",
     "@ui-sdk/angular": "0.1.0-beta.24",
     "@ui-sdk/core": "0.1.0-beta.24",
     "rxjs": "7.8.2",
     "tslib": "2.8.1",
+    "yaml": "2.8.0",
     "zone.js": "0.15.1"
   },
   "devDependencies": {

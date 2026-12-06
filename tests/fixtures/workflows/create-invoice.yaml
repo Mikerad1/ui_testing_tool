@@ -1,0 +1,25 @@
+schema_version: 1
+kind: workflow
+id: create-invoice
+name: Create invoice
+variables:
+  invoiceId:
+    source: flow
+    type: string
+outputs:
+  invoiceId:
+    type: string
+    from_variable: invoiceId
+control_flow:
+  start: capture-invoice-number
+steps:
+  - id: capture-invoice-number
+    label: Read the created invoice number
+    action: assert
+    condition: text
+    target:
+      by: test_id
+      value: invoice-number
+    expected: INV-
+    match: contains
+    capture_as: invoiceId
