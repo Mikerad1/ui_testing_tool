@@ -16,6 +16,7 @@ import type { Store } from '../memory/store.js';
 import type { LearningWriter } from '../memory/learning-writer.js';
 import type { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
+import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
@@ -477,6 +478,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     browserTool('browser_keyboard','Press a keyboard key',{key:z.string().min(1).max(100),target:target.optional(),expected_revision:z.number().int().nonnegative().optional()},async a=>{if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');const approval=await authorize('keyboard',a.target,a.expected_revision,session);try{return approval?await browser.performCaptured('keyboard',approval.handle,a.key):browser.keyboard(a.key,a.target);}finally{await approval?.release();}});
     browserTool('browser_upload','Upload a project file to a target',{target,project_relative_path:z.string().min(1).max(1024),expected_revision:z.number().int().nonnegative().optional()},async a=>{if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');const approval=await authorize('upload',a.target,a.expected_revision,session);try{return approval?await browser.uploadCaptured(approval.handle,a.project_relative_path):browser.upload(a.target,a.project_relative_path);}finally{await approval?.release();}});
      const configuredAuthId=()=>config.application_auth?.mode==='workflow'?config.application_auth.workflow_id:undefined;
+      strictTool('workflow_guidance','Read compact prerequisite, next-step and verification guidance from active published workflow YAML. Drafts and operator notes are excluded; this call never touches the browser or runs a workflow.',z.object({goal:z.string().max(200).optional(),screen_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/).optional(),workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/).optional(),step_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/).optional(),run_id:z.string().min(1).max(100).optional()}).strict().refine(value=>Boolean(value.run_id||value.goal||value.screen_id||value.workflow_id||value.step_id),'Provide a goal, screen_id, workflow_id, step_id, or run_id.'),a=>workflowGuidance(store,a));
+      strictTool('test_workflow_refresh','Explicitly queue a newer published revision for the named active run at a compatible checkpoint. Use a refresh_target_step_id from workflow_guidance; it applies only when the runner reaches and revalidates that checkpoint. Completed steps are preserved and never replayed. Existing approvals still apply.',z.object({run_id:z.string().min(1).max(100),checkpoint_step_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),expected_revision:z.string().regex(/^[a-f0-9]{64}$/)}).strict(),a=>refreshWorkflowRun(store,a));
       strictTool('application_sign_in','Sign into the configured application using its declared authentication workflow',z.object({expected_revision:z.number().int().nonnegative().optional()}).strict(),a=>{const id=configuredAuthId();if(!id)throw Error('Application authentication workflow is not configured');return runBrowser(()=>{coordination.requireWorkflow(selected().config.project.id,session.id,id);assertApplicationReady();return runWorkflow({store,browser,session,workflowId:id,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});});});
       tool('test_run_workflow','Run a YAML-authored deterministic workflow',{workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),role:z.string().max(125).optional(),environment:z.string().max(100).optional(),inputs:z.record(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),z.string().max(10_000)).refine(value=>Object.keys(value).length<=20,'Too many workflow inputs').optional(),expected_revision:z.number().int().nonnegative()},a=>runBrowser(()=>{coordination.requireWorkflow(selected().config.project.id,session.id,a.workflow_id);assertApplicationReady();return runWorkflow({store,browser,session,workflowId:a.workflow_id,role:a.role,environment:a.environment,inputs:a.inputs,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});}));
     browserTool('browser_scroll', 'Scroll page', { direction: z.enum(['up', 'down']), amount: z.number().int().min(1).max(3000).optional() }, a => browser.scroll(a.direction, a.amount));
@@ -591,6 +594,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
             else{studioJson(res,404,{error:'unknown_project'});return;}
             studioJson(res,200,state(session));return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/workflow-runs'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
+            if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            studioJson(res,200,{runs:project.store.listBlockedWorkflowRuns(12)});return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/draft'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}

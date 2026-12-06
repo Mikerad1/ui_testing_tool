@@ -6,6 +6,7 @@ import { parse } from 'yaml';
 import { validateKnowledgeContents, KnowledgeContentValidationError } from '../src/knowledge/reconcile.js';
 import { parseWorkflowDocument, workflowSchema, type WorkflowDocument } from '../src/workflow/contract.js';
 import { runWorkflow } from '../src/workflow/runner.js';
+import { workflowGuidance } from '../src/workflow/guidance.js';
 import type { Store } from '../src/memory/store.js';
 import type { BrowserController } from '../src/browser/controller.js';
 
@@ -59,13 +60,16 @@ test('rejects missing nested workflow refs, incompatible mappings, and recursive
 });
 
 function fakeRunner(workflows: Map<string, WorkflowDocument>) {
-  const nodes = new Map([...workflows].map(([id, doc]) => [id, { id: `node-${id}`, origin: 'yaml', attributes_json: JSON.stringify(doc) }]));
+  const nodes = new Map([...workflows].map(([id, doc]) => [id, { id: `node-${id}`, content_hash: 'a'.repeat(64), origin: 'yaml', attributes_json: JSON.stringify(doc) }]));
   const attempts: Array<Record<string, unknown>> = [], values: Array<Record<string, unknown>> = [], actions: Array<Record<string, unknown>> = [];
   let sequence = 0;
   const store = {
     currentYamlWorkflow: (id: string) => nodes.get(id),
     workflowSnapshotHash: (id: string) => nodes.has(id) ? `hash-${id}` : undefined,
     createRun: () => 'run-graph',
+    beginWorkflowRunState: () => undefined,
+    setWorkflowRunCheckpoint: () => undefined,
+    claimWorkflowRunCheckpoint: () => null,
     createWorkflowStepAttempt: (value: Record<string, unknown>) => { attempts.push({ ...value }); },
     finishWorkflowStepAttempt: (value: Record<string, unknown>) => { const index = attempts.findLastIndex(item => item.stepId === value.stepId && item.attempt === value.attempt); if (index >= 0) attempts[index] = { ...attempts[index], ...value }; },
     getRunReport: () => ({ stepAttempts: attempts }),
@@ -81,8 +85,9 @@ function fakeRunner(workflows: Map<string, WorkflowDocument>) {
     navigate: async () => undefined,
     scroll: async () => undefined,
     waitFor: async () => undefined,
-    assertCondition: async (condition: string) => condition === 'text'
+    assertCondition: async (condition: string, _target?: unknown, expected?: string | number) => condition === 'text'
       ? { passed: true, observedCount: 1, observedValue: 'INV-42' }
+      : condition === 'count' && expected === 0 ? { passed: true, observedCount: 0 }
       : { passed: true, observedCount: 1 },
     act: async (action: string, target: unknown, value?: string) => { actions.push({ action, target, value, order: ++sequence }); },
     type: async (target: unknown, value: string) => { actions.push({ action: 'type', target, value, order: ++sequence }); },
@@ -111,6 +116,41 @@ test('runner reuses a supplied invoice and only takes the create-invoice branch 
   assert(!JSON.stringify(withoutExisting.values).includes('INV-42'));
   assert((created.step_attempts as any[]).some(item => item.stepId.startsWith('sub_') && item.stepId.endsWith('_capture-invoice-number')));
   assert((created.step_attempts as any[]).some(item => item.stepId === 'create-invoice' && item.action === 'run_flow'));
+});
+
+test('guidance distinguishes existing-invoice, missing-invoice and expected-negative paths', async () => {
+  const workflows = await parsedFixtures();
+  const negative = parseWorkflowDocument({ schema_version: 1, kind: 'workflow', id: 'invoice-absent-negative', name: 'Invoice absence assertion', steps: [{ id: 'assert-no-invoice', action: 'assert', condition: 'count', target: { by: 'test_id', value: 'invoice-row' }, expected: 0 }] });
+  workflows.set(negative.id, negative);
+  const nodes = new Map([...workflows].map(([id, doc]) => [id, { id: `node-${id}`, origin: 'yaml', verification_status: 'verified', content_hash: 'a'.repeat(64), attributes_json: JSON.stringify(doc) }]));
+  const store = {
+    projectId: 'workflow-guidance-fixture', memoryEnvironment: 'local',
+    db: { prepare: () => ({ all: () => [...workflows.keys()].map(workflow_id => ({ workflow_id })) }) },
+    currentYamlWorkflow: (id: string) => nodes.get(id), workflowSnapshotHash: () => 'b'.repeat(64),
+  } as unknown as Store;
+  const candidate = (workflowId: string, stepId: string) => (workflowGuidance(store, { workflow_id: workflowId, step_id: stepId }).candidates as any[])[0];
+  const decision = candidate('record-payment', 'invoice-choice');
+  assert.deepEqual([decision.next_action.operator, decision.next_action.true_step_id, decision.next_action.false_step_id], ['present', 'use-existing-invoice', 'create-invoice']);
+  const existing = candidate('record-payment', 'use-existing-invoice');
+  assert.equal(existing.next_action.action, 'fill'); assert.equal(existing.next_action.value_source, 'flow_variable');
+  const missing = candidate('record-payment', 'create-invoice');
+  assert.equal(missing.next_action.action, 'run_flow'); assert.equal(missing.next_action.referenced_workflow_id, 'create-invoice');
+  const expectedNegative = candidate('invoice-absent-negative', 'assert-no-invoice');
+  assert.equal(expectedNegative.next_action.action, 'assert'); assert.equal(expectedNegative.next_action.condition, 'count');
+  assert.deepEqual(expectedNegative.referenced_flows, [], 'expected absence is a terminal assertion, not a recovery flow');
+  assert(!JSON.stringify([decision, existing, missing, expectedNegative]).includes('invoice-row'), 'guided instructions do not echo assertion selector values');
+});
+
+test('an expected missing-invoice negative check is an assertion, never a recovery action', async () => {
+  const absentInvoice = parseWorkflowDocument({
+    schema_version: 1, kind: 'workflow', id: 'invoice-absent-negative', name: 'Invoice absence assertion',
+    steps: [{ id: 'assert-no-invoice', action: 'assert', condition: 'count', target: { by: 'test_id', value: 'invoice-row' }, expected: 0 }],
+  });
+  const setup = fakeRunner(new Map([[absentInvoice.id, absentInvoice]]));
+  const result = await runWorkflow({ store: setup.store, browser: setup.browser, session: { id: 's-negative', closed: false }, workflowId: absentInvoice.id, expectedRevision: 5, authorize: async () => undefined });
+  assert.equal(result.status, 'passed', 'the expected absence is the test assertion result');
+  assert.deepEqual(setup.actions, [], 'absence alone must not trigger invoice creation or payment recovery');
+  assert.equal((result.step_attempts as any[]).find(item => item.stepId === 'assert-no-invoice')?.assertionPassed, true);
 });
 
 test('repeated subflow calls have distinct bounded report IDs while legacy root IDs stay stable', async () => {

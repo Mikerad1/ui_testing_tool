@@ -4,6 +4,7 @@ import type { Store } from '../memory/store.js';
 import type { BrowserController } from '../browser/controller.js';
 import { parseStoredWorkflowDocument, resolveWorkflowVariables, type WorkflowAssertion, type WorkflowDocument, type WorkflowStep, type WorkflowTarget } from './contract.js';
 import {locatorEquals,normalizeLocator,readLocatorProposalSource} from '../knowledge/locator-proposals.js';
+import { workflowStepHashes } from './revision.js';
 
 const RUN_LIMIT_MS=5*60_000;
 type SessionLike={id:string;closed:boolean};
@@ -29,19 +30,19 @@ async function runWorkflowInner(options:RunnerOptions){
   try{workflow=parseStoredWorkflowDocument(JSON.parse(workflowNode.attributes_json));}catch{return earlyFailure('precondition_failed');}
   const metadata:Record<string,unknown>={...(options.role?{role:options.role}:{}),...(options.environment?{environment:options.environment}:{})};const boundedNames:string[]=[];for(const name of Object.keys(workflow.variables??{})){const candidate=[...boundedNames,name];if(JSON.stringify({...metadata,variable_names:candidate}).length>900)break;boundedNames.push(name);}if(boundedNames.length)metadata.variable_names=boundedNames;
     const workflowSnapshotHash=store.workflowSnapshotHash(workflowId);if(!workflowSnapshotHash)return earlyFailure('precondition_failed');
-    const pinnedFlows=new Map<string,WorkflowDocument>([[workflowId,workflow]]),expandedFlows=new Set<string>();
+    const pinnedFlows=new Map<string,WorkflowDocument>([[workflowId,workflow]]),pinnedFlowRevisions:Record<string,string>={[workflowId]:workflowNode.content_hash},expandedFlows=new Set<string>();
     const pinSubflows=(current:WorkflowDocument,stack:string[]):boolean=>{
       if(expandedFlows.has(current.id))return true;if(expandedFlows.size>=128)return false;expandedFlows.add(current.id);
       for(const step of current.steps)if(step.action==='run_flow'){
         if(stack.includes(step.workflow_id))return false;
         let child=pinnedFlows.get(step.workflow_id);
-        if(!child){const node=store.currentYamlWorkflow(step.workflow_id) as any;if(!node||node.origin!=='yaml'||!store.workflowSnapshotHash(step.workflow_id))return false;try{child=parseStoredWorkflowDocument(JSON.parse(node.attributes_json));}catch{return false;}if(child.id!==step.workflow_id)return false;pinnedFlows.set(child.id,child);}
+        if(!child){const node=store.currentYamlWorkflow(step.workflow_id) as any;if(!node||node.origin!=='yaml'||!store.workflowSnapshotHash(step.workflow_id))return false;try{child=parseStoredWorkflowDocument(JSON.parse(node.attributes_json));}catch{return false;}if(child.id!==step.workflow_id||typeof node.content_hash!=='string')return false;pinnedFlows.set(child.id,child);pinnedFlowRevisions[child.id]=node.content_hash;}
         if(!pinSubflows(child,[...stack,step.workflow_id]))return false;
       }
       return true;
     };
     if(!pinSubflows(workflow,[workflowId]))return earlyFailure('precondition_failed');
-    const runId=store.createRun(session.id,workflowNode.id,metadata,workflowSnapshotHash),started=Date.now();const activeStack:Array<{stepId:string;attempt:number;ordinal:number;action:string;started:number}>=[];let attemptCount=0,evidenceAttempted=false,executionOrdinal=0,executedSteps=0;const proposalIds:string[]=[];
+    const runId=store.createRun(session.id,workflowNode.id,metadata,workflowSnapshotHash),started=Date.now();store.beginWorkflowRunState({runId,workflowId,workflowNodeId:workflowNode.id,revisionHash:workflowSnapshotHash,workflowJson:JSON.stringify(workflow),stepHashes:workflowStepHashes(workflow),flowRevisions:pinnedFlowRevisions});const activeStack:Array<{stepId:string;attempt:number;ordinal:number;action:string;started:number}>=[];let attemptCount=0,evidenceAttempted=false,executionOrdinal=0,executedSteps=0;const proposalIds:string[]=[],completedRootSteps:string[]=[];
   const startAttempt=(stepId:string,ordinal:number,attempt:number,action:string)=>{if(attemptCount>=302)throw Error('timeout: workflow attempt limit exceeded');if(stepId.length>100||ordinal<0||ordinal>101)throw Error('timeout: workflow report limit exceeded');const at=Date.now();store.createWorkflowStepAttempt({runId,stepId,ordinal,attempt,action,startedAt:new Date(at).toISOString()});attemptCount++;activeStack.push({stepId,attempt,ordinal,action,started:at});};
   const finishAttempt=(outcome:Outcome)=>{const active=activeStack.at(-1);if(!active)return;store.finishWorkflowStepAttempt({runId,stepId:active.stepId,attempt:active.attempt,status:outcome.status,finishedAt:new Date().toISOString(),durationMs:Math.min(10_000_000,Math.max(0,Date.now()-active.started)),errorCode:outcome.errorCode,assertionPassed:outcome.assertionPassed,observedCount:outcome.observedCount,artifactRef:outcome.artifactRef??null});activeStack.pop();};
   let failure:SafeCode|undefined,failureMessage:string|undefined,capture:{snapshot?:unknown;console_errors?:number;screenshot?:string|null;screenshot_error?:string}={};const initialConsole=browser.consoleErrorCount();
@@ -68,10 +69,16 @@ async function runWorkflowInner(options:RunnerOptions){
     startAttempt(depth===0?'__preflight__':nestedStepReportId(callPath,'__preflight__'),depth===0?0:Math.min(100,++executionOrdinal),1,'assert');
     try{if(session.closed)throw Error('interrupted');vars=await prepareFlow(flow,incoming);if(depth===0){const persisted=Object.fromEntries(Object.entries(vars).filter(([name])=>{const declaration=flow.variables?.[name];return declaration!==undefined&&'from_env'in declaration;}));store.updateRunEnvironment?.(runId,{...metadata,resolved_variables:persisted});}finishAttempt({status:'passed'});}
     catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error);failure=code;failureMessage=error instanceof Error?error.message:String(error);await captureFailure();finishAttempt({status:code==='interrupted'?'interrupted':'failed',errorCode:code,artifactRef:capture.screenshot??undefined});return{};}
-    const byId=new Map(flow.steps.map(step=>[step.id,step]));
+    let byId=new Map(flow.steps.map(step=>[step.id,step]));
     let cursor=flow.control_flow?.start??flow.steps[0]?.id;let linearIndex=0;
     while(cursor&&!failure){
       if(session.closed){failure='interrupted';break;}if(Date.now()-started>=RUN_LIMIT_MS){failure='timeout';break;}if(++executedSteps>300){failure='timeout';failureMessage='Nested workflow step limit exceeded';break;}
+      if(depth===0){
+        const checkpoint=byId.get(cursor);if(!checkpoint){failure='precondition_failed';failureMessage='Workflow graph references a missing checkpoint';break;}
+        store.setWorkflowRunCheckpoint(runId,{stepId:cursor,action:checkpoint.action,completedStepIds:completedRootSteps});
+        const refresh=store.claimWorkflowRunCheckpoint(runId,cursor);
+        if(refresh){try{const updated=parseStoredWorkflowDocument(JSON.parse(refresh.workflow));if(updated.id!==workflow.id||!updated.steps.some(item=>item.id===cursor&&item.action===checkpoint.action))throw Error('Invalid refreshed checkpoint');flow=updated;workflow=updated;pinnedFlows.set(workflowId,updated);byId=new Map(flow.steps.map(item=>[item.id,item]));linearIndex=flow.steps.findIndex(item=>item.id===cursor);}catch{failure='revision_conflict';failureMessage='Published workflow could not be applied at this checkpoint';break;}}
+      }
       const step=byId.get(cursor);if(!step){failure='precondition_failed';failureMessage='Workflow graph references a missing step';break;}
       const stepOrdinal=depth===0&&!flow.control_flow?linearIndex+1:Math.min(100,++executionOrdinal);const stepKey=depth===0?step.id:nestedStepReportId(callPath,step.id);let next=flow.control_flow?undefined:flow.steps[linearIndex+1]?.id;let decisionNext:string|undefined;
       const maxAttempts=step.action==='wait'?Math.min(3,step.max_attempts??1):1;let done=false;
@@ -104,6 +111,7 @@ async function runWorkflowInner(options:RunnerOptions){
         }catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error),status=code==='interrupted'?'interrupted':'failed';if(step.action==='wait'&&code==='timeout'&&attempt<maxAttempts&&Date.now()-started<RUN_LIMIT_MS){finishAttempt({status,errorCode:code});continue;}failure=code;failureMessage=error instanceof Error?error.message:String(error);if(code==='target_invalid')await proposeFallbacks(step);await captureFailure();finishAttempt({status,errorCode:code,artifactRef:capture.screenshot??undefined});done=true;}
       }
       if(failure)break;
+      if(depth===0)completedRootSteps.push(step.id);
       if(step.action==='decision')cursor=decisionNext;
       else cursor=next;
       if(!flow.control_flow)linearIndex++;

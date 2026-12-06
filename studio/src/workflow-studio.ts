@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, EventEmitter, HostListener, Input, OnChanges, Output, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
-import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation } from './draft-validation';
+import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
 type NodeCategory = 'action' | 'decision' | 'run_flow' | 'verify';
@@ -39,6 +39,17 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
               </button>
             } @empty { <p class="rail-empty">No YAML workflows in this project yet.</p> }
           </div>
+          <section class="run-attention" aria-labelledby="run-attention-title">
+            <div class="run-attention-heading"><h2 id="run-attention-title">Needs attention</h2><span>{{blockedRuns().length}}</span></div>
+            <div class="run-attention-list">
+              @for (run of blockedRuns(); track run.run_id) {
+                <button type="button" class="run-attention-item" (click)="openBlockedRun(run)" [disabled]="!run.workflow_id" [attr.aria-label]="'Open ' + (run.workflow_id ?? 'unknown flow') + (run.step_id ? ', step ' + run.step_id : '') + ', run ' + run.status">
+                  <span class="run-attention-flow">{{run.workflow_id ?? 'Unknown flow'}}</span>
+                  <span class="run-attention-meta">{{run.step_id ?? run.status}} <i>·</i> {{run.error_code ?? run.status}}</span>
+                </button>
+              } @empty { <p class="run-attention-empty">No active or blocked workflow runs.</p> }
+            </div>
+          </section>
           <details class="node-list-details" open>
             <summary>Steps <span>{{doc()?.steps?.length ?? 0}}</span></summary>
             <nav class="node-list" aria-label="Accessible step list">
@@ -220,6 +231,8 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
     @media(max-width:900px){.workbench{grid-template-columns:160px minmax(340px,1fr);height:auto;min-height:700px}.inspector{grid-column:1/-1;border-left:0;border-top:1px solid #2c3e48;max-height:560px}.flow-rail{grid-row:1/3}.diagram-workspace{min-height:540px}.workbench-head{align-items:flex-start;flex-direction:column}.head-actions{width:100%;justify-content:flex-end}.save-state{margin-right:auto}}
     @media(max-width:600px){.studio{gap:8px}.workbench{grid-template-columns:1fr;min-height:0;height:auto}.flow-rail{grid-row:auto;border-right:0;border-bottom:1px solid #2c3e48}.flow-list{display:flex;max-height:106px;overflow:auto}.flow-link{min-width:150px;width:auto}.node-list-details{display:none}.switch-project{margin-top:10px}.diagram-workspace{min-height:560px}.diagram-toolbar{align-items:flex-start;flex-direction:column}.add-actions{max-width:none;justify-content:flex-start}.canvas-foot span:last-child{display:none}.inspector{grid-column:auto;max-height:none}.head-actions{flex-wrap:wrap;gap:5px}.save-state{min-width:80px;font-size:9px}.heading p{font-size:10px}}
     .env-add{grid-template-columns:1fr 1fr auto}.env-add button{grid-column:1/-1;grid-row:2}.precondition-card{margin:9px 0;padding:8px;border:1px solid #344a54;border-radius:5px;background:#172932}.precondition-card label{display:grid;gap:5px;margin:8px 0;color:#becbcb;font-size:9px}.precondition-head{display:flex;align-items:center;justify-content:space-between;color:#e5a87d;font-size:9px}.add-precondition{margin-top:7px;padding:6px 8px;border:1px solid #465b63;border-radius:4px;background:#1b3039;color:#e8ad82;font-size:9px;cursor:pointer}.capture-option,.stop-option{display:flex;align-items:center;gap:7px;margin:7px 0;color:#c1cecc;font-size:9px}.capture-option input,.stop-option input{width:13px;height:13px;min-height:0;padding:0;accent-color:#e9a376}.stop-option small{color:#8da2a5;font-size:8px}.switch-project svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.drag-hint svg{width:14px;height:14px;fill:currentColor}.no-flow-mark svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.remove-small svg{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round}
+    .run-attention{margin:4px 0 0;border-top:1px solid #293d47;padding:10px 9px 0}.run-attention-heading{display:flex;align-items:center;justify-content:space-between;margin:0 4px 6px;color:#c7d2d2}.run-attention-heading h2{margin:0;font-size:9px;font-weight:700;letter-spacing:.06em}.run-attention-heading span{color:#e9ae87;font-size:9px;font-variant-numeric:tabular-nums}.run-attention-list{display:grid;gap:1px;max-height:145px;overflow:auto}.run-attention-item{display:grid;gap:3px;min-width:0;padding:6px 5px;border:0;border-radius:3px;background:transparent;text-align:left;cursor:pointer}.run-attention-item:hover:not(:disabled){background:#1b3038}.run-attention-item:disabled{opacity:.58;cursor:not-allowed}.run-attention-flow{overflow:hidden;color:#e9c5a9;font-size:9px;font-weight:650;text-overflow:ellipsis;white-space:nowrap}.run-attention-meta{overflow:hidden;color:#b9c7c8;font-size:8px;text-overflow:ellipsis;white-space:nowrap}.run-attention-meta i{padding:0 3px;color:#7f999e;font-style:normal}.run-attention-empty{margin:2px 4px 5px;color:#9aadb0;font-size:9px;line-height:1.45}
+    @media(max-width:600px){.run-attention-list{display:flex;max-height:96px;overflow-x:auto}.run-attention-item{min-width:150px;max-width:210px;align-content:center}}
     @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
   `]
 })
@@ -240,6 +253,7 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly inputRequiredDraft = signal('required');
   readonly outputNameDraft = signal('');
   readonly flowOutputVariableDraft = signal('');
+  readonly blockedRuns = signal<StudioWorkflowRun[]>([]);
   readonly variableNameDraft = signal('');
   readonly envVariableNameDraft = signal('');
   readonly envNameDraft = signal('');
@@ -251,7 +265,7 @@ export class WorkflowStudioComponent implements OnChanges {
   ngOnChanges(): void { if (this.projectId) void this.load(); }
   async load(): Promise<void> {
     this.error.set(''); this.notice.set('');
-    try { const data = await this.api.get(); this.snapshot.set(data); this.validation.set(data.validation); this.flowFiles.set(readWorkflowFiles(data.files));
+    try { const [data, runs] = await Promise.all([this.api.get(), this.api.getWorkflowRuns().catch(() => [])]); this.blockedRuns.set(runs); this.snapshot.set(data); this.validation.set(data.validation); this.flowFiles.set(readWorkflowFiles(data.files));
       const selected = this.flowFiles().find(flow => flow.path === this.selectedPath()) ?? this.flowFiles()[0];
       if (selected) this.openFlow(selected); else { this.selectedPath.set(''); this.doc.set(null); this.selectedStepId.set(''); }
       this.dirty.set(false);
@@ -281,6 +295,15 @@ export class WorkflowStudioComponent implements OnChanges {
   private openFlow(file: WorkflowFile): void { this.selectedPath.set(file.path); this.doc.set(structuredClone(file.doc)); this.selectedStepId.set(file.doc.steps[0]?.id ?? ''); this.points.set(readLayout(this.projectId, file.doc.id, file.doc)); this.dirty.set(false); this.validation.set(this.snapshot()?.validation ?? null); }
   selectFlow(path: string): void { if (path === this.selectedPath()) return; if (this.dirty() && !confirm('Discard your unsaved diagram changes?')) return; const file = this.flows().find(item => item.path === path); if (file) this.openFlow(file); }
   selectStep(id: string): void { this.selectedStepId.set(id); }
+  openBlockedRun(run: StudioWorkflowRun): void {
+    if (!run.workflow_id) return;
+    const file = this.flows().find(item => item.doc.id === run.workflow_id);
+    if (!file) { this.notice.set(`The published flow ${run.workflow_id} is not present in the current project files.`); return; }
+    if (this.dirty() && !confirm('Discard your unsaved diagram changes and open the blocked workflow?')) return;
+    this.openFlow(file);
+    if (run.step_id && file.doc.steps.some(step => step.id === run.step_id)) this.selectStep(run.step_id);
+    this.notice.set(`Opened ${run.workflow_id}${run.step_id ? ` at step ${run.step_id}` : ''}. Runtime evidence and operator notes are not shown here.`);
+  }
   async reload(): Promise<void> { if (this.dirty() && !confirm('Discard your unsaved diagram changes and reload the project?')) return; await this.load(); }
   private mutate(update: (doc: WorkflowDoc) => void): void { const old = this.doc(); if (!old) return; const next = structuredClone(old); update(next); this.doc.set(next); this.dirty.set(true); this.reflowMissingPoints(next); }
   private reflowMissingPoints(doc: WorkflowDoc): void { const layout = { ...this.points() }; const automatic = readLayout('__no_saved_layout__', `__${Date.now()}__`, doc); for (const step of doc.steps) if (!layout[step.id]) layout[step.id] = automatic[step.id] ?? { x: 64 + Object.keys(layout).length * 270, y: 64 }; this.points.set(layout); }

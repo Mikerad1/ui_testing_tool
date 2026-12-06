@@ -29,7 +29,7 @@ export class BackfillRecordReadError extends Error { constructor(){super('Stored
 export type WorkflowRecallContext={goal:string;currentUrl:string;role?:string;environment?:string;limit?:number;trustYamlSeeds?:boolean};
 export type MemoryReadOptions={trustYamlSeeds?:boolean};
 type RecallNode={id:string;stable_key:string;canonical_key:string;display_name:string;attributes_json:string;origin:string;verification_status:string;confidence:number;conflict_status:string;tombstone:number;updated_at:string};
-const WORKFLOW_ACTIONS=new Set(['navigate','click','fill','press','select','type','keyboard','upload','wait','assert','screenshot']);
+const WORKFLOW_ACTIONS=new Set(['navigate','click','fill','press','select','type','keyboard','upload','wait','assert','screenshot','decision']);
 const WORKFLOW_ERROR_CODES=new Set(['precondition_failed','missing_variable','timeout','approval_denied','revision_conflict','navigation_denied','target_invalid','assertion_failed','action_failed','interrupted']);
 const ASSERTION_CAPTURE_CODES=new Set(['quota_exceeded','capture_failed']);
 const isWorkflowTimestamp=(value:string)=>value.length<=100&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
@@ -95,7 +95,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=20;
+export const CURRENT_SCHEMA_VERSION=21;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -362,6 +362,40 @@ export class Store {
       if(!has(18))migrateRawContentV18(this.#database);
       if(!has(19))migrateQaPersistenceV19(this.#database);
       if(!has(20))migrateQaPersistenceV20(this.#database);
+      if(!has(21))this.#database.transaction(()=>{
+        this.#database.exec(`ALTER TABLE workflow_step_attempts RENAME TO workflow_step_attempts_v20;
+        CREATE TABLE workflow_step_attempts(
+          project_id TEXT NOT NULL,run_id TEXT NOT NULL,step_id TEXT NOT NULL CHECK(length(step_id) BETWEEN 1 AND 100),
+          ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 101),attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 3),
+          action TEXT NOT NULL CHECK(action IN ('navigate','click','fill','press','select','type','keyboard','upload','wait','assert','screenshot','decision')),
+          status TEXT NOT NULL CHECK(status IN ('running','passed','failed','interrupted')),
+          started_at TEXT NOT NULL CHECK(length(started_at) BETWEEN 1 AND 100),finished_at TEXT,
+          duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms BETWEEN 0 AND 10000000),
+          error_code TEXT CHECK(error_code IS NULL OR error_code IN ('precondition_failed','missing_variable','timeout','approval_denied','revision_conflict','navigation_denied','target_invalid','assertion_failed','action_failed','interrupted')),
+          assertion_passed INTEGER CHECK(assertion_passed IS NULL OR assertion_passed IN (0,1)),
+          observed_count INTEGER CHECK(observed_count IS NULL OR observed_count BETWEEN 0 AND 100000),
+          artifact_ref TEXT CHECK(artifact_ref IS NULL OR length(artifact_ref)<=1000),
+          PRIMARY KEY(project_id,run_id,step_id,attempt),UNIQUE(project_id,run_id,ordinal,attempt),FOREIGN KEY(project_id,run_id) REFERENCES runs(project_id,id)
+        );
+        INSERT INTO workflow_step_attempts SELECT * FROM workflow_step_attempts_v20;
+        DROP TABLE workflow_step_attempts_v20;
+        CREATE INDEX workflow_step_attempts_run_order ON workflow_step_attempts(project_id,run_id,ordinal,attempt);`);
+        this.#database.exec(`CREATE TABLE workflow_run_state(
+          project_id TEXT NOT NULL,environment TEXT NOT NULL,run_id TEXT NOT NULL,workflow_id TEXT NOT NULL,
+          revision_hash TEXT NOT NULL CHECK(length(revision_hash)=64),step_hashes_json TEXT NOT NULL CHECK(length(step_hashes_json)<=64000),
+          workflow_json TEXT NOT NULL CHECK(length(workflow_json)<=262144),
+          pinned_flow_revisions_json TEXT NOT NULL DEFAULT '{}' CHECK(length(pinned_flow_revisions_json)<=64000),
+          completed_steps_json TEXT NOT NULL DEFAULT '[]' CHECK(length(completed_steps_json)<=16000),checkpoint_step_id TEXT,
+          checkpoint_action TEXT,state TEXT NOT NULL CHECK(state IN ('executing','ready','refresh_pending','terminal')),
+          pending_revision_hash TEXT,pending_workflow_json TEXT,pending_step_hashes_json TEXT,pending_checkpoint_step_id TEXT,
+          last_refresh_status TEXT,last_refresh_reason TEXT,last_refresh_checkpoint_id TEXT,
+          updated_at TEXT NOT NULL,PRIMARY KEY(project_id,environment,run_id),
+          FOREIGN KEY(project_id,run_id) REFERENCES runs(project_id,id)
+        );
+        CREATE INDEX workflow_run_state_active ON workflow_run_state(project_id,environment,state,updated_at);
+        INSERT INTO schema_migrations VALUES(21,datetime('now'));`);
+        if(this.#database.prepare('PRAGMA foreign_key_check').all().length)throw Error('Cannot migrate v21: workflow run state foreign-key validation failed');
+      })();
   }
   close(){this.#database.close();}
   #yamlNodeOwnedSql(alias:string):string{return `EXISTS(SELECT 1 FROM yaml_ownership y JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path WHERE y.project_id=${alias}.project_id AND y.environment=${alias}.environment AND y.entity_id=${alias}.id AND y.entity_type=${alias}.type AND y.entity_key=${alias}.canonical_key AND y.tombstone=0 AND y.conflict_status='none' AND y.hash=${alias}.content_hash AND ys.active=1 AND ys.hash=y.hash)`;}
@@ -976,6 +1010,41 @@ export class Store {
     this.#database.prepare('INSERT INTO runs(id,project_id,status,created_at,finished_at,session_id,workflow_id,started_at,environment_json,workflow_snapshot_hash,memory_environment) VALUES(?,?,?, ?,NULL,?,?,?,?,?,?)').run(id,this.projectId,'running',now,sessionId.slice(0,200),workflowId,now,env,workflowSnapshotHash??null,this.memoryEnvironment);
     return id;
   }
+  beginWorkflowRunState(input:{runId:string;workflowId:string;workflowNodeId:string;revisionHash:string;workflowJson:string;stepHashes:Record<string,string>;flowRevisions?:Record<string,string>}){
+    if(!/^[a-f0-9]{64}$/.test(input.revisionHash)||!input.workflowId||input.workflowId.length>120)throw Error('Invalid workflow revision state');
+    if(input.workflowJson.length>256*1024)throw Error('Workflow revision document too large');
+    const hashes=JSON.stringify(input.stepHashes);if(hashes.length>64000||Object.keys(input.stepHashes).length>100||Object.values(input.stepHashes).some(hash=>!/^[a-f0-9]{64}$/.test(hash)))throw Error('Invalid workflow step revision map');
+    const flowRevisions=JSON.stringify(input.flowRevisions??{[input.workflowId]:input.revisionHash});if(flowRevisions.length>64000||Object.values(input.flowRevisions??{[input.workflowId]:input.revisionHash}).some(hash=>!/^[a-f0-9]{64}$/.test(hash)))throw Error('Invalid pinned workflow revision map');
+    this.#database.prepare("INSERT INTO workflow_run_state(project_id,environment,run_id,workflow_id,revision_hash,step_hashes_json,workflow_json,pinned_flow_revisions_json,completed_steps_json,state,updated_at) SELECT ?,?,?,?,?,?,?,?,'[]','executing',? WHERE EXISTS(SELECT 1 FROM runs r WHERE r.project_id=? AND r.memory_environment=? AND r.id=? AND r.status='running' AND r.workflow_id=?)").run(this.projectId,this.memoryEnvironment,input.runId,input.workflowId,input.revisionHash,hashes,input.workflowJson,flowRevisions,new Date().toISOString(),this.projectId,this.memoryEnvironment,input.runId,input.workflowNodeId);
+    if(!this.#database.prepare('SELECT 1 FROM workflow_run_state WHERE project_id=? AND environment=? AND run_id=?').get(this.projectId,this.memoryEnvironment,input.runId))throw Error('Workflow run is not active in this Store environment');
+  }
+  getWorkflowRunState(runId:string){return this.#database.prepare('SELECT s.workflow_id workflowId,s.revision_hash revisionHash,s.step_hashes_json stepHashesJson,s.workflow_json workflowJson,s.pinned_flow_revisions_json pinnedFlowRevisionsJson,s.completed_steps_json completedStepsJson,s.checkpoint_step_id checkpointStepId,s.checkpoint_action checkpointAction,s.state,s.pending_revision_hash pendingRevisionHash,s.pending_checkpoint_step_id pendingCheckpointStepId,s.last_refresh_status lastRefreshStatus,s.last_refresh_reason lastRefreshReason,s.last_refresh_checkpoint_id lastRefreshCheckpointId FROM workflow_run_state s JOIN runs r ON r.project_id=s.project_id AND r.id=s.run_id WHERE s.project_id=? AND s.environment=? AND s.run_id=? AND r.memory_environment=?').get(this.projectId,this.memoryEnvironment,runId,this.memoryEnvironment) as any??null;}
+  setWorkflowRunCheckpoint(runId:string,input:{stepId:string;action:string;completedStepIds:string[]}){
+    if(!input.stepId||input.stepId.length>120||!WORKFLOW_ACTIONS.has(input.action)||input.completedStepIds.length>100||input.completedStepIds.some(id=>typeof id!=='string'||!id||id.length>120))throw Error('Invalid workflow checkpoint');
+    const changed=this.#database.prepare("UPDATE workflow_run_state SET checkpoint_step_id=?,checkpoint_action=?,completed_steps_json=?,state=CASE WHEN pending_revision_hash IS NOT NULL AND pending_checkpoint_step_id=? THEN 'refresh_pending' ELSE 'ready' END,updated_at=? WHERE project_id=? AND environment=? AND run_id=? AND state IN ('executing','ready') AND EXISTS(SELECT 1 FROM runs r WHERE r.project_id=workflow_run_state.project_id AND r.id=workflow_run_state.run_id AND r.status='running')").run(input.stepId,input.action,JSON.stringify(input.completedStepIds),input.stepId,new Date().toISOString(),this.projectId,this.memoryEnvironment,runId).changes;
+    if(changed!==1)throw Error('Workflow run is not at an active checkpoint');
+  }
+  claimWorkflowRunCheckpoint(runId:string,stepId:string){
+    return this.#database.transaction(()=>{
+      const row=this.#database.prepare("SELECT * FROM workflow_run_state s JOIN runs r ON r.project_id=s.project_id AND r.id=s.run_id WHERE s.project_id=? AND s.environment=? AND s.run_id=? AND r.memory_environment=? AND r.status='running'").get(this.projectId,this.memoryEnvironment,runId,this.memoryEnvironment) as any;
+      if(!row||row.checkpoint_step_id!==stepId||!['ready','refresh_pending'].includes(row.state))throw Error('Workflow checkpoint is no longer safe');
+      if(row.state==='refresh_pending'){
+        if(!row.pending_revision_hash||!row.pending_workflow_json||!row.pending_step_hashes_json||row.pending_checkpoint_step_id!==stepId)throw Error('Pending workflow revision is incomplete or at a different checkpoint');
+        this.#database.prepare("UPDATE workflow_run_state SET revision_hash=pending_revision_hash,step_hashes_json=pending_step_hashes_json,workflow_json=pending_workflow_json,last_refresh_status='applied',last_refresh_reason=NULL,last_refresh_checkpoint_id=pending_checkpoint_step_id,pending_revision_hash=NULL,pending_workflow_json=NULL,pending_step_hashes_json=NULL,pending_checkpoint_step_id=NULL,state='executing',updated_at=? WHERE project_id=? AND environment=? AND run_id=? AND state='refresh_pending'").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,runId);
+        this.#database.prepare('UPDATE runs SET workflow_snapshot_hash=? WHERE project_id=? AND memory_environment=? AND id=? AND status=\'running\'').run(row.pending_revision_hash,this.projectId,this.memoryEnvironment,runId);
+        return{workflow:row.pending_workflow_json as string,revisionHash:row.pending_revision_hash as string};
+      }
+      this.#database.prepare("UPDATE workflow_run_state SET state='executing',updated_at=? WHERE project_id=? AND environment=? AND run_id=? AND state='ready'").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,runId);
+      return null;
+    })();
+  }
+  queueWorkflowRunRefresh(input:{runId:string;checkpointStepId:string;revisionHash:string;workflowJson:string;stepHashes:Record<string,string>}){
+    if(!/^[a-f0-9]{64}$/.test(input.revisionHash)||input.workflowJson.length>256*1024)throw Error('Invalid published workflow revision');
+    const hashes=JSON.stringify(input.stepHashes);if(hashes.length>64000||Object.keys(input.stepHashes).length>100||Object.values(input.stepHashes).some(hash=>!/^[a-f0-9]{64}$/.test(hash)))throw Error('Invalid workflow step revision map');
+    const changed=this.#database.prepare("UPDATE workflow_run_state SET pending_revision_hash=?,pending_workflow_json=?,pending_step_hashes_json=?,pending_checkpoint_step_id=?,state=CASE WHEN state='ready' THEN 'refresh_pending' ELSE state END,updated_at=? WHERE project_id=? AND environment=? AND run_id=? AND state IN ('executing','ready') AND (state='executing' OR checkpoint_step_id=?) AND pending_revision_hash IS NULL AND revision_hash<>? AND EXISTS(SELECT 1 FROM runs r WHERE r.project_id=workflow_run_state.project_id AND r.id=workflow_run_state.run_id AND r.memory_environment=? AND r.status='running')").run(input.revisionHash,input.workflowJson,hashes,input.checkpointStepId,new Date().toISOString(),this.projectId,this.memoryEnvironment,input.runId,input.checkpointStepId,input.revisionHash,this.memoryEnvironment).changes;
+    return changed===1;
+  }
+  finishRun(id:string,status='finished'){const changed=this.#database.prepare('UPDATE runs SET status=?,finished_at=? WHERE id=? AND project_id=? AND memory_environment=?').run(status,new Date().toISOString(),id,this.projectId,this.memoryEnvironment).changes;if(changed)this.#database.prepare("UPDATE workflow_run_state SET state='terminal',last_refresh_status=CASE WHEN pending_revision_hash IS NOT NULL THEN 'not_applied' ELSE last_refresh_status END,last_refresh_reason=CASE WHEN pending_revision_hash IS NOT NULL THEN 'run_ended_before_queued_checkpoint' ELSE last_refresh_reason END,last_refresh_checkpoint_id=CASE WHEN pending_revision_hash IS NOT NULL THEN pending_checkpoint_step_id ELSE last_refresh_checkpoint_id END,pending_revision_hash=NULL,pending_workflow_json=NULL,pending_step_hashes_json=NULL,pending_checkpoint_step_id=NULL,updated_at=? WHERE project_id=? AND environment=? AND run_id=?").run(new Date().toISOString(),this.projectId,this.memoryEnvironment,id);return changed>0;}
   updateRunEnvironment(id:string,environment:unknown){const env=JSON.stringify(environment);if(env.length>65536)throw Error('Run environment too large');const changed=this.#database.prepare('UPDATE runs SET environment_json=? WHERE project_id=? AND memory_environment=? AND id=?').run(env,this.projectId,this.memoryEnvironment,id).changes;if(changed!==1)throw Error('Run not found in this Store environment');}
   currentYamlWorkflow(workflowId:string){
     return this.#database.prepare(`SELECT n.id,n.display_name,n.attributes_json,n.content_hash,n.conflict_status,n.origin,n.verification_status,y.source_path,y.hash source_hash,ys.hash source_row_hash FROM nodes n JOIN yaml_ownership y ON y.project_id=n.project_id AND y.environment=n.environment AND y.entity_id=n.id AND y.entity_type='workflow' AND y.entity_key=? AND y.tombstone=0 JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path AND ys.active=1 WHERE n.project_id=? AND n.environment=? AND n.type='workflow' AND n.origin='yaml' AND n.tombstone=0 AND n.conflict_status='none' AND y.conflict_status='none' AND n.content_hash IS NOT NULL LIMIT 1`).get(workflowId,this.projectId,this.memoryEnvironment) as any??null;
@@ -997,7 +1066,6 @@ export class Store {
   }
   verifyWorkflowExport(workflowId:string,runId:string){return this.#database.transaction(()=>{const eligible=this.workflowExportEligibility(workflowId,runId);if(!eligible)return false;this.#database.prepare('INSERT INTO workflow_export_verifications(project_id,workflow_node_id,snapshot_hash,run_id,verified_at) VALUES(?,?,?,?,?) ON CONFLICT(project_id,workflow_node_id,snapshot_hash) DO UPDATE SET run_id=excluded.run_id,verified_at=excluded.verified_at').run(this.projectId,eligible.workflowId,eligible.snapshotHash,eligible.runId,new Date().toISOString());return true;})();}
     hasWorkflowExportVerification(workflowId:string){const node=this.currentYamlWorkflow(workflowId),snapshotHash=this.workflowSnapshotHash(workflowId);if(!node||!snapshotHash)return false;return Boolean(this.#database.prepare(`SELECT 1 FROM workflow_export_verifications v JOIN runs r ON r.project_id=v.project_id AND r.id=v.run_id WHERE v.project_id=? AND v.workflow_node_id=? AND v.snapshot_hash=? AND r.memory_environment=? AND r.workflow_id=v.workflow_node_id AND r.workflow_snapshot_hash=v.snapshot_hash AND r.status='passed' AND EXISTS(SELECT 1 FROM evidence e WHERE e.project_id=v.project_id AND e.run_id=v.run_id AND e.subject_node_id=v.workflow_node_id AND e.kind='workflow' AND e.outcome='passed')`).get(this.projectId,node.id,snapshotHash,this.memoryEnvironment));}
-  finishRun(id:string,status='finished'){return this.#database.prepare('UPDATE runs SET status=?,finished_at=? WHERE id=? AND project_id=? AND memory_environment=?').run(status,new Date().toISOString(),id,this.projectId,this.memoryEnvironment).changes>0;}
    addEvidence(input:{run_id:string;subject_node_id:string;kind:string;outcome:string;metadata?:unknown;artifact_ref?:string}){
     const id=randomUUID(),metadata=JSON.stringify(input.metadata??{});
     if(metadata.length>65536||input.kind.length>100||input.outcome.length>100||input.artifact_ref&&input.artifact_ref.length>1000)throw Error('Evidence field too long');
@@ -1061,6 +1129,17 @@ export class Store {
     const evidence=rows.map(({metadata_json,...entry})=>({...entry,metadata:this.safeReportMetadata(entry.kind,metadata_json)}));
     const stepAttempts=this.#database.prepare('SELECT step_id stepId,ordinal,attempt,action,status,started_at startedAt,finished_at finishedAt,duration_ms durationMs,error_code errorCode,assertion_passed assertionPassed,observed_count observedCount,artifact_ref artifactRef FROM workflow_step_attempts WHERE project_id=? AND run_id=? ORDER BY ordinal,attempt LIMIT 302').all(this.projectId,id);
     return{run,evidence,stepAttempts};
+  }
+  listBlockedWorkflowRuns(limit=12){
+    if(!Number.isInteger(limit)||limit<1||limit>25)throw Error('Blocked workflow run limit must be from 1 to 25');
+    const rows=this.#database.prepare(`SELECT r.id run_id,r.status,r.workflow_snapshot_hash pinned_revision,n.canonical_key workflow_id,
+      (SELECT a.step_id FROM workflow_step_attempts a WHERE a.project_id=r.project_id AND a.run_id=r.id AND a.status IN ('failed','interrupted','running') ORDER BY a.ordinal DESC,a.attempt DESC LIMIT 1) step_id,
+      (SELECT a.action FROM workflow_step_attempts a WHERE a.project_id=r.project_id AND a.run_id=r.id AND a.status IN ('failed','interrupted','running') ORDER BY a.ordinal DESC,a.attempt DESC LIMIT 1) action,
+      (SELECT a.error_code FROM workflow_step_attempts a WHERE a.project_id=r.project_id AND a.run_id=r.id AND a.status='failed' ORDER BY a.ordinal DESC,a.attempt DESC LIMIT 1) error_code
+      FROM runs r LEFT JOIN nodes n ON n.project_id=r.project_id AND n.environment=? AND n.id=r.workflow_id AND n.type='workflow'
+      WHERE r.project_id=? AND r.memory_environment=? AND r.workflow_id IS NOT NULL AND r.status IN ('running','failed','interrupted')
+      ORDER BY COALESCE(r.finished_at,r.started_at,r.created_at) DESC,r.id DESC LIMIT ?`).all(this.memoryEnvironment,this.projectId,this.memoryEnvironment,limit) as Array<Record<string,unknown>>;
+    return rows.map(row=>({run_id:row.run_id,status:row.status,workflow_id:row.workflow_id??null,...(row.step_id?{step_id:row.step_id}:{}),...(row.action?{action:row.action}:{}),...(row.error_code?{error_code:row.error_code}:{}),...(row.pinned_revision?{pinned_revision:row.pinned_revision}:{})}));
   }
   private safeReportMetadata(_kind:string,json:string):Record<string,unknown>|null{try{const value:unknown=JSON.parse(json);return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{raw:value};}catch{return{raw:json};}}
   readEvidence(nodeId:string,runId?:string){
