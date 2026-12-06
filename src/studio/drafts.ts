@@ -390,7 +390,7 @@ export class StudioDraftManager {
     });
   }
 
-  async save(input: unknown) {
+  async save(input: unknown, guard?: () => boolean) {
     return this.serial(async () => {
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new StudioDraftError(400, 'invalid_request', 'Draft update is invalid.');
       const body = input as Record<string, unknown>;
@@ -423,9 +423,38 @@ export class StudioDraftManager {
       if (total > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'draft_too_large', 'Draft files exceed the 768 KiB total limit.');
       if (Object.keys(body).some(key => !['base_revision', 'draft_revision', 'changes'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Draft update contains unsupported fields.');
       const draft = changes.length ? { schema_version: DRAFT_SCHEMA as 1, base_revision: source.revision, changes: changes.sort((a, b) => a.path.localeCompare(b.path)) } : null;
+      if(guard&&!guard())throw new StudioDraftError(409,'project_changed','The selected project changed while this draft was being prepared. Reload Studio before importing.');
       await this.persist(draft);
       const candidate = this.merged(source.files, draft?.changes ?? []);
       return { source_revision: source.revision, draft_revision: this.draftRevision(draft), stale: false, changes: draft?.changes.length ?? 0, validation: await this.validate(candidate, source.files, (draft?.changes ?? []).some(change => change.path.startsWith('knowledge/'))) };
+    });
+  }
+
+  /** Validate a proposed set of draft changes without persisting any of them. */
+  async previewChanges(input: unknown) {
+    return this.serial(async () => {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new StudioDraftError(400, 'invalid_request', 'Draft preview is invalid.');
+      const body=input as Record<string,unknown>;
+      if(Object.keys(body).some(key=>!['base_revision','draft_revision','changes'].includes(key))||typeof body.base_revision!=='string'||!(body.draft_revision===null||typeof body.draft_revision==='string')||!Array.isArray(body.changes)||body.changes.length>MAX_FILES)throw new StudioDraftError(400,'invalid_request','Draft preview revision or file list is invalid.');
+      const source=await this.source(),existing=await this.saved();
+      if(source.revision!==body.base_revision||(existing&&existing.base_revision!==source.revision))throw new StudioDraftError(409,'source_changed','Project files changed since this draft began. Reload before importing.',{source_revision:source.revision});
+      if(this.draftRevision(existing)!==body.draft_revision)throw new StudioDraftError(409,'draft_changed','This draft was updated in another Studio window. Reload before importing.',{draft_revision:this.draftRevision(existing)});
+      const proposed=new Map<string,string|null>();let total=0;
+      for(const raw of body.changes){
+        if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new StudioDraftError(400,'invalid_request','Draft preview file entry is invalid.');
+        const entry=raw as Record<string,unknown>,pathname=logicalPath(entry.path),content=entry.content;
+        if(Object.keys(entry).some(key=>!['path','content'].includes(key))||proposed.has(pathname)||!(content===null||typeof content==='string'))throw new StudioDraftError(400,'invalid_request','Draft preview contains an invalid or duplicate file.');
+        if(pathname==='config'&&content===null)throw new StudioDraftError(400,'required_file','Project config cannot be deleted.');
+        if(!source.files.has(pathname)&&content===null)throw new StudioDraftError(400,'missing_file','Only an existing knowledge file can be removed.');
+        if(typeof content==='string'){const size=Buffer.byteLength(content,'utf8');if(size>MAX_FILE_BYTES)throw new StudioDraftError(413,'file_too_large','Draft file exceeds the 256 KiB limit.');total+=size;}
+        proposed.set(pathname,content);
+      }
+      if(total>MAX_TOTAL_BYTES)throw new StudioDraftError(413,'draft_too_large','Draft files exceed the 768 KiB total limit.');
+      const changes=new Map((existing?.changes??[]).map(change=>[change.path,change.content]));
+      for(const [pathname,content] of proposed){if((source.files.get(pathname)?.content??null)===content)changes.delete(pathname);else changes.set(pathname,content);}
+      const merged=[...changes].map(([path,content])=>({path,content}));
+      const validation=await this.validate(this.merged(source.files,merged),source.files,merged.some(change=>change.path.startsWith('knowledge/')));
+      return {source_revision:source.revision,draft_revision:this.draftRevision(existing),stale:false,validation};
     });
   }
 

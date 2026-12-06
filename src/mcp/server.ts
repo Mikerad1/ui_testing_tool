@@ -19,6 +19,7 @@ import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
+import { buildFlowBundle, importFlowBundle, MAX_FLOW_BUNDLE_BYTES, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules } from '../security/coordination.js';
@@ -600,6 +601,38 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
             if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             studioJson(res,200,{runs:project.store.listBlockedWorkflowRuns(12)});return;
+          }
+          if(req.method==='POST'&&['/studio/api/flow-bundle/export','/studio/api/flow-bundle/preview','/studio/api/flow-bundle/import'].includes(requestPath)){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req,MAX_FLOW_BUNDLE_BYTES+128*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Flow bundle request is invalid or too large.'});return;}
+            try{
+              const manager=selectedDraftManager(session),snapshot=await manager.get();
+              if(requestPath==='/studio/api/flow-bundle/export'){
+                if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['workflow_id','layout','project_id'].includes(key))||typeof body.workflow_id!=='string'||typeof body.project_id!=='string')throw new StudioDraftError(400,'invalid_request','Choose a workflow to export.');
+                if(body.project_id!==session.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Reload Studio before exporting.'});return;}
+                const bundle=buildFlowBundle(snapshot,body.workflow_id,body.layout);
+                studioJson(res,200,{bundle,filename:`umb-${body.workflow_id}.flow.json`});return;
+              }
+              if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['bundle','choices','base_revision','draft_revision','project_id'].includes(key))||!Object.hasOwn(body,'bundle')||!body.choices||typeof body.choices!=='object'||Array.isArray(body.choices)||typeof body.base_revision!=='string'||!(body.draft_revision===null||typeof body.draft_revision==='string')||typeof body.project_id!=='string')throw new StudioDraftError(400,'invalid_request','Flow bundle review request is invalid.');
+              if(body.project_id!==session.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Reload Studio before importing.'});return;}
+              const choices=body.choices as Record<string,BundleChoice>,preview=previewFlowBundle(snapshot,body.bundle as FlowBundle,choices);
+              if(!preview.valid){studioJson(res,400,{error:'invalid_bundle',message:preview.errors[0]??'Flow bundle is invalid.',preview});return;}
+              if(requestPath==='/studio/api/flow-bundle/preview'){
+                let plan;
+                try{plan=importFlowBundle(snapshot,body.bundle,choices);}catch(error){studioJson(res,200,{preview,requires_choices:true,message:error instanceof Error?error.message:'Resolve the flow bundle preview before importing.'});return;}
+                const existing=[...snapshot.files.filter(file=>file.is_draft).map(file=>({path:file.path,content:file.content})),...snapshot.deletions.map(path=>({path,content:null}))],merged=new Map(existing.map(change=>[change.path,change.content]));for(const change of plan.changes)merged.set(change.path,change.content);
+                const validation=await manager.previewChanges({base_revision:body.base_revision,draft_revision:body.draft_revision,changes:[...merged].map(([path,content])=>({path,content}))});
+                studioJson(res,200,{preview,validation:validation.validation,requires_choices:false,imported_workflows:plan.imported_workflows,root_workflow_id:plan.root_workflow_id,layout:plan.layout??null});return;
+              }
+              let plan;try{plan=importFlowBundle(snapshot,body.bundle,choices);}catch(error){studioJson(res,400,{error:'bundle_mapping_required',message:error instanceof Error?error.message:'Resolve the flow bundle preview before importing.',preview});return;}
+              const existing=[...snapshot.files.filter(file=>file.is_draft).map(file=>({path:file.path,content:file.content})),...snapshot.deletions.map(path=>({path,content:null}))],merged=new Map(existing.map(change=>[change.path,change.content]));for(const change of plan.changes)merged.set(change.path,change.content);
+              const changes=[...merged].map(([path,content])=>({path,content}));
+              const validation=await manager.previewChanges({base_revision:body.base_revision,draft_revision:body.draft_revision,changes});
+              if(!validation.validation.valid){studioJson(res,422,{error:'bundle_validation_failed',message:'Resolve the flow diagnostics before saving this import as a draft.',preview,validation:validation.validation});return;}
+              const saved=await manager.save({base_revision:body.base_revision,draft_revision:body.draft_revision,changes},()=>body.project_id===session.selectedProjectId);
+              studioJson(res,200,{saved,imported_workflows:plan.imported_workflows,root_workflow_id:plan.root_workflow_id,layout:plan.layout??null,preview});return;
+            }catch(error){sendDraftError(error);}return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/draft'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
