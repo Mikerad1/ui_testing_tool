@@ -85,6 +85,7 @@ test('stdio shutdown drains an active learning write before sidecar and Store te
      const saved=await client.callTool({name:'memory_save',arguments:{content:'Use the account menu to open project settings.'}}) as any;
      assert.equal(saved.structuredContent.data.saved,true);assert.equal(saved.structuredContent.data.immediately_available,true);assert.equal('verification_status' in saved.structuredContent.data,false);assert.equal('pending' in saved.structuredContent.data,false);
      const write=client.callTool({name:'memory_save',arguments:{content:'A pending learning drains before shutdown.',title:'Shutdown drain'}});
+   const settledWrite=write.catch(()=>undefined); // Shutdown intentionally interrupts the MCP response; observe it immediately.
    const deadline=Date.now()+10000;
    let sidecarEvents:string[]=[];
    while(Date.now()<deadline){try{sidecarEvents=(await readFile(log,'utf8')).trim().split('\n');if(sidecarEvents.filter(event=>event==='analyze-start').length>=2)break;}catch{}await new Promise(resolve=>setTimeout(resolve,10));}
@@ -93,7 +94,7 @@ test('stdio shutdown drains an active learning write before sidecar and Store te
   const exited=once(child,'exit');
   child.stdin.end();
   await exited;
-   await write.catch(()=>undefined); // The second client call is interrupted; its write must still drain.
+   await settledWrite; // The second client call is interrupted; its write must still drain.
   const events=(await readFile(log,'utf8')).trim().split('\n');
    assert.deepEqual(events,['analyze-start','analyze-done','analyze-start','analyze-done','shutdown']);
     const store=new Store(path.join(root,'memory.sqlite'),'stdio-drain','local');
