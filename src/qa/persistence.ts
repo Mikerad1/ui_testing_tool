@@ -1142,7 +1142,10 @@ export class QaPersistence {
       if (prior && ['claimed', 'interrupted'].includes(prior.status)) {
         throw new QaPersistenceError(prior.status === 'interrupted' ? 'execution_reconciliation_required' : 'active_owner_conflict', prior.status === 'interrupted' ? 'Interrupted QA execution must be reconciled before retrying' : 'Another QA execution attempt is active');
       }
-      if (run.execution_status !== 'not_started') throw new QaPersistenceError('invalid_state', 'QA execution is not available for a new attempt');
+      const canRetryFinishedAttempt = Boolean(prior
+        && prior.status === run.execution_status
+        && (run.execution_status === 'partial' || run.execution_status === 'blocked' || run.execution_status === 'cancelled'));
+      if (run.execution_status !== 'not_started' && !canRetryFinishedAttempt) throw new QaPersistenceError('invalid_state', 'QA execution is not available for a new attempt');
       const attemptNumber = ((this.#database.prepare(
         'SELECT max(attempt_number) attempt_number FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=?',
       ).get(project.project_id, project.environment_id, runId) as { attempt_number: number | null }).attempt_number ?? 0) + 1;
@@ -1150,9 +1153,10 @@ export class QaPersistence {
       this.#database.prepare(
         'INSERT INTO qa_execution_attempts(project_id,environment_id,run_id,attempt_id,attempt_number,idempotency_key,manifest_hash,manifest_json,owner_id,status,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
       ).run(project.project_id, project.environment_id, runId, attemptId, attemptNumber, manifest.idempotency_key, manifestHash, manifestJson, owner, 'claimed', now);
+      const claimSummary = attemptNumber > 1 ? 'Re-claimed (attempt ' + attemptNumber + ').' : 'Approved QA execution was claimed.';
       this.#database.prepare(
-        'UPDATE qa_runs SET execution_status=\'executing\',summary=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
-      ).run('Approved QA execution was claimed.', now, project.project_id, project.environment_id, runId);
+        'UPDATE qa_runs SET execution_status=\'executing\',summary=?,failure_json=NULL,cancel_requested=0,finished_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
+      ).run(claimSummary, now, project.project_id, project.environment_id, runId);
       return { attempt_id: attemptId, attempt_number: attemptNumber, created: true, started_at: now, manifest };
     }).immediate();
   }

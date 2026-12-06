@@ -6,6 +6,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import Database from 'better-sqlite3';
+import {stringify} from 'yaml';
 import {Store} from '../src/memory/store.js';
 import {backfillMemory} from '../src/memory/backfill.js';
 import {previewMemoryReindex,type PreviewAnalyzer} from '../src/memory/reindex-preview.js';
@@ -172,7 +173,11 @@ test('production CLI keeps bulk backfill disabled even when ordinary learning wr
   const dir=await mkdtemp(path.join(os.tmpdir(),'umb-backfill-cli-')),config=path.join(dir,'umb.config.yaml'),database=path.join(dir,'memory.sqlite');
   try{
     assert.equal(memoryBackfillEnabled(),false,'bulk backfill remains separately gated');
-    await writeFile(config,`version: 1\nproject: {id: backfill-cli, name: Backfill CLI, base_url: http://127.0.0.1:3000}\nmemory: {database: ${database}, persistent_learning_writes: true}\n`);
+    await writeFile(config,stringify({
+      version:1,
+      project:{id:'backfill-cli',name:'Backfill CLI',base_url:'http://127.0.0.1:3000'},
+      memory:{database,persistent_learning_writes:true},
+    }));
     assert.equal(persistentLearningWritesEnabled((await loadConfig(config)).config),true,'the CLI project explicitly opts into ordinary learning writes');
     const result=spawnSync(process.execPath,['--import','tsx',path.resolve('src/cli/index.ts'),'memory','backfill','--config',config],{cwd:process.cwd(),encoding:'utf8',timeout:30000});
     assert.notEqual(result.status,0);assert.match(result.stderr,/bulk rewriting existing records has not been authorized/);
