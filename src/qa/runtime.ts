@@ -362,6 +362,9 @@ export class QaProjectRuntime {
     const xrayConfig = input.config.qa.xray;
     if (xrayConfig?.enabled) this.#xrayPublisher = new XrayCloudPublisher({
       endpoint: xrayConfig.endpoint,
+      jira_endpoint: jiraProvider.endpoint,
+      ...(environment.JIRA_EMAIL ? { jira_email: environment.JIRA_EMAIL } : {}),
+      ...((environment[jiraProvider.credential_env ?? 'JIRA_API_TOKEN']) ? { jira_token: environment[jiraProvider.credential_env ?? 'JIRA_API_TOKEN'] } : {}),
       ...(xrayConfig.client_id_env && environment[xrayConfig.client_id_env] ? { client_id: environment[xrayConfig.client_id_env] } : {}),
       ...(xrayConfig.api_key_env && environment[xrayConfig.api_key_env] ? { api_key: environment[xrayConfig.api_key_env] } : {}),
       fetcher: overrides.fetch,
@@ -773,38 +776,54 @@ export class QaProjectRuntime {
       }
 
       const selectionHash = createHash('sha256').update(canonicalJson({ issue: exactSourceIssue, jira_site: jiraSite, xray_site: xraySite, revision: request.scenario_set_revision, scenarios: selected.map(scenario => [scenario.scenario_id, scenario.revision, scenario.content_hash]) })).digest('hex');
+      const savedResponse = (result: unknown, fallbackSummary: string) => {
+        const saved = result && typeof result === 'object' ? result as {
+          response_status?: string;
+          test_issues?: Array<{ scenario_id: string; issue_key?: string; existing_issue_keys?: string[] }>;
+          summary?: string;
+        } : {};
+        const savedStatus = ['created', 'duplicates_found', 'ambiguous', 'failed'].includes(saved.response_status ?? '')
+          ? saved.response_status as 'created' | 'duplicates_found' | 'ambiguous' | 'failed'
+          : 'created';
+        return McpQaXrayCreateTestsResponseSchema.parse({
+          contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue,
+          scenario_set_revision: request.scenario_set_revision, status: savedStatus, scenario_count: selected.length,
+          test_issues: saved.test_issues ?? [], summary: saved.summary ?? fallbackSummary,
+        });
+      };
       let prior = this.#store.qa.getXrayImport(project, request.run_id, request.scenario_set_revision, selectionHash);
       if (prior?.status === 'completed' && prior.result && typeof prior.result === 'object') {
-        const saved = prior.result as { test_issues?: Array<{ scenario_id: string; issue_key?: string }>; summary?: string };
-        return McpQaXrayCreateTestsResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue, scenario_set_revision: request.scenario_set_revision, status: 'created', scenario_count: selected.length, test_issues: saved.test_issues ?? [], summary: saved.summary ?? 'Previously completed Xray import returned without replay.' });
+        return savedResponse(prior.result, 'Previously completed Xray Test creation returned without replay.');
       }
       if (prior && prior.status !== 'failed') {
-        return McpQaXrayCreateTestsResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue, scenario_set_revision: request.scenario_set_revision, status: 'ambiguous', scenario_count: selected.length, test_issues: [], summary: 'A previous Xray import is in flight or ambiguous; it will not be replayed automatically.' });
+        const saved = prior.result && typeof prior.result === 'object' ? prior.result as { test_issues?: Array<{ scenario_id: string; issue_key?: string; existing_issue_keys?: string[] }> } : {};
+        return McpQaXrayCreateTestsResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue, scenario_set_revision: request.scenario_set_revision, status: 'ambiguous', scenario_count: selected.length, test_issues: saved.test_issues ?? [], summary: 'A previous Xray Test creation is in flight or ambiguous; it will not be replayed automatically.' });
       }
       if (!this.#store.qa.beginXrayImport(project, request.run_id, request.scenario_set_revision, selectionHash)) {
         prior = this.#store.qa.getXrayImport(project, request.run_id, request.scenario_set_revision, selectionHash);
-        const status = prior?.status === 'completed' ? 'created' : 'ambiguous';
-        return McpQaXrayCreateTestsResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue, scenario_set_revision: request.scenario_set_revision, status, scenario_count: selected.length, test_issues: [], summary: 'A matching Xray import was already claimed; no duplicate request was sent.' });
+        if (prior?.status === 'completed' && prior.result) return savedResponse(prior.result, 'Previously completed Xray Test creation returned without replay.');
+        return McpQaXrayCreateTestsResponseSchema.parse({ contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue, scenario_set_revision: request.scenario_set_revision, status: 'ambiguous', scenario_count: selected.length, test_issues: [], summary: 'A matching Xray Test creation was already claimed; no duplicate request was sent.' });
       }
 
       const features = selected.map(scenario => {
-        const lines = [`@REQ_${exactSourceIssue}`, `Feature: UMB QA ${request.run_id}`, `  Scenario: ${scenario.scenario_id} - ${scenario.title.replace(/[\r\n]/g, ' ').slice(0, 300)}`];
-        if (scenario.description.trim()) lines.push(`    # ${scenario.description.replace(/[\r\n]/g, ' ').slice(0, 500)}`);
+        const title = scenario.title.replace(/[\r\n]/g, ' ').trim().slice(0, 300);
+        const jiraSummary = `[${exactSourceIssue}][UI] ${title.slice(0, 220)}`;
+        const lines = [`Feature: ${title}`, '', `  Scenario: ${title}`];
         scenario.steps.forEach((step, index) => {
           const keyword = step.keyword ?? (index === 0 ? 'Given' : index === scenario.steps.length - 1 ? 'Then' : 'When');
           lines.push(`    ${keyword} ${step.instruction.replace(/[\r\n]/g, ' ').slice(0, 2_000)}`);
         });
-        return { scenario_id: scenario.scenario_id, title: scenario.title, feature: `${lines.join('\n')}\n` };
+        return { scenario_id: scenario.scenario_id, summary: jiraSummary, feature: `${lines.join('\n')}\n` };
       });
-      const imported = await this.#xrayPublisher.importFeatures(exactSourceIssue.split('-')[0]!, exactSourceIssue, features);
-      const testIssues = selected.map((scenario, index) => ({ scenario_id: scenario.scenario_id, ...(imported.test_keys[index] ? { issue_key: imported.test_keys[index] } : {}) }));
-      const status = imported.status === 'completed' ? 'completed' : imported.status;
-      this.#store.qa.finishXrayImport(project, request.run_id, request.scenario_set_revision, selectionHash, status, { test_issues: testIssues, summary: imported.summary });
+      const created = await this.#xrayPublisher.createTests(exactSourceIssue.split('-')[0]!, exactSourceIssue, features);
+      const storageStatus = created.status === 'completed' || created.status === 'duplicates_found' ? 'completed' : created.status;
+      const responseStatus = created.status === 'completed' ? 'created' : created.status;
+      this.#store.qa.finishXrayImport(project, request.run_id, request.scenario_set_revision, selectionHash, storageStatus, { response_status: responseStatus, test_issues: created.test_issues, summary: created.summary });
       return McpQaXrayCreateTestsResponseSchema.parse({
         contract_version: 1, project, run_id: request.run_id, source_issue_key: exactSourceIssue,
         scenario_set_revision: request.scenario_set_revision,
-        status: imported.status === 'completed' ? 'created' : imported.status,
-        scenario_count: selected.length, test_issues: testIssues, summary: imported.summary,
+        status: responseStatus,
+        scenario_count: selected.length, test_issues: created.test_issues, summary: created.summary,
       });
     } catch (error) { throw toQaMcpError(error); }
   }

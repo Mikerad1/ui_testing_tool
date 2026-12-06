@@ -192,11 +192,15 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     const xrayCreated = await call('qa_xray_create_tests', { run_id: runId, source_issue_key: 'DEMO-1', scenario_set_revision: initialRevision, scenario_ids: [scenario.scenario_id], dry_run: false });
     assert.equal(xrayCreated.structuredContent.data.status, 'created', JSON.stringify(xrayCreated.structuredContent));
     assert.equal(xrayCreated.structuredContent.data.test_issues[0].issue_key, 'XRAY-10');
-    assert.deepEqual(state.xrayCalls, ['POST /api/v2/authenticate', 'POST /api/v2/import/feature']);
+    assert.deepEqual(state.xrayCalls, [
+      'POST /rest/api/3/search/jql', 'GET /rest/api/3/field', 'GET /rest/api/3/issue/DEMO-1',
+      'POST /api/v2/authenticate', 'POST /api/v2/graphql',
+      'PUT /rest/api/3/issue/XRAY-10', 'POST /rest/api/3/issueLink',
+    ]);
     const xrayRetry = await call('qa_xray_create_tests', { run_id: runId, source_issue_key: 'DEMO-1', scenario_set_revision: initialRevision, scenario_ids: [scenario.scenario_id], dry_run: false });
     assert.equal(xrayRetry.structuredContent.data.status, 'created');
     assert.equal(xrayRetry.structuredContent.data.test_issues[0].issue_key, 'XRAY-10');
-    assert.equal(state.xrayCalls.length, 2, 'a completed Xray import is returned without replaying the external write');
+    assert.equal(state.xrayCalls.length, 7, 'a completed Xray Test creation is returned without replaying the external writes');
     assert(elicitationMessages.some(message => message.includes('Jira issue: DEMO-1') && message.includes('create_xray_tests') && message.includes(initialRevision)), 'Xray creation prompts for its exact source issue and scenario revision without requiring QA review approval');
 
     const revisionRequest = {

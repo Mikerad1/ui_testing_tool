@@ -153,6 +153,7 @@ export type AzureDevOpsWorkItemDiscoveryResult = {
   out_of_scope_references: number;
   incomplete_references: number;
   truncated: boolean;
+  snapshot_truncated: boolean;
   merged_pull_requests: AzureDevOpsPullRequest[];
   alternatives: AzureDevOpsAlternative[];
 };
@@ -383,6 +384,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     const references = new Map<string, AzureDevOpsPullRequestArtifactReference>();
     let incompleteReferences = 0;
     let truncated = false;
+    let snapshotTruncated = false;
     for (const raw of arrayValue(rawRelations)) {
       const relation = asRecord(raw);
       if (!relation) { incompleteReferences += 1; continue; }
@@ -472,7 +474,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       if (result.kind === 'conflict') { conflictingReferences += 1; continue; }
       if (result.kind === 'alternative') { alternatives.push(result.alternative); continue; }
       mergedPullRequests.push(result.snapshot);
-      if (result.snapshot.completeness.changes_truncated || result.snapshot.completeness.comments_truncated || result.snapshot.completeness.content_truncated) truncated = true;
+      if (result.snapshot.completeness.changes_truncated || result.snapshot.completeness.comments_truncated || result.snapshot.completeness.content_truncated) snapshotTruncated = true;
     }
 
     if (allReferences.length === 0 && incompleteReferences === 0 && !truncated && arrayValue(rawRelations).some(raw => {
@@ -494,6 +496,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       out_of_scope_references: outOfScopeReferences,
       incomplete_references: incompleteReferences,
       truncated,
+      snapshot_truncated: snapshotTruncated,
       merged_pull_requests: mergedPullRequests,
       alternatives,
     };
