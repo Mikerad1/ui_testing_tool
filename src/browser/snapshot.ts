@@ -76,6 +76,12 @@ export async function extractFrameSnapshot(frame: Frame, options: {
   redactSelectors: string[];
 }): Promise<{ elements: ExtractedSnapshotElement[]; mutationVersion: number; sensitiveValues: string[] }> {
   const extracted = await frame.locator(SNAPSHOT_DOM_SELECTOR).evaluateAll((nodes, opts) => {
+    // tsx/esbuild may preserve nested function names with a __name helper. Playwright
+    // serializes this callback into the page, where the module-level helper is absent.
+    const previousNameHelper = Object.getOwnPropertyDescriptor(window, '__name');
+    const installNameHelper = typeof (window as any).__name !== 'function';
+    if (installNameHelper) Object.defineProperty(window, '__name', { value: [function(target: (...args: any[]) => any) { return target; }][0], configurable: true });
+    try {
     const win = window as any;
     const symbol = Symbol.for(opts.identityKey);
     let state = win[symbol] as { epoch: number; document: Document; next: number; ids: WeakMap<Element, string>; version: number; observer?: MutationObserver } | undefined;
@@ -335,6 +341,12 @@ export async function extractFrameSnapshot(frame: Frame, options: {
       };
     });
     return { records, mutationVersion: state.version, sensitiveValues };
+    } finally {
+      if (installNameHelper) {
+        if (previousNameHelper) Object.defineProperty(window, '__name', previousNameHelper);
+        else delete (window as any).__name;
+      }
+    }
   }, options);
 
   const entries: ExtractedSnapshotElement[] = [];
