@@ -132,6 +132,44 @@ test('unsafe YAML paths and symlinked canonical knowledge sources are rejected',
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 
+test('project-root aliases work with lexical and canonical paths without allowing inner symlinks', async t => {
+  const f = await fixture();
+  try {
+    const canonical = await realpath(f.root), alias = path.join(f.root, 'root-alias');
+    try { await symlink(canonical, alias, 'junction'); }
+    catch (error) {
+      if (!['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      t.skip('directory symlinks are unavailable in this environment'); return;
+    }
+    const configPath = path.join(alias, path.basename(f.configPath));
+    const knowledgeRoot = path.join(canonical, 'knowledge');
+    let activations = 0;
+    const manager = new StudioDraftManager({ projectRoot: alias, configPath, knowledgeRoot, activateKnowledge: async () => {
+      if (++activations === 1) throw new Error('simulated activation failure');
+    } });
+    const source = await manager.get();
+    const aliasedPaths = new StudioDraftManager({ projectRoot: alias, configPath, knowledgeRoot: path.join(alias, 'knowledge') });
+    assert.equal((await aliasedPaths.get()).source_revision, source.source_revision);
+    assert.equal(source.source_revision, (await f.manager.get()).source_revision);
+    const changed = appYaml.replace('Demo application', 'Updated application');
+    const draft = await save(manager, source.source_revision, [{ path: 'knowledge/app.yaml', content: changed }]);
+    const publish = { base_revision: source.source_revision, draft_revision: draft.draft_revision };
+    await assert.rejects(() => manager.publish(publish), (error: unknown) => error instanceof StudioDraftError && error.code === 'publish_failed');
+    assert.equal((await manager.get()).source_revision, source.source_revision);
+    assert.equal(activations, 2, 'recovery reactivates the previous knowledge tree under the canonical path');
+    const result = await manager.publish(publish);
+    assert.equal((await f.manager.get()).source_revision, result.published_revision);
+    assert.equal(await readFile(path.join(knowledgeRoot, 'app.yaml'), 'utf8'), changed);
+
+    const internalAlias = path.join(alias, 'knowledge-link');
+    await symlink(knowledgeRoot, internalAlias, 'junction');
+    const unsafeTarget = new StudioDraftManager({ projectRoot: alias, configPath, knowledgeRoot: internalAlias });
+    await assert.rejects(() => unsafeTarget.get(), (error: unknown) => error instanceof StudioDraftError && error.code === 'unsafe_path');
+    const outsideRoot = new StudioDraftManager({ projectRoot: alias, configPath: path.join(path.dirname(canonical), 'outside.yaml'), knowledgeRoot });
+    await assert.rejects(() => outsideRoot.get(), (error: unknown) => error instanceof StudioDraftError && error.code === 'unsafe_path');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
 test('a partial multi-file write failure restores earlier files and keeps the draft', async () => {
   const f = await fixture();
   try {

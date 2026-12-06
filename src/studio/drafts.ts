@@ -37,14 +37,20 @@ function configDiagnostics(error: unknown): StudioDiagnostic[] {
   return [{ path: 'config', code: 'invalid_yaml', message: 'Configuration YAML could not be parsed.' }];
 }
 
+function relativeWithin(root: string, target: string): string | undefined {
+  const relative = path.relative(root, target);
+  return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? undefined : relative;
+}
+
 async function assertNoSymlinkPath(root: string, target: string, allowMissing = true): Promise<string> {
   const rootReal = await realpath(root);
-  const absolute = path.resolve(rootReal, target);
-  const relative = path.relative(rootReal, absolute);
-  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    if (!relative) return absolute;
-    throw new StudioDraftError(400, 'unsafe_path', 'Draft path must remain inside the selected project.');
-  }
+  const lexicalTarget = path.resolve(root, target);
+  // CLI paths can mix an alias of the project root (e.g. macOS /var) and its real path.
+  // Only translate these two root prefixes; walking below the real root must still reject links.
+  const relative = relativeWithin(root, lexicalTarget) ?? relativeWithin(rootReal, lexicalTarget);
+  if (relative === undefined) throw new StudioDraftError(400, 'unsafe_path', 'Draft path must remain inside the selected project.');
+  if (!relative) return rootReal;
+  const absolute = path.join(rootReal, relative);
   let current = rootReal;
   for (const segment of relative.split(path.sep)) {
     current = path.join(current, segment);
@@ -117,9 +123,8 @@ export class StudioDraftManager {
 
   private async source(recover = true): Promise<{ files: SourceFiles; revision: string }> {
     if (recover) await this.recoverInterrupted();
-    const root = await assertNoSymlinkPath(this.projectRoot, '.');
-    const configPath = await assertNoSymlinkPath(root, path.relative(root, path.resolve(this.options.configPath)), false);
-    const knowledgeRoot = await assertNoSymlinkPath(root, path.relative(root, path.resolve(this.options.knowledgeRoot)));
+    const configPath = await assertNoSymlinkPath(this.projectRoot, path.resolve(this.options.configPath), false);
+    const knowledgeRoot = await assertNoSymlinkPath(this.projectRoot, path.resolve(this.options.knowledgeRoot));
     const configStat = await lstat(configPath);
     if (!configStat.isFile() || configStat.isSymbolicLink()) throw new StudioDraftError(409, 'unsafe_source', 'Project config must be a regular local file.');
     if (configStat.size > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', 'Project config is larger than the Studio draft limit.');
@@ -254,7 +259,7 @@ export class StudioDraftManager {
     const target = pathname === 'config'
       ? path.resolve(this.options.configPath)
       : path.resolve(this.options.knowledgeRoot, pathname.slice('knowledge/'.length));
-    return assertNoSymlinkPath(this.projectRoot, path.relative(this.projectRoot, target));
+    return assertNoSymlinkPath(this.projectRoot, target);
   }
 
   private async transactionPath(): Promise<string> {
@@ -304,7 +309,7 @@ export class StudioDraftManager {
       if (manifest.project_root_realpath !== rootReal || manifest.config_target !== path.relative(rootReal, configTarget).split(path.sep).join('/')) throw new Error('recovery-root-identity');
       const hasKnowledge = manifest.changes.some(entry => entry.path.startsWith('knowledge/'));
       containsKnowledge = hasKnowledge;
-      const configuredKnowledgeRoot = await assertNoSymlinkPath(rootReal, path.relative(rootReal, path.resolve(this.options.knowledgeRoot)));
+      const configuredKnowledgeRoot = await assertNoSymlinkPath(this.projectRoot, path.resolve(this.options.knowledgeRoot));
       if (hasKnowledge && manifest.knowledge_root !== path.relative(rootReal, configuredKnowledgeRoot).split(path.sep).join('/')) throw new Error('recovery-knowledge-identity');
       for (const entry of manifest.changes) {
         const target = await this.targetFor(entry.path);
@@ -318,12 +323,12 @@ export class StudioDraftManager {
         if (!matchesNew && !matchesOld) throw new Error('recovery-conflict');
         if (matchesOld) continue;
         if (entry.existed) {
-          const safeBackup = await assertNoSymlinkPath(rootReal, path.relative(rootReal, backup), false);
+          const safeBackup = await assertNoSymlinkPath(rootReal, backup, false);
           const backupInfo = await lstat(safeBackup); if (!backupInfo.isFile() || backupInfo.isSymbolicLink()) throw new Error('recovery-backup-type');
           const old = await readFile(safeBackup);
           if (createHash('sha256').update(old).digest('hex') !== entry.old_hash) throw new Error('backup-integrity');
           const restore = `${target}.${manifest.transaction_id}.restore`;
-          const safeRestore = await assertNoSymlinkPath(rootReal, path.relative(rootReal, restore));
+          const safeRestore = await assertNoSymlinkPath(rootReal, restore);
           await writeFile(safeRestore, old, { flag: 'w', mode: entry.old_mode! });
           await chmod(safeRestore, entry.old_mode!);
           await rename(safeRestore, target);
@@ -452,7 +457,7 @@ export class StudioDraftManager {
       const staged = new Map<string, { target: string; temp?: string; backup?: string }>();
       const transactionId = randomUUID();
       const rootReal = await realpath(this.projectRoot), configTarget = await this.targetFor('config');
-      const knowledgeRootTarget = await assertNoSymlinkPath(rootReal, path.relative(rootReal, path.resolve(this.options.knowledgeRoot)));
+      const knowledgeRootTarget = await assertNoSymlinkPath(this.projectRoot, path.resolve(this.options.knowledgeRoot));
       const manifest: TransactionManifest = {
         schema_version: 1, transaction_id: transactionId,
         project_root_realpath: rootReal,
