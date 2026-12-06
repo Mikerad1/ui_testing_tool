@@ -28,7 +28,7 @@ const assertion = z.discriminatedUnion('condition', [
   z.object({...assertionBase,condition:z.literal('count'),target,expected:z.number().int().min(0).max(10000)}).strict(),
 ]);
 const timeout=z.number().int().min(1).max(30_000).optional();
-const commonStep={id:safeId,label:z.string().max(120).optional(),timeout_ms:timeout,next:safeId.optional()};
+const commonStep={id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,next:safeId.optional()};
 const stepSchemas=[
   z.object({...commonStep,action:z.literal('navigate'),path:z.string().min(1).max(2048).refine(x=>x.startsWith('/')&&!x.startsWith('//')&&!/^[a-z][a-z\d+.-]*:/i.test(x),'Expected a project-relative path')}).strict(),
   z.object({...commonStep,action:z.literal('click'),target}).strict(),
@@ -50,7 +50,7 @@ const assertSteps=[
 const workflowStepSchema=z.union([
   stepSchemas[0]!,stepSchemas[1]!,stepSchemas[2]!,stepSchemas[3]!,stepSchemas[4]!,stepSchemas[5]!,stepSchemas[6]!,stepSchemas[7]!,
   assertSteps[0]!,assertSteps[1]!,assertSteps[2]!,assertSteps[3]!,assertSteps[4]!,
-  z.object({id:safeId,label:z.string().max(120).optional(),timeout_ms:timeout,action:z.literal('decision'),variable:safeId,operator:z.enum(['present','equals']),value:boundedText.optional(),on_true:safeId,on_false:safeId}).strict().superRefine((step,ctx)=>{
+  z.object({id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,action:z.literal('decision'),variable:safeId,operator:z.enum(['present','equals']),value:boundedText.optional(),on_true:safeId,on_false:safeId}).strict().superRefine((step,ctx)=>{
     if(step.operator==='equals'&&step.value===undefined)ctx.addIssue({code:'custom',path:['value'],message:'An equals decision requires a value'});
     if(step.operator==='present'&&step.value!==undefined)ctx.addIssue({code:'custom',path:['value'],message:'A present decision does not use a value'});
   }),
@@ -105,7 +105,7 @@ export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
 });
 export type WorkflowTarget=z.infer<typeof target>;
 export type WorkflowAssertion=z.infer<typeof assertion>;
-type StepBase={id:string;label?:string;timeout_ms?:number;next?:string};
+type StepBase={id:string;label?:string;notes?:string;timeout_ms?:number;next?:string};
 export type WorkflowStep=StepBase & (
   | {action:'navigate';path:string}
   | {action:'click';target:WorkflowTarget}
@@ -117,7 +117,7 @@ export type WorkflowStep=StepBase & (
   | {action:'assert';condition:'text'|'value';target:WorkflowTarget;expected:string;match?:'contains'|'exact';capture_as?:string}
   | {action:'assert';condition:'url_matches';expected:string}
   | {action:'assert';condition:'count';target:WorkflowTarget;expected:number}
-  | {action:'decision';variable:string;operator:'present'|'equals';value?:string;on_true:string;on_false:string;timeout_ms?:number}
+  | {action:'decision';notes?:string;label?:string;variable:string;operator:'present'|'equals';value?:string;on_true:string;on_false:string;timeout_ms?:number}
   | {action:'run_flow';workflow_id:string;inputs:Record<string,{variable:string}|{value:string}>;outputs:Record<string,string>}
 );
 export type WorkflowDocument={schema_version:1;kind:'workflow';id:string;name:string;start_screen?:string;end_screen?:string;requires?:{role?:string;environment?:string[]};inputs?:Record<string,{type:'string';required:boolean}>;outputs?:Record<string,{type:'string';from_variable:string}>;variables?:Record<string,{from_env:string}|{source:'flow';type:'string'}>;preconditions?:WorkflowAssertion[];control_flow?:{start:string};steps:WorkflowStep[];on_failure?:{capture?:('snapshot'|'screenshot'|'console_errors')[];stop:true}};

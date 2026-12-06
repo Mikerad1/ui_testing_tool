@@ -13,6 +13,7 @@ test('accepts a strict login workflow and resolves declared env values only for 
   const workflow=parseWorkflowDocument(validDoc());assert.equal(workflow.steps.length,6);assert.equal(workflow.variables?.USERNAME?.from_env,'APP_USER');
   const values=resolveWorkflowVariables(workflow,{APP_USER:'local-user',APP_PASSWORD:'local-password'});assert.deepEqual(values,{USERNAME:'local-user',PASSWORD:'local-password'});
 });
+test('persists bounded human-only notes without treating them as workflow actions',()=>{const doc=validDoc() as any;doc.steps[0].notes='Operator annotation for the team';const parsed=parseWorkflowDocument(doc);assert.equal(parsed.steps[0]?.notes,'Operator annotation for the team');doc.steps[0].notes='x'.repeat(1001);rejects(doc);});
 test('accepts PRD-style prefixed screen and role references',()=>{const doc=validDoc() as any;doc.start_screen='screen:login';doc.end_screen='screen:home';doc.requires.role='role:member';doc.steps[1].target.screen='screen:login';assert.equal(workflowSchema.safeParse(doc).success,true);});
 test('rejects invalid action discriminants, irrelevant fields, IDs, and missing action fields',()=>{
   for(const mutate of [

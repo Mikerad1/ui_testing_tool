@@ -59,7 +59,7 @@ export const KNOWLEDGE_FORM_COVERAGE = [
   'workflow.name', 'workflow.start_screen', 'workflow.end_screen', 'workflow.requires.role', 'workflow.requires.environment[]',
   'workflow.inputs.*.type', 'workflow.inputs.*.required', 'workflow.outputs.*.type', 'workflow.outputs.*.from_variable',
   'workflow.variables.*.from_env', 'workflow.variables.*.source', 'workflow.variables.*.type',
-  'workflow.preconditions[]', 'workflow.control_flow.start', 'workflow.steps[].id', 'workflow.steps[].label',
+  'workflow.preconditions[]', 'workflow.control_flow.start', 'workflow.steps[].id', 'workflow.steps[].label', 'workflow.steps[].notes',
   'workflow.steps[].timeout_ms', 'workflow.steps[].next', 'workflow.steps[].action', 'workflow.steps[].target',
   'workflow.steps[].value', 'workflow.steps[].path', 'workflow.steps[].key', 'workflow.steps[].direction',
   'workflow.steps[].amount', 'workflow.steps[].condition', 'workflow.steps[].expected', 'workflow.steps[].match',
