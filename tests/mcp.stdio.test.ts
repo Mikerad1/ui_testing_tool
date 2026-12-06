@@ -86,8 +86,9 @@ test('stdio shutdown drains an active learning write before sidecar and Store te
      assert.equal(saved.structuredContent.data.saved,true);assert.equal(saved.structuredContent.data.immediately_available,true);assert.equal('verification_status' in saved.structuredContent.data,false);assert.equal('pending' in saved.structuredContent.data,false);
      const write=client.callTool({name:'memory_save',arguments:{content:'A pending learning drains before shutdown.',title:'Shutdown drain'}});
    const deadline=Date.now()+10000;
-   while(Date.now()<deadline){try{if((await readFile(log,'utf8')).includes('analyze-start'))break;}catch{}await new Promise(resolve=>setTimeout(resolve,10));}
-  assert((await readFile(log,'utf8')).includes('analyze-start'),'sidecar analysis began before shutdown');
+   let sidecarEvents:string[]=[];
+   while(Date.now()<deadline){try{sidecarEvents=(await readFile(log,'utf8')).trim().split('\n');if(sidecarEvents.filter(event=>event==='analyze-start').length>=2)break;}catch{}await new Promise(resolve=>setTimeout(resolve,10));}
+  assert(sidecarEvents.filter(event=>event==='analyze-start').length>=2,'the second learning write began before shutdown');
   const child=(transport as any)._process;
   const exited=once(child,'exit');
   child.stdin.end();
