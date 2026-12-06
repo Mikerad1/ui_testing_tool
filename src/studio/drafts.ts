@@ -352,8 +352,60 @@ export class StudioDraftManager {
   /** Run the existing knowledge watcher through the same project-local publish queue. */
   runExclusive<T>(fn: () => Promise<T>): Promise<T> { return this.serial(async () => { await this.recoverInterrupted(); return fn(); }); }
 
+  /** Atomically replace only the project config, without publishing flow/knowledge drafts. */
+  async applyRuntimeConfig(input: { base_revision: string; content: string }, guard: () => boolean, activate: () => void) {
+    return this.serial(async () => {
+      const source = await this.source(), draft = await this.saved();
+      if (source.revision !== input.base_revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed while configuration was being edited. Reload Studio and try again.', { source_revision: source.revision });
+      if (draft?.base_revision !== undefined) {
+        throw new StudioDraftError(409, 'draft_exists', 'Save or discard the current Studio draft before applying runtime configuration. No draft files were published.');
+      }
+      const configFile = source.files.get('config');
+      if (!configFile) throw new StudioDraftError(409, 'missing_config', 'Project config is not available.');
+      const candidate = new Map(source.files);
+      candidate.set('config', { ...configFile, content: input.content });
+      const validation = await this.validate(candidate, source.files);
+      if (!validation.valid) throw new StudioDraftError(422, 'validation_failed', 'Configuration is invalid and was not applied.', validation.diagnostics);
+      if (!guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed. Reload Studio before applying configuration.');
+      if (input.content === configFile.content) {
+        try { activate(); }
+        catch { throw new StudioDraftError(500, 'activation_failed', 'Configuration was not activated; the previous runtime config remains effective.'); }
+        return { source_revision: source.revision, applied: true };
+      }
+      const temp = `${configFile.absolute}.${randomUUID()}.runtime.tmp`;
+      try {
+        await writeFile(temp, input.content, { flag: 'wx', mode: configFile.mode });
+        await chmod(temp, configFile.mode);
+        const latest = await readFile(configFile.absolute, 'utf8');
+        if (latest !== configFile.content) throw new StudioDraftError(409, 'source_changed', 'Project config changed outside Studio. Reload Studio before applying configuration.');
+        if (!guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed. Reload Studio before applying configuration.');
+        await rename(temp, configFile.absolute);
+        try { activate(); }
+        catch {
+          const restore = `${configFile.absolute}.${randomUUID()}.restore`;
+          await writeFile(restore, configFile.content, { flag: 'wx', mode: configFile.mode });
+          await chmod(restore, configFile.mode);
+          await rename(restore, configFile.absolute);
+          throw new StudioDraftError(500, 'activation_failed', 'Configuration was not activated; the previous project config was restored.');
+        }
+      } finally { await rm(temp, { force: true }).catch(() => {}); }
+      const updated = await this.source();
+      return { source_revision: updated.revision, applied: true };
+    });
+  }
+
   /** Recover before CLI startup loads/reconciles a possibly interrupted multi-file publish. */
   recoverBeforeStartup(): Promise<boolean> { return this.serial(() => this.recoverInterrupted()); }
+
+  /** Read the current on-disk config and draft state without returning other project files. */
+  async runtimeSource() {
+    return this.serial(async () => {
+      const source = await this.source(), draft = await this.saved();
+      const config = source.files.get('config');
+      if (!config) throw new StudioDraftError(409, 'missing_config', 'Project config is not available.');
+      return { source_revision: source.revision, config_text: config.content, draft_blocking: Boolean(draft) };
+    });
+  }
 
   async get() {
     return this.serial(async () => {
