@@ -28,7 +28,7 @@ test('Studio records operator-only safe actions, preserves a full-document link 
   let reviewCount=0;const app=createServer((request,response)=>{
     if(request.method==='POST'&&request.url==='/review'){reviewCount++;response.writeHead(200,{'content-type':'text/plain'}).end('reviewed');return;}
     const page=request.url==='/invoice/new'
-      ? `<!doctype html><title>Invoice</title><main><h1>New invoice</h1><label for="note">Invoice note</label><input id="note" type="text"><label for="secret">Password</label><input id="secret" type="password"><label for="kind">Invoice type</label><select id="kind"><option value="credit">Credit invoice</option><option value="debit">Debit invoice</option></select><div id="editor" contenteditable="true" aria-label="Rich notes"></div><button type="button" id="review" onclick="fetch('/review',{method:'POST'})">Review invoice</button><button type="button">MCP action</button><a href="${foreignOrigin}/outside">External site</a></main>`
+      ? `<!doctype html><title>Invoice</title><main><h1>New invoice</h1><label for="note">Invoice note</label><input id="note" type="text"><label for="secret">Password</label><input id="secret" type="password"><label for="kind">Invoice type</label><select id="kind" role="listbox" size="2"><option value="credit">Credit invoice</option><option value="debit">Debit invoice</option></select><div id="editor" contenteditable="true" aria-label="Rich notes"></div><button type="button" id="review" onclick="fetch('/review',{method:'POST'})">Review invoice</button><button type="button">MCP action</button><a href="${foreignOrigin}/outside">External site</a></main>`
       : `<!doctype html><title>Home</title><main><h1>Home</h1><a href="/invoice/new">New invoice</a><a target="_blank" href="/invoice/new">Open invoice in new tab</a><button type="button">MCP action</button></main>`;
     response.writeHead(200,{'content-type':'text/html'}).end(page);
   });
@@ -40,7 +40,7 @@ test('Studio records operator-only safe actions, preserves a full-document link 
   await writeFile(configPath,`version: 1\nproject:\n  id: record-fixture\n  name: Recording fixture\n  base_url: ${origin}/home\nserver:\n  host: 127.0.0.1\n  port: ${mcpPort}\n  auth:\n    mode: token\n    token_env: ${tokenEnv}\nbrowser:\n  engine: chromium\n  headless: true\n  allowed_origins:\n    - ${foreignOrigin}\nmemory:\n  database: ./.umb/memory.sqlite\nknowledge:\n  path: ./knowledge\n`);
   const config={version:1,project:{id:'record-fixture',name:'Recording fixture',base_url:`${origin}/home`},server:{host:'127.0.0.1',port:mcpPort,auth:{mode:'token',token_env:tokenEnv}},browser:{engine:'chromium',headless:true,viewport:{width:900,height:700},allowed_origins:[foreignOrigin]},memory:{database},knowledge:{path:knowledgeRoot}} as Config;
   const store=new Store(database,'record-fixture'),learningWriter=testWriter(store),browsers:BrowserController[]=[],project={config,store,learningWriter,projectRoot,configPath,knowledgeRoot,createBrowser:()=>{const browser=new BrowserController(config,projectRoot);browsers.push(browser);return browser;}};
-  let stopServer:(()=>Promise<void>)|undefined,client:Client|undefined,transport:StreamableHTTPClientTransport|undefined,uiBrowser:Awaited<ReturnType<typeof chromium.launch>>|undefined;
+  let stopServer:(()=>Promise<void>)|undefined,client:Client|undefined,transport:StreamableHTTPClientTransport|undefined,uiBrowser:Awaited<ReturnType<typeof chromium.launch>>|undefined,mcpEndpoint:string|undefined,mcpSessionId:string|undefined;
   try{
     await reconcile(knowledgeRoot,store,learningWriter);
     stopServer=await serve(config,store,new BrowserController(config,projectRoot),{projects:[project],studioRoot:path.resolve('dist/studio/browser'),studioOperatorCode:operatorCode,studioAllowHeadlessRecordingTests:true,idleTimeoutMs:30000});
@@ -50,7 +50,8 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     const cookieEntry=(await studioPage.context().cookies()).find(item=>item.name==='umb_studio_session');assert(cookieEntry);const cookie=`${cookieEntry.name}=${cookieEntry.value}`;
     const before=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;assert.equal(before.headless,false,'only the private fixture seam makes this local headless Chromium session eligible');assert.equal(before.browser_sessions.length,0);
 
-    transport=new StreamableHTTPClientTransport(new URL(`${studioOrigin}/mcp`),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}})});
+    mcpEndpoint=`${studioOrigin}/mcp`;
+    transport=new StreamableHTTPClientTransport(new URL(mcpEndpoint),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>{const response=await fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}});mcpSessionId=response.headers.get('mcp-session-id')??mcpSessionId;return response;}});
     client=new Client({name:'studio-recording-fixture',version:'1'});await client.connect(transport);
     const projectResult=await client.callTool({name:'project_select',arguments:{project_id:'record-fixture'}}) as any;assert.equal(projectResult.structuredContent.ok,true);
     const navigation=await client.callTool({name:'browser_navigate',arguments:{url:`${origin}/home`,wait_until:'domcontentloaded'}}) as any;assert.equal(navigation.structuredContent.ok,true);
@@ -66,7 +67,8 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     await browser.page.getByLabel('Invoice note').fill('PRIVATE_INPUT_SENTINEL');
     await browser.page.getByLabel('Password').fill('PRIVATE_PASSWORD_SENTINEL');
     await browser.page.locator('#editor').fill('PRIVATE_CONTENTEDITABLE_SENTINEL');
-    await browser.page.getByLabel('Invoice type').focus();await browser.page.keyboard.press('ArrowDown');await browser.page.keyboard.press('Enter');
+    // Use a visible native listbox so a real pointer selection is consistent across headed/headless engines.
+    await browser.page.locator('#kind option[value="debit"]').click();
     const mcpAction=await client.callTool({name:'browser_click',arguments:{target:{by:'role',role:'button',name:'MCP action'}}}) as any;
     assert.equal(mcpAction.structuredContent.ok,true,JSON.stringify(mcpAction.structuredContent));
     await tick();view=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;
@@ -96,8 +98,17 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     const logoutStart=await fetch(`${api}/flow-recording/start`,{method:'POST',headers:{origin:studioOrigin,cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'record-fixture',browser_session_id:view.browser_sessions[0].browser_session_id,flow_name:'Logout cleanup'})});assert.equal(logoutStart.status,200);
     const loggedOut=await fetch(`${api}/logout`,{method:'POST',headers:{origin:studioOrigin,cookie,'content-type':'application/json'},body:'{}'});assert.equal(loggedOut.status,200);for(let attempt=0;attempt<30&&(browser as any).operatorCapture;attempt++)await tick();assert.equal((browser as any).operatorCapture,undefined,'Studio sign-out asynchronously tears down capture without waiting for Studio polling');
   }finally{
-    await uiBrowser?.close().catch(()=>{});await stopServer?.();await client?.close().catch(()=>{});await transport?.close().catch(()=>{});
+    await uiBrowser?.close().catch(()=>{});
+    // Close the MCP transport/session before stopping its HTTP server, then close
+    // each database handle before removing the temporary project (notably on Windows).
+    if(mcpEndpoint&&mcpSessionId)await fetch(mcpEndpoint,{method:'DELETE',headers:{'mcp-session-id':mcpSessionId,authorization:`Bearer ${token}`}}).catch(()=>{});
+    await client?.close().catch(()=>{});await transport?.close().catch(()=>{});await stopServer?.();
     for(const browser of browsers)await browser.close().catch(()=>{});
-    await close(app);await close(foreign);await rm(root,{recursive:true,force:true});if(priorToken===undefined)delete process.env[tokenEnv];else process.env[tokenEnv]=priorToken;
+    store.close();await close(app);await close(foreign);
+    for(let attempt=0;;attempt++){
+      try{await rm(root,{recursive:true,force:true,maxRetries:6,retryDelay:100});break;}
+      catch(error){if(attempt>=4||!['EBUSY','EPERM','ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code??''))throw error;await new Promise(resolve=>setTimeout(resolve,100*(attempt+1)));}
+    }
+    if(priorToken===undefined)delete process.env[tokenEnv];else process.env[tokenEnv]=priorToken;
   }
 });
