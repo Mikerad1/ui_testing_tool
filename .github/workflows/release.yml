@@ -22,7 +22,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            studio/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.16'
@@ -34,13 +36,19 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - name: Install Node dependencies
         run: npm ci
+      - name: Install pinned Studio dependencies
+        run: npm ci --prefix studio
       - name: Install matching Playwright Chromium for normal integration tests
         run: npx playwright install chromium
       - name: Typecheck, build, lint, Node tests, updater/archive tests, and Python tests
         shell: pwsh
+        env:
+          UMB_REQUIRE_STUDIO_BROWSER: '1'
         run: |
           npm run typecheck
           npm run build
+          npm run studio:typecheck
+          npm run studio:build
           npm run lint
           npm test
           python -m unittest discover -s python_tests -v
@@ -79,6 +87,7 @@ jobs:
           $bundle = Join-Path $env:RUNNER_TEMP 'umb-windows-x64'
           node scripts/package-release.mjs --platform windows --node-runtime "$env:NODE_RUNTIME_DIR" --memory-sidecar "$env:RUNNER_TEMP\memory-sidecar" --output "$bundle"
           node (Join-Path $env:GITHUB_WORKSPACE 'tests/instance-bundle-smoke.mjs') $bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $archive = Join-Path $env:RUNNER_TEMP 'umb-windows-x64.zip'
           Compress-Archive -Path $bundle -DestinationPath $archive -Force
           $checksum = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -127,7 +136,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            studio/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.16'
@@ -138,12 +149,18 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - name: Install Node dependencies
         run: npm ci
+      - name: Install pinned Studio dependencies
+        run: npm ci --prefix studio
       - name: Install Playwright Chromium and system dependencies
         run: npx playwright install --with-deps chromium
       - name: Typecheck, build, lint, Node tests, updater/archive tests, and Python tests
+        env:
+          UMB_REQUIRE_STUDIO_BROWSER: '1'
         run: |
           npm run typecheck
           npm run build
+          npm run studio:typecheck
+          npm run studio:build
           npm run lint
           npm test
           python3 -m unittest discover -s python_tests -v

@@ -1,6 +1,8 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -15,6 +17,7 @@ import type { LearningWriter } from '../memory/learning-writer.js';
 import type { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
 import { reconcile } from '../knowledge/reconcile.js';
+import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules } from '../security/coordination.js';
@@ -47,7 +50,7 @@ export function originAllowed(origin: string | undefined, tokenMode: boolean, po
   } catch { return false; }
 }
 
-export type ServeProject={config:Config;store:Store;projectRoot:string;knowledgeRoot:string;learningWriter?:LearningWriter;createBrowser:()=>BrowserController};
+export type ServeProject={config:Config;store:Store;projectRoot:string;configPath?:string;knowledgeRoot:string;learningWriter?:LearningWriter;createBrowser:()=>BrowserController};
 function projectListing(project: ServeProject) {
   return {
     project_id: project.config.project.id,
@@ -57,6 +60,7 @@ function projectListing(project: ServeProject) {
 }
 type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
+const MAX_STUDIO_DRAFT_BODY = 8 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_MEMORY_SEARCH_CALL_RESULT_BYTES=48*1024;
 
@@ -69,14 +73,37 @@ export function memorySearchCallToolResult(envelope:Record<string,any>,pageSize:
   return result;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknown> {
   const chunks: Buffer[] = []; let size = 0;
-  for await (const chunk of req) { const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += b.length; if (size > MAX_BODY) throw new Error('Request body too large'); chunks.push(b); }
+  for await (const chunk of req) { const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += b.length; if (size > limit) throw new Error('Request body too large'); chunks.push(b); }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new Error('Invalid JSON request body'); }
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy'};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
+
+type StudioAuthSession={expiresAt:number;selectedProjectId?:string};
+const STUDIO_SESSION_COOKIE='umb_studio_session';
+const STUDIO_SESSION_TTL_MS=8*60*60*1000;
+const STUDIO_STATIC_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../studio/browser');
+const STUDIO_MIME:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.ico':'image/x-icon','.png':'image/png','.woff2':'font/woff2','.json':'application/json; charset=utf-8'};
+
+function sameSecret(provided:string,expected:string):boolean{const a=Buffer.from(provided),b=Buffer.from(expected);return a.length===b.length&&timingSafeEqual(a,b);}
+function studioCookie(req:IncomingMessage):string|undefined{
+  const raw=req.headers.cookie;if(!raw)return;
+  for(const part of raw.split(';')){const [key,...value]=part.trim().split('=');if(key===STUDIO_SESSION_COOKIE)return value.join('=');}
+  return;
+}
+function studioSecurityHeaders(res:ServerResponse):void{
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('Referrer-Policy','no-referrer');
+  res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+  res.setHeader('Cache-Control','no-store');
+}
+function studioJson(res:ServerResponse,status:number,value:unknown):void{
+  studioSecurityHeaders(res);res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));
+}
 export async function serve(config: Config, store: Store, browser: BrowserController, options: ServeOptions = {}) {
   const sharedBrowser=browser;
   const token = !options.stdio && config.server.auth.mode === 'token' ? process.env[config.server.auth.token_env] : undefined;
@@ -85,8 +112,22 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   if (!options.stdio && config.server.auth.mode === 'none') console.warn('WARNING: MCP HTTP authentication disabled');
   const sessions = new Map<string, Session>();
   const multiProject=Boolean(options.projects?.length);
-  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
+  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),...(options.configPath?{configPath:options.configPath}:{}),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
   const projectById=new Map(projects.map(project=>[project.config.project.id,project]));
+  const studioRoot=options.studioRoot??STUDIO_STATIC_ROOT;
+  let studioAvailable=false;
+  if(!options.stdio){try{studioAvailable=(await stat(path.join(studioRoot,'index.html'))).isFile();}catch{studioAvailable=false;}}
+  const studioOperatorCode=studioAvailable?(options.studioOperatorCode??randomBytes(24).toString('base64url')):undefined;
+  const studioSessions=new Map<string,StudioAuthSession>();
+  const studioOrigin=studioAvailable?`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`:undefined;
+  const studioDraftManagers=new Map<string,StudioDraftManager>();
+  if(studioAvailable)for(const project of projects){
+    if(!project.configPath)continue;
+    studioDraftManagers.set(project.config.project.id,new StudioDraftManager({
+      projectRoot:project.projectRoot,configPath:project.configPath,knowledgeRoot:project.knowledgeRoot,
+      ...(project.learningWriter?{activateKnowledge:async()=>{await reconcile(project.knowledgeRoot,project.store,project.learningWriter!);}}:{}),
+    }));
+  }
   const qaRuntimes=new Map<string,QaProjectRuntime>();
   for(const project of projects){
     if(!project.config.qa?.enabled||options.qaWorkflowProvider)continue;
@@ -176,7 +217,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const message = error instanceof Error ? error.message : String(error);
           const qaError = error instanceof QaMcpError ? error : undefined;
           const runtimeError = error instanceof QaRuntimeError ? error : undefined;
-          const code = qaOperation && !qaError && !runtimeError ? 'internal_error' : qaError?.code ?? runtimeError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
+          const code = qaOperation && !qaError && !runtimeError ? 'internal_error' : qaError?.code ?? runtimeError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /stale_element_id/i.test(message) ? 'stale_element_id' : /stale_snapshot_cursor/i.test(message) ? 'stale_snapshot_cursor' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
           const safeMessage = qaError?.message ?? (qaOperation && !runtimeError ? 'QA operation failed.' : message);
           const errorContent = qaError
             ? McpQaErrorSchema.parse({ code, message: safeMessage, ...(qaError.retryable === undefined ? {} : { retryable: qaError.retryable }) })
@@ -426,7 +467,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
      browserTool('browser_navigate', 'Navigate to an allowed origin', { url: z.string().max(4096), wait_until: z.enum(['load','domcontentloaded','networkidle','commit']).optional(), timeout_ms:z.number().int().min(1).max(60000).optional(), expected_revision:z.number().int().nonnegative().optional() }, async a => {if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');const result=await browser.navigate(a.url,a.wait_until,a.timeout_ms);session.applicationReady=true;return result;});
      browserTool('browser_set_viewport','Set the active page viewport dimensions',{width:z.number().int().min(1).max(10000),height:z.number().int().min(1).max(10000)},a=>browser.setViewport(a.width,a.height));
     browserTool('browser_screenshot','Capture a screenshot',{full_page:z.boolean().optional(),file_name:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/).optional()},a=>browser.takeScreenshot(a.full_page,a.file_name));
-    browserTool('browser_snapshot', 'Visible page controls', { mode: z.enum(['interactive','compact','full']).optional(), depth: z.number().int().min(1).max(8).optional(), scope: z.object({role:z.string().max(100),name:z.string().max(500).optional()}).optional() }, a => browser.snapshot(a));
+    browserTool('browser_snapshot', 'Return a compact structured snapshot of meaningful page content and controls. Modes are compact (default), detailed, or redacted raw accessibility output. Results include stable umbId values; use them with browser interaction targets by passing {by:"ref",value:umbId}. Use cursor to retrieve the next page; cursors become stale when page state changes.', { mode: z.enum(['compact','detailed','raw']).optional(), depth: z.number().int().min(1).max(8).optional(), scope: z.object({role:z.string().max(100),name:z.string().max(500).optional()}).optional(), interactive_only:z.boolean().optional(), types:z.array(z.string().min(1).max(50)).max(50).optional(), parent_id:z.string().min(1).max(128).optional(), text:z.string().max(500).optional(), visible_only:z.boolean().optional(), max_elements:z.number().int().min(1).max(250).optional(), cursor:z.string().max(128).optional() }, a => browser.snapshot(a));
+    browserTool('browser_element_details', 'Return the detailed structured representation for one current snapshot element. Stale or detached umbId values fail safely.', { umb_id:z.string().min(1).max(128) }, a => browser.elementDetails(a.umb_id));
     browserTool('browser_find', 'Check semantic locator', { by: z.enum(['role', 'label', 'placeholder', 'test_id', 'text', 'css']), value: z.string().max(1000).optional(), role: z.string().max(100).optional(), name: z.string().max(500).optional() }, a => browser.find(a));
     const authorize=async(action:string,t:any,revision:number|undefined,session:Session)=>{const rules=config.security?.high_risk??[];if((action==='keyboard'||rules.some(r=>r.action==='any'))&&!t&&rules.some(r=>r.action==='any'||r.action==='keyboard'))throw Error('approval_denied: explicit target required');if(!t)return undefined;const requested=await browser.captureVisibleTarget(t);if(!requested)return undefined;let retained=false;try{const origin=new URL(browser.page.url()).origin;const matched=[] as typeof rules;for(const r of rules){if((r.action!=='any'&&r.action!==action)||r.origin&&r.origin!==origin)continue;if(await browser.sameElement(requested,r.target))matched.push(r);}if(!matched.length)return undefined;if(revision===undefined||revision!==browser.revision)throw Error('revision_conflict: current expected_revision required');const rule=matched[0]!;if(!options.approver)throw Error('approval_denied: local TTY approval unavailable');const yes=await options.approver(`Approve ${action} on configured target (${rule.description}) at ${origin}, revision ${revision}, session ${session.id}? [y/N] `);if(!yes)throw Error('approval_denied: request declined');if(session.closed||!sessions.has(session.id)||revision!==browser.revision||origin!==new URL(browser.page.url()).origin||!await browser.capturedTargetUsable(requested)||!await browser.sameElement(requested,t)||!await browser.sameElement(requested,rule.target))throw Error('approval_denied: browser state or target changed');retained=true;return{handle:requested,release:()=>requested.dispose()};}finally{if(!retained)await requested.dispose();}};
     for (const action of ['click', 'fill', 'press', 'select','type']) browserTool(`browser_${action}`, `Perform unique visible ${action}`, { target, value: z.string().max(10000).optional(), delay:z.number().int().min(0).max(1000).optional(), expected_revision: z.number().int().nonnegative().optional() }, async a => {
@@ -436,14 +478,14 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     browserTool('browser_upload','Upload a project file to a target',{target,project_relative_path:z.string().min(1).max(1024),expected_revision:z.number().int().nonnegative().optional()},async a=>{if(a.expected_revision!==undefined&&a.expected_revision!==browser.revision)throw Error('State revision conflict');const approval=await authorize('upload',a.target,a.expected_revision,session);try{return approval?await browser.uploadCaptured(approval.handle,a.project_relative_path):browser.upload(a.target,a.project_relative_path);}finally{await approval?.release();}});
      const configuredAuthId=()=>config.application_auth?.mode==='workflow'?config.application_auth.workflow_id:undefined;
       strictTool('application_sign_in','Sign into the configured application using its declared authentication workflow',z.object({expected_revision:z.number().int().nonnegative().optional()}).strict(),a=>{const id=configuredAuthId();if(!id)throw Error('Application authentication workflow is not configured');return runBrowser(()=>{coordination.requireWorkflow(selected().config.project.id,session.id,id);assertApplicationReady();return runWorkflow({store,browser,session,workflowId:id,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});});});
-      tool('test_run_workflow','Run a YAML-authored deterministic workflow',{workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),role:z.string().max(125).optional(),environment:z.string().max(100).optional(),expected_revision:z.number().int().nonnegative()},a=>runBrowser(()=>{coordination.requireWorkflow(selected().config.project.id,session.id,a.workflow_id);assertApplicationReady();return runWorkflow({store,browser,session,workflowId:a.workflow_id,role:a.role,environment:a.environment,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});}));
+      tool('test_run_workflow','Run a YAML-authored deterministic workflow',{workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),role:z.string().max(125).optional(),environment:z.string().max(100).optional(),inputs:z.record(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),z.string().max(10_000)).refine(value=>Object.keys(value).length<=20,'Too many workflow inputs').optional(),expected_revision:z.number().int().nonnegative()},a=>runBrowser(()=>{coordination.requireWorkflow(selected().config.project.id,session.id,a.workflow_id);assertApplicationReady();return runWorkflow({store,browser,session,workflowId:a.workflow_id,role:a.role,environment:a.environment,inputs:a.inputs,expectedRevision:a.expected_revision,knowledgeRoot:selected().knowledgeRoot,authorize:(action,target,revision)=>authorize(action,target,revision,session)});}));
     browserTool('browser_scroll', 'Scroll page', { direction: z.enum(['up', 'down']), amount: z.number().int().min(1).max(3000).optional() }, a => browser.scroll(a.direction, a.amount));
     browserTool('browser_wait_for','Wait for a bounded browser condition',{condition:z.enum(['visible','hidden','attached','detached','enabled','url']),target:z.union([target,z.string().max(2048)]).optional(),timeout_ms:z.number().int().min(1).max(10000).optional()},a=>browser.waitFor(a.condition,a.target,a.timeout_ms));
     browserTool('browser_tabs','List open tabs',{},()=>browser.listTabs());browserTool('browser_tab_select','Select a tab',{id:z.string().max(100)},a=>browser.selectTab(a.id));browserTool('browser_tab_create','Create a tab',{url:z.string().max(4096).optional()},a=>browser.createTab(a.url));browserTool('browser_tab_close','Close a tab',{id:z.string().max(100).optional()},a=>browser.closeTab(a.id));browserTool('browser_back','Go back',{},()=>browser.back());browserTool('browser_forward','Go forward',{},()=>browser.forward());
       tool('memory_context', 'Project knowledge context, including saved MCP learnings; authored YAML is separately labeled guidance by default', {}, () => store.context({trustYamlSeeds:config.memory.trust_yaml_seeds})); tool('memory_search', 'Bounded ranked search of project knowledge, including automatically reusable MCP learnings. Query-only calls return the first page; use pagination.next_cursor to continue.', { query: z.string(), mode:z.enum(['auto','exact','prose']).optional(),page_size:z.number().int().min(1).max(50).optional(),cursor:z.string().max(2048).optional() }, a => store.searchPage(a.query,{trustYamlSeeds:config.memory.trust_yaml_seeds,mode:a.mode,page_size:a.page_size,cursor:a.cursor}));
        tool('memory_get_node', 'Read a trusted knowledge node, including saved MCP learnings', { id: z.string().max(100) }, a => store.getTrustedNode(a.id,{trustYamlSeeds:config.memory.trust_yaml_seeds}));
         tool('memory_save','Save an agent learning to this project and environment. A successful save is immediately persistent and available through normal memory retrieval.',{content:z.string().min(1).max(20000),title:z.string().min(1).max(500).optional()},a=>{if(!config.memory.persistent_learning_writes)throw Error('Persistent learning writes are disabled for this project; set memory.persistent_learning_writes: true in umb.config.yaml and restart UMB.');const writer=selected().learningWriter;if(!writer)throw Error('NLP sidecar request failed');return writer.save(a.content,a.title);});
-      tool('test_assert','Evaluate and record a browser assertion; on PASS returns the evidence identity (evidence_id, run_id, subject_node_id).',{condition:z.enum(['visible','hidden','enabled','text','url_matches','count','value','present']),target:target.optional(),expected:z.union([z.string().max(1000),z.number()]).optional(),match:z.enum(['contains','exact']).optional(),timeout_ms:z.number().int().min(1).max(30000).optional(),subject_node_id:z.string().min(1).max(64).optional()},a=>runBrowser(async()=>{ensureBrowserLease('test_assert',a);assertApplicationReady();const subject=a.subject_node_id??store.applicationSubject()?.id;if(!subject||!store.get(subject))throw Error('Assertion subject must belong to this project');const result=await (browser as any).assertCondition(a.condition,a.target,a.expected,a.timeout_ms??5000,a.match??'contains');let artifact:string|undefined,capture:{status:'captured'|'failed';error?:string}|undefined,snapshot:unknown,actions:unknown[]=[];if(!result.passed){try{artifact=(await browser.takeScreenshot(false)).artifactPath;capture={status:'captured'};}catch(error){capture={status:'failed',error:error instanceof Error?error.message:String(error)};}try{snapshot=await browser.snapshot({mode:'interactive'});}catch(error){snapshot=error instanceof Error?error.message:String(error);}actions=browser.actionSequence(100);}const record=store.recordAssertion({session_id:session.id,subject_node_id:subject,passed:result.passed,observed_count:result.observedCount,observed_value:result.observedValue,artifact_ref:artifact,actions});const evidence=record.evidence as any;if(!result.passed)store.addAssertionDiagnostics({runId:record.id,evidenceId:evidence.id,diagnostics:{snapshot,capture,actions}});return{status:result.passed?'PASS':'FAIL',run_id:record.id,passed:result.passed,observed_count:result.observedCount,...(result.observedValue!==undefined?{observed_value:result.observedValue}:{}),...(snapshot!==undefined?{snapshot}:{}),capture,artifact_ref:artifact??null,actions,evidence_refs:result.passed?[{evidence_id:evidence.id,run_id:record.id,subject_node_id:subject}]:[]};}));
+      tool('test_assert','Evaluate and record a browser assertion; on PASS returns the evidence identity (evidence_id, run_id, subject_node_id).',{condition:z.enum(['visible','hidden','enabled','text','url_matches','count','value','present']),target:target.optional(),expected:z.union([z.string().max(1000),z.number()]).optional(),match:z.enum(['contains','exact']).optional(),timeout_ms:z.number().int().min(1).max(30000).optional(),subject_node_id:z.string().min(1).max(64).optional()},a=>runBrowser(async()=>{ensureBrowserLease('test_assert',a);assertApplicationReady();const subject=a.subject_node_id??store.applicationSubject()?.id;if(!subject||!store.get(subject))throw Error('Assertion subject must belong to this project');const result=await (browser as any).assertCondition(a.condition,a.target,a.expected,a.timeout_ms??5000,a.match??'contains');let artifact:string|undefined,capture:{status:'captured'|'failed';error?:string}|undefined,snapshot:unknown,actions:unknown[]=[];if(!result.passed){try{artifact=(await browser.takeScreenshot(false)).artifactPath;capture={status:'captured'};}catch(error){capture={status:'failed',error:error instanceof Error?error.message:String(error)};}try{snapshot=await browser.snapshot({mode:'compact'});}catch(error){snapshot=error instanceof Error?error.message:String(error);}actions=browser.actionSequence(100);}const record=store.recordAssertion({session_id:session.id,subject_node_id:subject,passed:result.passed,observed_count:result.observedCount,observed_value:result.observedValue,artifact_ref:artifact,actions});const evidence=record.evidence as any;if(!result.passed)store.addAssertionDiagnostics({runId:record.id,evidenceId:evidence.id,diagnostics:{snapshot,capture,actions}});return{status:result.passed?'PASS':'FAIL',run_id:record.id,passed:result.passed,observed_count:result.observedCount,...(result.observedValue!==undefined?{observed_value:result.observedValue}:{}),...(snapshot!==undefined?{snapshot}:{}),capture,artifact_ref:artifact??null,actions,evidence_refs:result.passed?[{evidence_id:evidence.id,run_id:record.id,subject_node_id:subject}]:[]};}));
      tool('test_report','Read a project-scoped test report',{run_id:z.string().min(1).max(100)},a=>store.getRunReport(a.run_id));
       tool('memory_neighbors','List neighbors connected by live project knowledge, including saved MCP learnings',{id:z.string().min(1).max(100),limit:z.number().int().min(1).max(200).optional()},a=>store.neighbors(a.id,a.limit,{trustYamlSeeds:config.memory.trust_yaml_seeds}));
       tool('memory_path','Find a bounded directed path over live NAVIGATES_TO memory edges, including saved MCP learnings',{from_id:z.string().min(1).max(100),to_id:z.string().min(1).max(100),max_depth:z.number().int().min(0).max(10).optional()},a=>store.path(a.from_id,a.to_id,a.max_depth,{trustYamlSeeds:config.memory.trust_yaml_seeds}));
@@ -496,6 +538,102 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       if (closing) { reply(res, 503, 'Server is shutting down'); return; }
       const expectedHost = `${config.server.host === '::1' ? '[::1]' : config.server.host}:${config.server.port}`;
       if ((req.headers.host ?? '').toLowerCase() !== expectedHost.toLowerCase()) { reply(res, 403, 'Forbidden Host'); return; }
+      const requestPath=req.url?.split('?')[0]??'';
+      if(studioAvailable&&(requestPath==='/studio'||requestPath.startsWith('/studio/'))){
+        if(requestPath==='/studio'){res.writeHead(308,{location:'/studio/','cache-control':'no-store'});res.end();return;}
+        studioSecurityHeaders(res);
+        const origin=req.headers.origin;
+        const isStudioApi=requestPath.startsWith('/studio/api/');
+        const requireSameOriginWrite=()=>{
+          if(req.method!=='POST')return false;
+          const contentType=(req.headers['content-type']??'').split(';',1)[0]?.trim().toLowerCase();
+          if(contentType!=='application/json'||origin!==studioOrigin){reply(res,403,'Forbidden Origin');return false;}
+          const fetchSite=req.headers['sec-fetch-site'];
+          if(fetchSite&&fetchSite!=='same-origin'){reply(res,403,'Forbidden Origin');return false;}
+          return true;
+        };
+        const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name}))});
+        const studioSession=()=>{const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;if(!session||session.expiresAt<Date.now()){if(cookie)studioSessions.delete(cookie);return undefined;}return session;};
+        const selectedDraftManager=(session:StudioAuthSession)=>{
+          const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
+          if(!project)throw new StudioDraftError(409,'project_selection_required','Select a project before editing YAML.');
+          const manager=studioDraftManagers.get(project.config.project.id);
+          if(!manager)throw new StudioDraftError(503,'draft_unavailable','Studio drafts require a project config path and a built local Studio.');
+          return manager;
+        };
+        const sendDraftError=(error:unknown)=>{
+          if(error instanceof StudioDraftError){studioJson(res,error.status,error.toJSON());return;}
+          studioJson(res,500,{error:'internal_error',message:'Studio could not complete the draft operation.'});
+        };
+        if(isStudioApi){
+          if(req.method==='GET'&&requestPath==='/studio/api/session'){
+            const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;
+            if(!session||session.expiresAt<Date.now()){if(cookie)studioSessions.delete(cookie);res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=0`);studioJson(res,401,{error:'unauthorized'});return;}
+            studioJson(res,200,state(session));return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/session'){
+            if(!requireSameOriginWrite())return;
+            let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.operator_code!=='string'||!sameSecret(body.operator_code,studioOperatorCode!)){studioJson(res,401,{error:'unauthorized'});return;}
+            const id=randomBytes(32).toString('base64url'),session:StudioAuthSession={expiresAt:Date.now()+STUDIO_SESSION_TTL_MS};
+            if(!multiProject)session.selectedProjectId=projects[0]!.config.project.id;
+            studioSessions.set(id,session);
+            res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=${Math.floor(STUDIO_SESSION_TTL_MS/1000)}`);
+            studioJson(res,200,state(session));return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/project'){
+            if(!requireSameOriginWrite())return;
+            const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;
+            if(!session||session.expiresAt<Date.now()){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||!Object.hasOwn(body,'project_id')||(body.project_id!==null&&typeof body.project_id!=='string')){studioJson(res,400,{error:'invalid_request'});return;}
+            if(body.project_id===null||body.project_id==='')delete session.selectedProjectId;
+            else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
+            else{studioJson(res,404,{error:'unknown_project'});return;}
+            studioJson(res,200,state(session));return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/draft'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            try{studioJson(res,200,await selectedDraftManager(session).get());}catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/draft/status'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            try{studioJson(res,200,await selectedDraftManager(session).status());}catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='POST'&&['/studio/api/draft','/studio/api/draft/validate','/studio/api/draft/publish','/studio/api/draft/discard'].includes(requestPath)){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:unknown;try{body=await readJsonBody(req,MAX_STUDIO_DRAFT_BODY);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request'});return;}
+            try{
+              const manager=selectedDraftManager(session);
+              if(requestPath==='/studio/api/draft')studioJson(res,200,await manager.save(body));
+              else if(requestPath==='/studio/api/draft/validate'){
+                if(!body||typeof body!=='object'||Array.isArray(body))throw new StudioDraftError(400,'invalid_request','Validation request is invalid.');
+                const value=body as Record<string,unknown>;
+                if(Object.keys(value).some(key=>key!=='draft_revision'))throw new StudioDraftError(400,'invalid_request','Validation request contains unsupported fields.');
+                studioJson(res,200,await manager.validateDraft(value.draft_revision));
+              }else if(requestPath==='/studio/api/draft/publish')studioJson(res,200,await manager.publish(body));
+              else{
+                if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body as object).length)throw new StudioDraftError(400,'invalid_request','Discard request is invalid.');
+                studioJson(res,200,await manager.discard());
+              }
+            }catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/logout'){
+            if(!requireSameOriginWrite())return;
+            const cookie=studioCookie(req);if(cookie)studioSessions.delete(cookie);
+            res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=0`);studioJson(res,200,{authenticated:false});return;
+          }
+          studioJson(res,404,{error:'not_found'});return;
+        }
+        if(req.method!=='GET'&&req.method!=='HEAD'){reply(res,405,'Method not allowed');return;}
+        let requested:string;
+        try{requested=decodeURIComponent(requestPath==='/studio'||requestPath==='/studio/'?'/index.html':requestPath.slice('/studio/'.length));}catch{reply(res,400,'Invalid path');return;}
+        const file=path.resolve(studioRoot,requested.replace(/^\/+/,''));
+        if(file!==path.resolve(studioRoot)&&!file.startsWith(path.resolve(studioRoot)+path.sep)){reply(res,403,'Forbidden');return;}
+        try{const contents=await readFile(file),extension=path.extname(file).toLowerCase();res.writeHead(200,{'content-type':STUDIO_MIME[extension]??'application/octet-stream'});res.end(req.method==='HEAD'?undefined:contents);}catch{reply(res,404,'Not found');}
+        return;
+      }
       if (!originAllowed(req.headers.origin, Boolean(token), config.server.port)) { reply(res, 403, 'Forbidden Origin'); return; }
       if (token) {
         const auth = req.headers.authorization ?? '', provided = Buffer.from(auth.startsWith('Bearer ') ? auth.slice(7) : ''), expected = Buffer.from(token);
@@ -543,6 +681,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     }
   });
   await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(config.server.port, config.server.host, resolve); });
+  if(studioOperatorCode){
+    const displayHost=config.server.host==='::1'?'[::1]':config.server.host;
+    console.error(`UMB Studio available at http://${displayHost}:${config.server.port}/studio/`);
+    console.error(`UMB Studio operator code (shown once; enter in Studio, never share): ${studioOperatorCode}`);
+  }else if(!options.stdio){
+    console.error('UMB Studio is not built; run "npm --prefix studio ci" and "npm run studio:build" to enable the local UI.');
+  }
   const knowledgeWatchers:KnowledgeWatchHandle[]=[];
   if(options.watchKnowledge){
     try{
@@ -550,8 +695,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         const watcherRoot=await safePath(options.projectRoot??process.cwd(),projects[0]!.knowledgeRoot);
         knowledgeWatchers.push(startKnowledgeWatcher(watcherRoot,async()=>{
           if(closing)return;
+          const manager=studioDraftManagers.get(projects[0]!.config.project.id);
           await runBrowserGlobal(async()=>{
-            try{if(!options.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,store,options.learningWriter);}
+            try{
+              if(!options.learningWriter)throw new Error('NLP sidecar request failed');
+              const reload=()=>reconcile(watcherRoot,store,options.learningWriter!);
+              if(manager)await manager.runExclusive(reload);else await reload();
+            }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
           });
         },{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)}));
@@ -560,7 +710,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const watcherRoot=await safePath(project.projectRoot,project.knowledgeRoot);
           knowledgeWatchers.push(startKnowledgeWatcher(watcherRoot,async()=>{
             if(closing)return;
-            try{if(!project.learningWriter)throw new Error('NLP sidecar request failed');await reconcile(watcherRoot,project.store,project.learningWriter);}
+            const manager=studioDraftManagers.get(project.config.project.id);
+            try{
+              if(!project.learningWriter)throw new Error('NLP sidecar request failed');
+              const reload=()=>reconcile(watcherRoot,project.store,project.learningWriter!);
+              if(manager)await manager.runExclusive(reload);else await reload();
+            }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
           },{factory:options.watcherFactory,debounceMs:options.watchDebounceMs,onError:message=>console.error(message)}));
         }
@@ -576,6 +731,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }
     const active = [...sessions.values()];
     await Promise.all(active.map(async s => { try { await closeSession(s); } catch (e) { console.error('MCP session shutdown failed', e); } }));
+    studioSessions.clear();
     await Promise.all([...qaRuntimes.values()].map(runtime=>runtime.drain()));
     await listenerClosed;
   };

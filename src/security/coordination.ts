@@ -160,19 +160,13 @@ export class CoordinationRules {
 
   workflowPlan(workflowId: string): LeasePlan {
     this.refreshKnowledge();
-    const node = this.store.currentYamlWorkflow(workflowId) as any;
-    if (!node) throw new Error(`invalid_input: unknown YAML workflow ${workflowId}`);
-    let workflow: WorkflowDocument;
-    try { workflow = parseStoredWorkflowDocument(JSON.parse(node.attributes_json)); }
-    catch { return this.plan('workflow', workflowId, [], [], true); }
-    const screens = new Set<string>(), claims: ResourceClaim[] = [...(this.config.workflows[workflowId]?.uses ?? [])];
+    if (!this.store.currentYamlWorkflow(workflowId)) throw new Error(`invalid_input: unknown YAML workflow ${workflowId}`);
+    const screens = new Set<string>(), claims: ResourceClaim[] = [];
     const addScreen = (value: string) => {
       const key = screenKey(value);
       if (!this.#screens.has(key) || !this.config.screens[key]) return false;
       screens.add(key); claims.push(...this.screenBaseClaims(key)); return true;
     };
-    if (workflow.start_screen && !addScreen(workflow.start_screen)) return this.plan('workflow', workflowId, [], [], true);
-    if (workflow.end_screen && !addScreen(workflow.end_screen)) return this.plan('workflow', workflowId, [], [], true);
     const locatorMatches = (locator: any, candidate: any) => {
       const keys = ['by', 'role', 'name', 'value', 'exact'];
       return keys.every(key => candidate[key] === undefined || locator?.[key] === candidate[key]) && candidate.by === locator?.by;
@@ -198,20 +192,27 @@ export class CoordinationRules {
       if (destination && !addScreen(destination)) return { ok: false };
       return { ok: true, screen: destination ? screenKey(destination) : sid };
     };
-    let activeScreen = workflow.start_screen ? screenKey(workflow.start_screen) : undefined;
-    for (const check of workflow.preconditions ?? []) if ('target' in check && check.target && !visitTarget(check.target, false, activeScreen).ok) return this.plan('workflow', workflowId, [], [], true);
-    for (const step of workflow.steps) {
-      if ('target' in step && step.target && typeof step.target === 'object') {
-        const mutating = ['click', 'fill', 'type', 'press', 'select'].includes(step.action);
-        const visited = visitTarget(step.target, mutating, activeScreen);
-        if (!visited.ok) return this.plan('workflow', workflowId, [], [], true);
-        activeScreen = visited.screen;
-      } else if (step.action === 'navigate') {
-        const screen = this.resolveRoute(step.path);
-        if (!screen || !addScreen(screen)) return this.plan('workflow', workflowId, [], [], true);
-        activeScreen = screen;
+    const walkWorkflow=(id:string,path:Set<string>):boolean=>{
+      if(path.has(id))return false;
+      const node=this.store.currentYamlWorkflow(id) as any;if(!node)return false;
+      let workflow:WorkflowDocument;try{workflow=parseStoredWorkflowDocument(JSON.parse(node.attributes_json));}catch{return false;}
+      if(workflow.id!==id)return false;path.add(id);claims.push(...(this.config.workflows[id]?.uses??[]));
+      if(workflow.start_screen&&!addScreen(workflow.start_screen))return false;
+      if(workflow.end_screen&&!addScreen(workflow.end_screen))return false;
+      let activeScreen=workflow.start_screen?screenKey(workflow.start_screen):undefined;
+      for(const check of workflow.preconditions??[])if('target'in check&&check.target&&!visitTarget(check.target,false,activeScreen).ok)return false;
+      for(const step of workflow.steps){
+        if(step.action==='run_flow'){if(!walkWorkflow(step.workflow_id,path))return false;continue;}
+        if('target'in step&&step.target&&typeof step.target==='object'){
+          const mutating=['click','fill','type','press','select'].includes(step.action),visited=visitTarget(step.target,mutating,activeScreen);
+          if(!visited.ok)return false;activeScreen=visited.screen;
+        }else if(step.action==='navigate'){
+          const screen=this.resolveRoute(step.path);if(!screen||!addScreen(screen))return false;activeScreen=screen;
+        }
       }
-    }
+      path.delete(id);return true;
+    };
+    if(!walkWorkflow(workflowId,new Set()))return this.plan('workflow',workflowId,[],[],true);
     return this.plan('workflow', workflowId, claims, [...screens]);
   }
 

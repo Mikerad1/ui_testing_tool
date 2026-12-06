@@ -37,7 +37,7 @@ for(const engine of engines)test(`${engine} BrowserController common-capability 
   try{await controller.start();}catch(error){if(missingExecutable(error)&&process.env.UMB_REQUIRE_ALL_ENGINES!=='1'){t.skip(`${engine} executable is not installed locally`);return;}throw error;}
   await controller.navigate(origin);assert.equal(await controller.page.title(),'engine fixture');
   await controller.page.getByLabel('Value',{exact:true}).fill('ready');await controller.act('click',{by:'test_id',value:'action'});assert.equal(await controller.page.getByTestId('result').innerText(),'Done');
-  const snapshot=await controller.snapshot({mode:'full'});assert.match(String(snapshot.accessibility),/engine fixture|Value|Go/);
+  const snapshot=await controller.snapshot({mode:'raw'});assert.match(String(snapshot.accessibility),/engine fixture|Value|Go/);
   const screenshot=await controller.takeScreenshot();assert.equal(typeof screenshot.artifactPath,'string');
   await controller.act('click',{by:'test_id',value:'redirect'});assert.equal(foreignRequests,0,'navigation redirect outside the configured origins is blocked');
  }finally{await controller.close().catch(()=>{});for(const server of [app,foreign])await new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());});await rm(root,{recursive:true,force:true});}

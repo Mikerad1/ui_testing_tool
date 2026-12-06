@@ -23,6 +23,7 @@ function safeNavigationPath(input:string,base:URL):string {
 function runtimeValue(value:string,workflow:WorkflowDocument):string {
  const match=variableRef.exec(value);if(!match)return literal(value);
  const declaration=workflow.variables?.[match[1]!];if(!declaration)throw Error('Undeclared workflow variable');
+ if(!('from_env'in declaration))throw Error('Flow-bound variables are not supported by static workflow export');
  return `requiredEnv(${literal(declaration.from_env)})`;
 }
 function safeUrlMatch(value:string):string{if(/[?#\u0000-\u001f\u007f]/.test(value)||/^[a-z][a-z\d+.-]*:/i.test(value)||value.startsWith('//'))throw Error('Unsafe workflow URL assertion');return value;}
@@ -87,6 +88,7 @@ function stepCode(step:WorkflowStep,store:Store,workflow:WorkflowDocument,base:U
    }
    return `    await retryWait(${step.max_attempts??1}, async () => { ${operation} });`;
   }
+  case'decision':case'run_flow':throw Error('Branching and reusable workflows are not supported by static workflow export');
  }
 }
 function screenRoute(store:Store,ref:string):string|undefined {
@@ -104,6 +106,7 @@ export function generateWorkflowSpec(store:Store,workflowId:string,baseUrlValue:
  if(!store.hasWorkflowExportVerification(workflowId))throw Error('Workflow has no verification for its current YAML content hash');
   let workflow:WorkflowDocument;try{workflow=parseStoredWorkflowDocument(JSON.parse(node.attributes_json));}catch{throw Error('Current workflow YAML is invalid');}
  if(workflow.id!==workflowId)throw Error('Workflow identity mismatch');
+ if(workflow.control_flow||workflow.inputs||workflow.outputs||workflow.steps.some(step=>step.action==='decision'||step.action==='run_flow'||step.next))throw Error('Graph workflows with branches or reusable flows are not supported by static workflow export');
  if(workflow.requires)throw Error('Role/environment workflow requirements are unsupported by static export');
  const base=baseUrl(baseUrlValue);
  const allowedNavigationOrigins=[base.origin,...allowedOrigins.map(value=>{let url:URL;try{url=new URL(value);}catch{throw Error('Invalid configured navigation allowlist origin');}if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('Invalid configured navigation allowlist origin');return url.origin;})].filter((origin,index,all)=>all.indexOf(origin)===index).sort();

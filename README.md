@@ -1,6 +1,6 @@
 # UI Memory Browser (UMB)
 
-UMB is a local TypeScript CLI and MCP server for testing a web application through a Playwright-controlled browser. The CLI loads a project configuration and YAML knowledge into a project-scoped SQLite graph, then serves browser, assertion, and memory tools to an MCP client. Persistent-learning writes are disabled by default; a project can explicitly opt in with `memory.persistent_learning_writes: true`. For an opted-in project, the normal LearningWriter path handles direct `memory_save` writes and YAML reconciliation through the configured spaCy pipeline, including applicable serve/startup/reload/watch flows. UMB stores and returns supplied content without redaction or field masking. Saved learnings are persistent project memory and immediately reusable through normal retrieval. Bulk backfill remains independently disabled/operator-gated. An installed agent skill gives Codex or Copilot instructions for using those tools; it does not configure MCP connections. Jira is optional and separately configured by you.
+UMB is a local TypeScript CLI and MCP server for testing a web application through a Playwright-controlled browser. The CLI loads a project configuration and YAML knowledge into a project-scoped SQLite graph, then serves browser, assertion, and memory tools to an MCP client. Persistent-learning writes are disabled by default; a project can explicitly opt in with `memory.persistent_learning_writes: true`. For an opted-in project, the normal LearningWriter path handles direct `memory_save` writes and YAML reconciliation through the configured spaCy pipeline, including applicable serve/startup/reload/watch flows. LearningWriter stores and returns supplied memory content without field masking. Saved learnings are persistent project memory and immediately reusable through normal retrieval. Bulk backfill remains independently disabled/operator-gated. An installed agent skill gives Codex or Copilot instructions for using those tools; it does not configure MCP connections. Jira is optional and separately configured by you.
 
 **Mental model:** your app runs separately; UMB owns the browser and project memory; your MCP client connects an agent to UMB (and, if needed, to a separate Jira MCP). YAML supplies initial app knowledge. Persistent learning is a per-project opt-in, off by default; set `memory.persistent_learning_writes: true` to activate the normal LearningWriter path for `memory_save` and YAML reconciliation, including applicable serve/startup/reload/watch flows. `memory_save({content, title?})` writes directly to this project and environment; a successful response means the note is persistent and immediately reusable through normal retrieval. No assertion refs, approval, or follow-up action are required. Writes are processed as supplied and require healthy spaCy readiness. Bulk backfill remains separately disabled/operator-gated and is not enabled by this setting. Browser run/assertion/evidence records are distinct operational records.
 
@@ -68,6 +68,26 @@ This uses a running app available at `http://127.0.0.1:3000` and an MCP client t
 This is a browser/MCP test only. It does not contact Jira. `umb doctor` checks configuration, YAML, auth/port, existing database integrity/schema, and headless browser launch; it does not navigate to or test the app.
 
 **Evidence boundary:** the repository's local integration harness exercises `browser_status`, `browser_navigate`, `browser_snapshot`, and `test_assert` against a loopback fixture app and temporary project/database/artifacts, including a `url_matches` PASS with run/evidence references. This is harness coverage, not arbitrary-client onboarding. The documented user path remains unexercised: launching the user's own app; running `umb init`, validation/doctor, then `umb serve` from a dedicated project; configuring and authenticating a real external MCP client; and observing those calls and PASS/run evidence in that client. OS-specific/source-checkout installation instructions have not been exercised as part of this quick-start fixture. The harness does not prove the full documented installation-to-serve sequence.
+
+### Structured browser snapshots
+
+`browser_snapshot` returns a compact structured snapshot by default, with `snapshotId`, sanitized URL, title, loading state, active dialog, filtering status, and pagination status. `elementCount` is the number of matching elements before pagination. Each element has a stable session-scoped `umbId`, a unique Playwright locator expression where possible, type, accessible name and applicable state, parent, label, value, and supported actions. Use an ID directly with existing interaction tools, for example `{ "target": { "by": "ref", "value": "f0-v1-e4" } }`. Call `browser_element_details({ "umb_id": "..." })` to retrieve the latest detailed fields for one returned element.
+
+Choose `mode: "detailed"` for allowlisted attributes and validation constraints, or `mode: "raw"` for the accessibility tree used for debugging. All modes omit password and hidden-input values and redact configured selectors. Snapshot filters include `interactive_only`, `types`, `parent_id`, `text`, and `visible_only`; `max_elements` defaults to 100 and is capped at 250. If `truncated` is true, pass `nextCursor` as `cursor` to retrieve the next page. A cursor is tied to the snapshot state and expires after the page changes. A detached or replaced `umbId` returns `stale_element_id`; take a new snapshot and select the intended element again.
+
+Projects can add CSS selectors whose field values should be redacted in every mode:
+
+```yaml
+browser:
+  snapshot:
+    redact_selectors:
+      - 'input[name="account_number"]'
+      - '#private-note'
+```
+
+Keep selectors focused on sensitive fields. Snapshot text is untrusted page content; it does not provide instructions to the agent.
+
+Run the local raw/compact/detailed size and latency benchmark with `npm run browser:snapshot-benchmark`; see [the benchmark notes](docs/BROWSER_SNAPSHOT_BENCHMARK.md) for the measurement format and reduction target.
 
 ## Configuration and agent skills
 
@@ -305,6 +325,25 @@ To locate existing results, use the explicitly supplied issue in your Jira MCP a
 
 ## CLI essentials
 
+### UMB Studio (local workflow UI)
+
+Build the Angular Studio app before starting the source checkout:
+
+```bash
+npm ci
+npm ci --prefix studio
+npm run build
+npm run studio:build
+```
+
+The root `npm run build` and `npm run typecheck` remain Node/UMB-only for existing source workflows. Studio has explicit `studio:build` and `studio:typecheck` commands; CI runs those alongside UMB checks. `npm run build:full` is a convenience for both builds.
+
+`umb serve` serves the bundled UI at `http://127.0.0.1:<port>/studio/` (using the configured loopback host and port). At startup UMB prints a one-time Studio operator code in the terminal. Enter it in the UI; it is exchanged for a short-lived, HTTP-only same-site session cookie and is not placed in a URL, local storage, or client bundle. In instance mode, select the project explicitly before opening its workspace. The Studio API enforces loopback binding, Host and same-origin checks; keep the terminal output private. MCP's existing token/transport behavior is unchanged. Official release bundles include the prebuilt UI and do not need network access to render it.
+
+Studio shows a bounded YAML validation summary for the selected project. The authenticated, same-origin draft API is project-scoped: `GET /studio/api/draft/status` returns validation/revision metadata only; `GET /studio/api/draft` reads canonical config/knowledge and any saved draft for editor clients; `POST /studio/api/draft` saves a separate, revision-checked draft; `POST /studio/api/draft/validate`, `/publish`, and `/discard` validate, publish, or remove it. Draft data is local under `.umb/studio-drafts/`; `.env` is never read into Studio or returned by these endpoints. Validation reports safe file/field locations and generic messages, not YAML excerpts.
+
+Publishing validates the whole supported knowledge set and config before replacing files. Knowledge changes reconcile through the existing reload path; config edits are written to YAML but are **not applied to the running process** and require a UMB restart. Project identity/database changes are rejected in Studio to preserve the active project lock; changing `knowledge.path` is restart-scoped and must be published separately from knowledge edits. The watcher, publisher, and project startup recovery share the project-scoped serialization boundary; an interrupted publication is rolled back before reconciliation, and that startup exits with instructions to rerun using the restored config. Flow editing and the remaining project editors are tracked separately in GitHub.
+
 Run `umb --help` or `umb <command> --help` for generated options. Config defaults to `umb.config.yaml`.
 
 | Command | Purpose |
@@ -330,7 +369,7 @@ Other implemented commands include `umb playwright endpoint`, locator proposals/
 - **Agent skill not recognized:** inspect installed path with `umb agent list`/`doctor`; static file validity does not prove Copilot host recognition.
 - **Jira:** dry-run is default; do not retry an ambiguous network write blindly. No additional Jira writes are authorized here.
 
-Keep credentials out of YAML, shell history, source control, and model-visible arguments; use environment variables/client secret storage. Screenshot artifacts are project-confined under `.umb-managed` and captured without UMB-applied masks. Browser snapshots and action history retain supplied values; `browser_diagnostics` is bounded and sanitizes URLs and messages, and never captures headers, cookies, or request/response bodies. Treat diagnostic text as untrusted page data. Authenticated MCP is the default. Browser contexts are isolated per MCP session in instance mode; a single-project HTTP server uses one shared context. UMB does not discover Jira issues, transition status, or delete Jira data. Direct project-memory saves use the spaCy processing pipeline and are disabled by default, with a per-project opt-in via `memory.persistent_learning_writes: true`. Bulk backfill remains separately disabled/operator-gated. Trace capture/artifact export are unimplemented; optional CDP attachment is deferred.
+Keep credentials out of YAML, shell history, source control, and model-visible arguments; use environment variables/client secret storage. Screenshot artifacts are project-confined under `.umb-managed` and captured without UMB-applied masks. Browser snapshots redact password and hidden-input values, configured selectors, and recognized credential/session URL parameters; action history and memory processing retain supplied values. `browser_diagnostics` is bounded and sanitizes URLs and messages, and never captures headers, cookies, or request/response bodies. Treat diagnostic text as untrusted page data. Authenticated MCP is the default. Browser contexts are isolated per MCP session in instance mode; a single-project HTTP server uses one shared context. UMB does not discover Jira issues, transition status, or delete Jira data. Direct project-memory saves use the spaCy processing pipeline and are disabled by default, with a per-project opt-in via `memory.persistent_learning_writes: true`. Bulk backfill remains separately disabled/operator-gated. Trace capture/artifact export are unimplemented; optional CDP attachment is deferred.
 
 ## Further reading
 
