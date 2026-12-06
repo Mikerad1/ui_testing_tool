@@ -19,7 +19,7 @@ import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
-import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig } from '../studio/runtime-config.js';
+import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
 import { buildFlowBundle, importFlowBundle, MAX_FLOW_BUNDLE_BYTES, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
@@ -612,32 +612,43 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               const manager=selectedDraftManager(session),source=await manager.runtimeSource();
               if(session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before viewing settings.'});return;}
               const configured=parseRuntimeConfig(source.config_text);
-              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,settings:runtimeSettingInventory(project.config,configured)});
+              const settings=runtimeSettingInventory(project.config,configured).map(item=>multiProject&&item.path.startsWith('server.')?{...item,editable:false}:item);
+              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings});
             }catch(error){sendDraftError(error);}return;
           }
           if(req.method==='POST'&&requestPath==='/studio/api/runtime-config/apply'){
             if(!requireSameOriginWrite())return;
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
             let body:any;try{body=await readJsonBody(req,64*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Configuration update is invalid or too large.'});return;}
-            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','changes'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)){
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','changes','clear_paths','confirm_security_changes'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)||(body.clear_paths!==undefined&&(!Array.isArray(body.clear_paths)||!body.clear_paths.every((item:any)=>typeof item==='string')))||(body.confirm_security_changes!==undefined&&typeof body.confirm_security_changes!=='boolean')){
               studioJson(res,400,{error:'invalid_request',message:'Configuration update is invalid.'});return;
             }
             const selectedProjectId=session.selectedProjectId;
             if(!selectedProjectId||body.project_id!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before applying settings.'});return;}
+            if(multiProject&&Object.keys(body.changes as object).some(key=>key.startsWith('server.'))){studioJson(res,409,{error:'listener_in_manifest',message:'Listener settings come from the instance manifest and cannot be changed in a project form.'});return;}
             const project=projectById.get(selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             try{
               const manager=selectedDraftManager(session),source=await manager.runtimeSource();
               if(source.source_revision!==body.source_revision)throw new StudioDraftError(409,'source_changed','Project files changed while settings were being edited. Refresh Studio before applying them.',{source_revision:source.source_revision});
               if(source.draft_blocking)throw new StudioDraftError(409,'draft_exists','Save or discard the current Studio draft before applying runtime configuration. No draft files were published.');
               let candidate, content, projected;
-              try{const edited=applyRuntimeEditsToYaml(source.config_text,body.changes);candidate=edited.config;content=edited.content;}catch(error){
+              try{const edited=applyRuntimeEditsToYaml(source.config_text,body.changes,body.clear_paths??[]);candidate=edited.config;content=edited.content;}catch(error){
                 const status=error instanceof ZodError?422:400;
                 studioJson(res,status,{error:status===422?'validation_failed':'invalid_request',message:status===422?'Configuration is invalid and was not applied.':'Only supported live settings can be changed here.'});return;
               }
+              const configured=parseRuntimeConfig(source.config_text);
+              const securitySensitivePaths=new Set(['security.high_risk','server.auth.mode','browser.ignore_https_errors','browser.allowed_origins','project.base_url']);
+              const explicitlyChangingSecurity=Object.keys(body.changes as object).some(key=>securitySensitivePaths.has(key))||(body.clear_paths as string[]|undefined)?.includes('security');
+              if(explicitlyChangingSecurity&&weakensRuntimeSecurity(configured,candidate)&&body.confirm_security_changes!==true){
+                studioJson(res,409,{error:'security_confirmation_required',message:'This change removes an approval rule or weakens an access, origin, or TLS guard. Review the diff and confirm this change before applying.'});return;
+              }
               const settings=runtimeSettingInventory(project.config,candidate),compatiblePending=settings.some(item=>item.pending&&(item.apply_point==='live'||item.apply_point==='next_run'));
-              if(Object.keys(body.changes as object).length===0&&!compatiblePending)throw new StudioDraftError(409,'nothing_to_apply','There are no compatible pending settings to apply. Restart-only settings remain pending.');
+              if(Object.keys(body.changes as object).length===0&&(body.clear_paths?.length??0)===0&&!compatiblePending)throw new StudioDraftError(409,'nothing_to_apply','There are no compatible pending settings to apply. Restart-only settings remain pending.');
               try{projected=parseRuntimeConfig(serializeRuntimeConfig(compatibleRuntimeConfig(project.config,candidate)));}catch{
                 studioJson(res,422,{error:'incompatible_runtime_config',message:'These settings are valid on disk but incompatible with the currently running browser and runtime. No settings were applied; restart UMB or edit the saved config as a compatible set.'});return;
+              }
+              if(weakensRuntimeSecurity(project.config,projected)&&body.confirm_security_changes!==true){
+                studioJson(res,409,{error:'security_confirmation_required',message:'Applying the saved compatible settings would weaken a currently active access, origin, TLS, or approval guard. Review the effective-to-configured diff and confirm before applying.'});return;
               }
               const committed=await manager.applyRuntimeConfig({base_revision:body.source_revision,content},()=>session.selectedProjectId===selectedProjectId,()=>{
                 const previous=structuredClone(project.config) as Config;

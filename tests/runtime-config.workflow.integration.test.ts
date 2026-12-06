@@ -96,7 +96,7 @@ test('active and newly started workflow runs use coherent authorization policies
     await fetch(`${origin}/studio/api/project`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: projectId }) });
     const inventory = await (await fetch(`${origin}/studio/api/runtime-config`, { headers: { cookie } })).json() as any;
     assert.equal(inventory.settings.find((item: any) => item.path === 'security.high_risk').pending, true);
-    const update = await fetch(`${origin}/studio/api/runtime-config/apply`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: projectId, source_revision: inventory.source_revision, changes: {} }) });
+    const update = await fetch(`${origin}/studio/api/runtime-config/apply`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: projectId, source_revision: inventory.source_revision, changes: {}, confirm_security_changes: true }) });
     assert.equal(update.status, 200, await update.text());
 
     const newRun = await call(clientB, 'test_run_workflow', { workflow_id: 'run-b', expected_revision: browsers[1]!.revision });
