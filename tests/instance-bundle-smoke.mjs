@@ -14,6 +14,7 @@ const payload=path.join(bundleRoot,'payload');
 const node=path.join(payload,'runtime',process.platform==='win32'?'node.exe':path.join('bin','node'));
 const cli=path.join(payload,'dist','src','cli','index.js');
 await access(node);await access(cli);
+await access(path.join(payload,'dist','studio','browser','index.html'));
 
 const app=createServer((_req,res)=>res.writeHead(200,{'content-type':'text/html'}).end('<!doctype html><title>Instance bundle smoke</title><h1>Ready</h1>'));
 const probe=createServer();
@@ -35,6 +36,44 @@ try{
   child.stderr.setEncoding('utf8');child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-10000);});
   const base=`http://127.0.0.1:${mcpPort}/mcp`;
   await waitForEndpoint(child,base,token,()=>stderr);
+  const studioBase=`http://127.0.0.1:${mcpPort}/studio/`,studioOrigin=`http://127.0.0.1:${mcpPort}`;
+  const operatorCode=stderr.match(/UMB Studio operator code \(shown once; enter in Studio, never share\): ([A-Za-z0-9_-]+)/)?.[1];
+  assert.ok(operatorCode,'Studio operator code is printed for the local operator');
+  const studioIndex=await fetch(studioBase);assert.equal(studioIndex.status,200,'packaged Studio index is served');
+  const html=await studioIndex.text();assert.match(html,/<umb-root>/);assert.doesNotMatch(html,new RegExp(operatorCode));
+  const refs=[...html.matchAll(/(?:src|href)="([^"]+)"/g)].map(match=>match[1]).filter(ref=>!ref.startsWith('data:'));
+  assert.ok(refs.length>0,'Studio ships hashed local assets');
+  for(const ref of refs){const asset=new URL(ref,studioBase);assert.equal(asset.origin,studioOrigin,'Studio asset references are same-origin');assert.equal((await fetch(asset)).status,200,`packaged Studio asset loads: ${ref}`);}
+  assert.equal((await fetch(`${studioBase}api/session`)).status,401,'Studio APIs require an operator session');
+  assert.equal((await fetch(`${studioBase}api/session`,{method:'POST',headers:{origin:'http://evil.example', 'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'cross-origin session writes are rejected');
+  const signedIn=await fetch(`${studioBase}api/session`,{method:'POST',headers:{origin:studioOrigin,'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})});
+  assert.equal(signedIn.status,200,'operator code creates a Studio-only session');
+  const sessionCookie=signedIn.headers.getSetCookie().find(value=>value.startsWith('umb_studio_session='));
+  assert.ok(sessionCookie?.includes('HttpOnly')&&sessionCookie.includes('SameSite=Strict'),'session secret stays in an HttpOnly same-site cookie');
+  const cookie=sessionCookie.split(';',1)[0];
+  assert.equal((await fetch(`${studioBase}api/session`,{headers:{cookie}})).status,200,'Studio session can be resumed without putting its secret in browser storage');
+  assert.equal((await fetch(`${studioBase}api/project`,{method:'POST',headers:{origin:'http://evil.example','content-type':'application/json',cookie},body:JSON.stringify({project_id:'bundle-smoke'})})).status,403,'cross-origin project changes are rejected');
+  const initialStudioState=await (await fetch(`${studioBase}api/session`,{headers:{cookie}})).json();
+  assert.equal(initialStudioState.selected_project_id,null,'instance-mode project must be explicitly selected');
+  assert.equal(initialStudioState.projects[0].project_id,'bundle-smoke');
+  const studioSelection=await fetch(`${studioBase}api/project`,{method:'POST',headers:{origin:studioOrigin,'content-type':'application/json',cookie},body:JSON.stringify({project_id:'bundle-smoke'})});
+  assert.equal(studioSelection.status,200);assert.equal((await studioSelection.json()).selected_project_id,'bundle-smoke');
+  const unauthorizedWrite=await fetch(`${studioBase}api/project`,{method:'POST',headers:{origin:studioOrigin,'content-type':'application/json'},body:JSON.stringify({project_id:'bundle-smoke'})});
+  assert.equal(unauthorizedWrite.status,401,'Studio writes require authenticated operator session');
+  const {chromium}=await import('playwright');
+  const studioBrowser=await chromium.launch({headless:true});
+  try{
+    const page=await studioBrowser.newPage(),requestOrigins=new Set();
+    page.on('request',request=>requestOrigins.add(new URL(request.url()).origin));
+    await page.goto(studioBase);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
+    await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').click();
+    await page.getByRole('heading',{name:/Good work starts/}).waitFor();
+    assert.deepEqual([...requestOrigins],[studioOrigin],'browser loads Studio without third-party requests');
+    const browserSecrets=await page.evaluate(()=>({cookie:document.cookie,localStorage:localStorage.length,sessionStorage:sessionStorage.length}));
+    assert.deepEqual(browserSecrets,{cookie:'',localStorage:0,sessionStorage:0},'session credentials are inaccessible to page scripts and browser storage');
+    await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
+    console.log('Packaged Studio browser smoke passed (offline assets, operator session, origin guards, and explicit project selection).');
+  }finally{await studioBrowser.close();}
   const denied=await fetch(base,{headers:{authorization:'Bearer wrong-token'}});assert.equal(denied.status,401,'instance token from shared .env is required');
   transport=new StreamableHTTPClientTransport(new URL(base),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}})});
   client=new Client({name:'instance-bundle-smoke',version:'1'});await client.connect(transport);

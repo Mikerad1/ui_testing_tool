@@ -1,5 +1,7 @@
 .slim/deepwork/
 node_modules/
+studio/.angular/
+out-tsc/
 .env
 dist/
 .umb/

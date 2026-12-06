@@ -27,6 +27,7 @@ const sidecarExecutableName = opts.platform === 'windows' ? 'umb-memory-sidecar.
 const sidecarExecutable = path.join(memorySidecar, sidecarExecutableName);
 
 for (const required of ['dist', 'node_modules']) await readFile(path.join(root, required, required === 'dist' ? 'src/cli/index.js' : 'better-sqlite3/package.json'));
+await readFile(path.join(root,'dist','studio','browser','index.html'));
 await readFile(path.join(runtime, opts.platform === 'windows' ? 'node.exe' : 'bin/node'));
 await readFile(sidecarExecutable);
 await assertNoSymlinks(memorySidecar);

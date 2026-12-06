@@ -18,7 +18,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            studio/package-lock.json
       - name: Install dependencies
         run: npm ci
       - name: Install all supported Playwright engines
@@ -54,10 +56,14 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            studio/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+      - name: Install pinned Studio dependencies
+        run: npm ci --prefix studio
 
       - name: Install Playwright Chromium and Ubuntu system dependencies
         if: runner.os == 'Linux'
@@ -70,11 +76,22 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Typecheck Angular Studio
+        run: npm run studio:typecheck
+
       - name: Build
         run: npm run build
+
+      - name: Build Angular Studio
+        run: npm run studio:build
+
+      - name: Verify bundled local Studio assets
+        run: npm run studio:smoke
 
       - name: Lint
         run: npm run lint
 
       - name: Test
         run: npm test
+        env:
+          UMB_REQUIRE_STUDIO_BROWSER: '1'
