@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
 import { once } from 'node:events';
-import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { serve } from '../src/mcp/server.js';
@@ -13,15 +13,27 @@ const freePort=async()=>{const server=createServer();server.listen(0,'127.0.0.1'
 
 test('Studio uses a separate operator session, strict same-origin writes, and explicit instance project selection',async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'umb-studio-auth-'));
+  const invoice=await readFile(path.resolve('tests/fixtures/workflows/create-invoice.yaml'),'utf8');
+  const payment=await readFile(path.resolve('tests/fixtures/workflows/record-payment.yaml'),'utf8');
   let studioRoot=path.resolve('dist/studio/browser');
   try{await access(path.join(studioRoot,'index.html'));}catch{studioRoot=path.join(root,'studio');await mkdir(studioRoot);await writeFile(path.join(studioRoot,'index.html'),'<html><base href="/studio/"><main>local studio shell</main></html>');}
   const port=await freePort(),operatorCode='known-test-only-secret',origin=`http://127.0.0.1:${port}`;
-  const project=(id:string)=>({config:{project:{id,name:`Project ${id}`,base_url:'http://127.0.0.1:3000'},server:{host:'127.0.0.1',port,auth:{mode:'none'}},browser:{allowed_origins:[]},memory:{database:'./memory.sqlite'},knowledge:{path:'./knowledge'}} as unknown as Config,store:{} as any,projectRoot:root,knowledgeRoot:path.join(root,'knowledge'),createBrowser:()=>({} as any)});
+  const project=async(id:string)=>{
+    const projectRoot=path.join(root,id),knowledgeRoot=path.join(projectRoot,'knowledge');
+    await mkdir(path.join(knowledgeRoot,'workflows'),{recursive:true});
+    await writeFile(path.join(knowledgeRoot,'workflows','create-invoice.yaml'),invoice);
+    await writeFile(path.join(knowledgeRoot,'workflows','record-payment.yaml'),payment);
+    const configPath=path.join(projectRoot,'umb.config.yaml');
+    await writeFile(configPath,`version: 1\nproject:\n  id: ${id}\n  name: Project ${id}\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth:\n    mode: none\nmemory:\n  database: ./memory.sqlite\nknowledge:\n  path: ./knowledge\n`);
+    return {config:{project:{id,name:`Project ${id}`,base_url:'http://127.0.0.1:3000'},server:{host:'127.0.0.1',port,auth:{mode:'none'}},browser:{allowed_origins:[]},memory:{database:'./memory.sqlite'},knowledge:{path:'./knowledge'}} as unknown as Config,store:{} as any,projectRoot,configPath,knowledgeRoot,createBrowser:()=>({} as any)};
+  };
   let stop:(()=>Promise<void>)|undefined;
   try{
-    const nonLoopback={...project('public').config,server:{host:'0.0.0.0',port,auth:{mode:'none'}}} as unknown as Config;
+    const publicProject=await project('public');
+    const nonLoopback={...publicProject.config,server:{host:'0.0.0.0',port,auth:{mode:'none'}}} as unknown as Config;
     await assert.rejects(()=>serve(nonLoopback,{} as any,{} as any,{studioRoot,studioOperatorCode:operatorCode}),/Only loopback server binding is permitted/);
-    stop=await serve(project('one').config,{} as any,{} as any,{projects:[project('one'),project('two')],studioRoot,studioOperatorCode:operatorCode});
+    const one=await project('one'),two=await project('two');
+    stop=await serve(one.config,{} as any,{} as any,{projects:[one,two],studioRoot,studioOperatorCode:operatorCode});
     const studio=`${origin}/studio/`,index=await fetch(studio);assert.equal(index.status,200);assert.match(index.headers.get('content-security-policy')??'',/base-uri 'self'/);
     assert.equal(await index.clone().text().then(body=>body.includes(operatorCode)),false,'operator code is never included in client HTML');
     assert.equal((await fetch(`${studio}api/session`)).status,401,'UI APIs are not public when MCP has no token');
@@ -42,17 +54,41 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     if(browser)try{
       const page=await browser.newPage(),requests=new Set<string>(),errors:string[]=[];page.on('request',item=>requests.add(new URL(item.url()).origin));page.on('pageerror',error=>errors.push(error.message));
       await page.goto(studio);const loginInput=page.locator('#operator-code');
+      if(process.env.UMB_REQUIRE_STUDIO_BROWSER==='1')assert.equal(await loginInput.count(),1,'CI must load the real Angular Studio bundle, not the placeholder fixture.');
       if(await loginInput.count()){
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
         await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
-        await page.getByRole('heading',{name:/Good work starts/}).waitFor();
+        await page.getByRole('heading',{name:'Flows'}).waitFor();
+        await page.getByRole('button',{name:/Create invoice/}).click();
+        await page.locator('.node-card[aria-label*="capture-invoice-number"]').click();
+        await page.getByLabel('Capture result as').waitFor();
+        await page.getByRole('button',{name:/\+ Action/}).click();
+        await page.getByRole('button',{name:/Click a control: step_1/}).waitFor();
+        await page.getByLabel('Timeout (ms)').fill('5000');
+        await page.locator('.settings-details summary').click();
+        await page.getByRole('heading',{name:'Preconditions'}).waitFor();
+        await page.getByRole('button',{name:/Add precondition/}).click();
+        await page.getByRole('checkbox',{name:/Compact page snapshot/}).check();
+        const stopAfterFailure=page.getByRole('checkbox',{name:/Stop after failure/});
+        assert.equal(await stopAfterFailure.isChecked(),true,'failure handling remains bounded to stop, with optional evidence capture');
+        assert.equal(await stopAfterFailure.isDisabled(),true,'the required stop behavior cannot be changed into automatic recovery');
+        await page.getByRole('button',{name:'Save draft'}).click();
+        await page.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
+        await page.getByRole('button',{name:/Record payment/}).click();
+        await page.locator('.node-card[aria-label*="invoice-choice"]').click();
+        await page.getByRole('button',{name:/\+ Action/}).click();
+        await page.getByRole('button',{name:/Click a control: step_1/}).waitFor();
+        assert.equal(await page.getByLabel('Continue to').inputValue(),'use-existing-invoice','adding from a decision inserts the action into the selected true branch');
+        await page.getByRole('button',{name:'Save draft'}).click();
+        await page.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
         await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
-        const browserCredentials=await page.evaluate(()=>({cookie:document.cookie,localStorage:localStorage.length,sessionStorage:sessionStorage.length,url:location.href}));
-        assert.deepEqual({cookie:browserCredentials.cookie,localStorage:browserCredentials.localStorage,sessionStorage:browserCredentials.sessionStorage},{cookie:'',localStorage:0,sessionStorage:0},'web page scripts cannot access session credentials or browser storage');
-        assert.equal(browserCredentials.url,studio);assert.equal(browserCredentials.url.includes(operatorCode),false,'operator code is not placed in the URL');
+        const browserCredentials=await page.evaluate(()=>({cookie:document.cookie,localStorage:Object.keys(localStorage),sessionStorage:sessionStorage.length,url:location.href}));
+        assert.equal(browserCredentials.cookie,'','Studio session credentials remain HttpOnly');
+        assert.deepEqual(browserCredentials.localStorage.sort(),['umb-studio-flow-layout:one:create-invoice','umb-studio-flow-layout:one:record-payment'],'only non-executable canvas positions may be stored in the browser');
+        assert.equal(browserCredentials.sessionStorage,0);assert.equal(browserCredentials.url,studio);assert.equal(browserCredentials.url.includes(operatorCode),false,'operator code is not placed in the URL');
         assert.deepEqual([...requests],[origin],'Studio loads no third-party requests');assert.deepEqual(errors,[],'Studio UI runs without browser exceptions');
       }
-    }finally{await browser.close();}
+    }finally{await browser?.close();}
     const spoofedStatus=await new Promise<number>((resolve,reject)=>{const spoof=request({hostname:'127.0.0.1',port,path:'/studio/',headers:{host:`evil.invalid:${port}`}},response=>{response.resume();resolve(response.statusCode??0);});spoof.on('error',reject);spoof.end();});assert.equal(spoofedStatus,403,'untrusted Host header is rejected');
   }finally{await stop?.();await rm(root,{recursive:true,force:true});}
 });

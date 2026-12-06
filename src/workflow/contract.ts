@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { NLP_METADATA_KEY } from '../memory/learning-types.js';
 
 const safeId = z.string().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const variableName=safeId;
+const environmentName=z.string().regex(/^[A-Z_][A-Z0-9_]{0,127}$/);
 const screenRef = z.union([safeId,z.string().max(127).regex(/^screen:[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/)]);
 const roleRef = z.union([safeId,z.string().max(125).regex(/^role:[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/)]);
 const boundedText = z.string().max(10_000);
@@ -26,7 +28,7 @@ const assertion = z.discriminatedUnion('condition', [
   z.object({...assertionBase,condition:z.literal('count'),target,expected:z.number().int().min(0).max(10000)}).strict(),
 ]);
 const timeout=z.number().int().min(1).max(30_000).optional();
-const commonStep={id:safeId,timeout_ms:timeout};
+const commonStep={id:safeId,label:z.string().max(120).optional(),timeout_ms:timeout,next:safeId.optional()};
 const stepSchemas=[
   z.object({...commonStep,action:z.literal('navigate'),path:z.string().min(1).max(2048).refine(x=>x.startsWith('/')&&!x.startsWith('//')&&!/^[a-z][a-z\d+.-]*:/i.test(x),'Expected a project-relative path')}).strict(),
   z.object({...commonStep,action:z.literal('click'),target}).strict(),
@@ -40,19 +42,54 @@ const stepSchemas=[
 // The action-specific assertion variants are represented directly to retain discriminated parsing.
 const assertSteps=[
   z.object({...commonStep,action:z.literal('assert'),condition:z.enum(['visible','hidden','enabled','present']),target}).strict(),
-  z.object({...commonStep,action:z.literal('assert'),condition:z.literal('text'),target,expected:boundedText,match:z.enum(['contains','exact']).optional()}).strict(),
-  z.object({...commonStep,action:z.literal('assert'),condition:z.literal('value'),target,expected:boundedText,match:z.enum(['contains','exact']).optional()}).strict(),
+  z.object({...commonStep,action:z.literal('assert'),condition:z.literal('text'),target,expected:boundedText,match:z.enum(['contains','exact']).optional(),capture_as:safeId.optional()}).strict(),
+  z.object({...commonStep,action:z.literal('assert'),condition:z.literal('value'),target,expected:boundedText,match:z.enum(['contains','exact']).optional(),capture_as:safeId.optional()}).strict(),
   z.object({...commonStep,action:z.literal('assert'),condition:z.literal('url_matches'),expected:boundedText.min(1)}).strict(),
   z.object({...commonStep,action:z.literal('assert'),condition:z.literal('count'),target,expected:z.number().int().min(0).max(10000)}).strict(),
 ];
 const workflowStepSchema=z.union([
   stepSchemas[0]!,stepSchemas[1]!,stepSchemas[2]!,stepSchemas[3]!,stepSchemas[4]!,stepSchemas[5]!,stepSchemas[6]!,stepSchemas[7]!,
   assertSteps[0]!,assertSteps[1]!,assertSteps[2]!,assertSteps[3]!,assertSteps[4]!,
+  z.object({id:safeId,label:z.string().max(120).optional(),timeout_ms:timeout,action:z.literal('decision'),variable:safeId,operator:z.enum(['present','equals']),value:boundedText.optional(),on_true:safeId,on_false:safeId}).strict().superRefine((step,ctx)=>{
+    if(step.operator==='equals'&&step.value===undefined)ctx.addIssue({code:'custom',path:['value'],message:'An equals decision requires a value'});
+    if(step.operator==='present'&&step.value!==undefined)ctx.addIssue({code:'custom',path:['value'],message:'A present decision does not use a value'});
+  }),
+  z.object({...commonStep,action:z.literal('run_flow'),workflow_id:safeId,inputs:z.record(safeId,z.union([z.object({variable:safeId}).strict(),z.object({value:boundedText}).strict()])),outputs:z.record(safeId,safeId),next:safeId.optional()}).strict(),
 ]);
 export {workflowStepSchema};
-const baseWorkflow=z.object({schema_version:z.literal(1),kind:z.literal('workflow'),id:safeId,name:z.string().min(1).max(300),start_screen:screenRef.optional(),end_screen:screenRef.optional(),requires:z.object({role:roleRef.optional(),environment:z.array(z.string().min(1).max(100)).max(20).optional()}).strict().optional(),variables:z.record(z.string().regex(/^[A-Z_][A-Z0-9_]{0,127}$/),z.object({from_env:z.string().regex(/^[A-Z_][A-Z0-9_]{0,127}$/)}).strict()).optional(),preconditions:z.array(assertion).max(20).optional(),steps:z.array(workflowStepSchema).min(1).max(100),on_failure:z.object({capture:z.array(z.enum(['snapshot','screenshot','console_errors'])).max(3).optional(),stop:z.literal(true).default(true)}).strict().optional()}).strict();
+const flowInputName=safeId;
+const flowInput=z.object({type:z.literal('string'),required:z.boolean().default(true)}).strict();
+const flowOutput=z.object({type:z.literal('string'),from_variable:safeId}).strict();
+const workflowVariable=z.union([
+  z.object({from_env:environmentName}).strict(),
+  z.object({source:z.literal('flow'),type:z.literal('string')}).strict(),
+]);
+const baseWorkflow=z.object({schema_version:z.literal(1),kind:z.literal('workflow'),id:safeId,name:z.string().min(1).max(300),start_screen:screenRef.optional(),end_screen:screenRef.optional(),requires:z.object({role:roleRef.optional(),environment:z.array(z.string().min(1).max(100)).max(20).optional()}).strict().optional(),inputs:z.record(flowInputName,flowInput).optional(),outputs:z.record(flowInputName,flowOutput).optional(),variables:z.record(variableName,workflowVariable).optional(),preconditions:z.array(assertion).max(20).optional(),control_flow:z.object({start:safeId}).strict().optional(),steps:z.array(workflowStepSchema).min(1).max(100),on_failure:z.object({capture:z.array(z.enum(['snapshot','screenshot','console_errors'])).max(3).optional(),stop:z.literal(true).default(true)}).strict().optional()}).strict();
 export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
   const input=workflow as any;const ids=new Set<string>();for(const step of input.steps){if(ids.has(step.id))ctx.addIssue({code:'custom',path:['steps'],message:'Step IDs must be unique'});ids.add(step.id);}
+  for(const name of Object.keys(input.inputs??{}))if(input.variables?.[name]&&input.variables[name].source!=='flow')ctx.addIssue({code:'custom',path:['inputs',name],message:'A flow input may share a name only with its flow-bound variable'});
+  for(const [name,output] of Object.entries(input.outputs??{}) as Array<[string,any]>)if(!input.variables?.[output.from_variable])ctx.addIssue({code:'custom',path:['outputs',name,'from_variable'],message:`Output source variable ${output.from_variable} is not declared`});
+  const declaredVariables=new Set([...Object.keys(input.variables??{}),...Object.keys(input.inputs??{})]);
+  if(!input.control_flow&&input.steps.some((step:any)=>step.action==='decision'||step.next!==undefined))ctx.addIssue({code:'custom',path:['control_flow'],message:'Decisions and explicit edges require a control_flow start'});
+  for(const step of input.steps){
+    if(step.action==='decision'&&!declaredVariables.has(step.variable))ctx.addIssue({code:'custom',path:['steps',step.id,'variable'],message:`Decision references undeclared variable ${step.variable}`});
+    if(step.action==='run_flow')for(const [childInput,mapping] of Object.entries(step.inputs??{}) as Array<[string,any]>)if('variable'in mapping&&!declaredVariables.has(mapping.variable))ctx.addIssue({code:'custom',path:['steps',step.id,'inputs',childInput],message:`Input mapping references undeclared variable ${mapping.variable}`});
+    if(step.action==='run_flow')for(const [childOutput,parentVariable] of Object.entries(step.outputs??{}) as Array<[string,string]>)if(input.variables?.[parentVariable]?.source!=='flow')ctx.addIssue({code:'custom',path:['steps',step.id,'outputs',childOutput],message:`Output mapping target ${parentVariable} must be a declared flow variable`});
+    if(step.action==='assert'&&step.capture_as&&input.variables?.[step.capture_as]?.source!=='flow')ctx.addIssue({code:'custom',path:['steps',step.id,'capture_as'],message:`Captured value target ${step.capture_as} must be a declared flow variable`});
+  }
+  if(input.control_flow){
+    if(!ids.has(input.control_flow.start))ctx.addIssue({code:'custom',path:['control_flow','start'],message:'Control-flow start references a missing step'});
+    const adjacency=new Map<string,string[]>();
+    for(const step of input.steps){
+      const next=step.action==='decision'?[step.on_true,step.on_false]:step.next?[step.next]:[];
+      adjacency.set(step.id,next);
+      for(const target of next)if(!ids.has(target))ctx.addIssue({code:'custom',path:['steps',step.id],message:`Control-flow edge references missing step ${target}`});
+    }
+    const visiting=new Set<string>(),visited=new Set<string>();
+    const walk=(id:string)=>{if(visiting.has(id)){ctx.addIssue({code:'custom',path:['control_flow'],message:'Control-flow graph must not contain cycles'});return;}if(visited.has(id)||!ids.has(id))return;visiting.add(id);for(const next of adjacency.get(id)??[])walk(next);visiting.delete(id);visited.add(id);};
+    if(ids.has(input.control_flow.start))walk(input.control_flow.start);
+    for(const id of ids)if(!visited.has(id))ctx.addIssue({code:'custom',path:['steps'],message:`Step ${id} is unreachable from control-flow start`});
+  }
   const refs=new Set<string>();
   const visit=(v:unknown,path:(string|number)[]=[]):void=>{
     if(typeof v==='string'&&v.includes('${{')){
@@ -68,7 +105,7 @@ export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
 });
 export type WorkflowTarget=z.infer<typeof target>;
 export type WorkflowAssertion=z.infer<typeof assertion>;
-type StepBase={id:string;timeout_ms?:number};
+type StepBase={id:string;label?:string;timeout_ms?:number;next?:string};
 export type WorkflowStep=StepBase & (
   | {action:'navigate';path:string}
   | {action:'click';target:WorkflowTarget}
@@ -77,11 +114,13 @@ export type WorkflowStep=StepBase & (
   | {action:'scroll';direction:'up'|'down';amount?:number}
   | {action:'wait';condition:'visible'|'hidden'|'attached'|'detached'|'enabled'|'url';target:WorkflowTarget|string;max_attempts?:2|3}
   | {action:'assert';condition:'visible'|'hidden'|'enabled'|'present';target:WorkflowTarget}
-  | {action:'assert';condition:'text'|'value';target:WorkflowTarget;expected:string;match?:'contains'|'exact'}
+  | {action:'assert';condition:'text'|'value';target:WorkflowTarget;expected:string;match?:'contains'|'exact';capture_as?:string}
   | {action:'assert';condition:'url_matches';expected:string}
   | {action:'assert';condition:'count';target:WorkflowTarget;expected:number}
+  | {action:'decision';variable:string;operator:'present'|'equals';value?:string;on_true:string;on_false:string;timeout_ms?:number}
+  | {action:'run_flow';workflow_id:string;inputs:Record<string,{variable:string}|{value:string}>;outputs:Record<string,string>}
 );
-export type WorkflowDocument={schema_version:1;kind:'workflow';id:string;name:string;start_screen?:string;end_screen?:string;requires?:{role?:string;environment?:string[]};variables?:Record<string,{from_env:string}>;preconditions?:WorkflowAssertion[];steps:WorkflowStep[];on_failure?:{capture?:('snapshot'|'screenshot'|'console_errors')[];stop:true}};
+export type WorkflowDocument={schema_version:1;kind:'workflow';id:string;name:string;start_screen?:string;end_screen?:string;requires?:{role?:string;environment?:string[]};inputs?:Record<string,{type:'string';required:boolean}>;outputs?:Record<string,{type:'string';from_variable:string}>;variables?:Record<string,{from_env:string}|{source:'flow';type:'string'}>;preconditions?:WorkflowAssertion[];control_flow?:{start:string};steps:WorkflowStep[];on_failure?:{capture?:('snapshot'|'screenshot'|'console_errors')[];stop:true}};
 export function parseWorkflowDocument(input:unknown):WorkflowDocument{return workflowSchema.parse(input) as WorkflowDocument;}
 export function parseStoredWorkflowDocument(input:unknown):WorkflowDocument{
   if(!input||typeof input!=='object'||Array.isArray(input))return parseWorkflowDocument(input);
@@ -95,6 +134,6 @@ export function parseStoredWorkflowDocument(input:unknown):WorkflowDocument{
   }
   return parseWorkflowDocument(copy);
 }
-export function resolveWorkflowVariables(workflow:WorkflowDocument,env:NodeJS.ProcessEnv=process.env):Record<string,string>{
-  const resolved:Record<string,string>={};for(const [name,declaration] of Object.entries(workflow.variables??{})){const value=env[declaration.from_env];if(value===undefined)throw new Error(`Missing environment variable ${declaration.from_env} for workflow variable ${name}`);if(value.length>10_000)throw new Error(`Environment variable ${declaration.from_env} exceeds the workflow value limit`);resolved[name]=value;}return resolved;
+export function resolveWorkflowVariables(workflow:WorkflowDocument,env:NodeJS.ProcessEnv=process.env,incoming:Record<string,string>={}):Record<string,string>{
+  const resolved:Record<string,string>={};for(const [name,declaration] of Object.entries(workflow.variables??{})){if('source'in declaration)continue;const value=env[declaration.from_env];if(value===undefined)throw new Error(`Missing environment variable ${declaration.from_env} for workflow variable ${name}`);if(value.length>10_000)throw new Error(`Environment variable ${declaration.from_env} exceeds the workflow value limit`);resolved[name]=value;}for(const [name,value] of Object.entries(incoming)){if(value.length>10_000)throw new Error(`Flow input ${name} exceeds the workflow value limit`);resolved[name]=value;}return resolved;
 }

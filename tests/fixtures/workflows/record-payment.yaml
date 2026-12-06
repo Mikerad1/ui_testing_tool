@@ -1,0 +1,61 @@
+schema_version: 1
+kind: workflow
+id: record-payment
+name: Record payment
+inputs:
+  invoiceId:
+    type: string
+    required: false
+variables:
+  invoiceId:
+    source: flow
+    type: string
+control_flow:
+  start: invoice-choice
+steps:
+  - id: invoice-choice
+    label: Reuse an invoice or create one
+    action: decision
+    variable: invoiceId
+    operator: present
+    on_true: use-existing-invoice
+    on_false: create-invoice
+  - id: use-existing-invoice
+    label: Use the supplied invoice
+    action: fill
+    target:
+      by: test_id
+      value: invoice-id
+    value: '${{ variables.invoiceId }}'
+    next: submit-payment
+  - id: create-invoice
+    label: Create an invoice and return its ID
+    action: run_flow
+    workflow_id: create-invoice
+    inputs: {}
+    outputs:
+      invoiceId: invoiceId
+    next: pay-with-created-invoice
+  - id: pay-with-created-invoice
+    label: Use the returned invoice ID
+    action: fill
+    target:
+      by: test_id
+      value: invoice-id
+    value: '${{ variables.invoiceId }}'
+    next: submit-payment
+  - id: submit-payment
+    label: Submit payment
+    action: click
+    target:
+      by: role
+      role: button
+      name: Record payment
+    next: verify-payment
+  - id: verify-payment
+    label: Confirm the payment
+    action: assert
+    condition: visible
+    target:
+      by: test_id
+      value: payment-confirmation

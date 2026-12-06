@@ -66,6 +66,30 @@ function validateReferences(docs:Array<{doc:any}>):void{
     }
     if(doc.kind==='navigation_rules')for(const rule of doc.rules){ref(rule.from,'screen');ref(rule.to,'screen');}
   }
+  validateWorkflowCalls(docs);
+}
+
+function validateWorkflowCalls(entries:Array<{doc:any}>):void{
+  const workflows=new Map(entries.filter(entry=>entry.doc.kind==='workflow').map(entry=>[entry.doc.id,entry.doc]));
+  const edges=new Map<string,string[]>();
+  for(const [id,workflow] of workflows){
+    const calls:string[]=[];
+    for(const step of workflow.steps??[]){if(step.action!=='run_flow')continue;
+      const child=workflows.get(step.workflow_id);if(!child)throw new Error('Workflow subflow reference is missing or has the wrong kind');calls.push(child.id);
+      const declaredInputs=child.inputs??{},provided=step.inputs??{};
+      for(const input of Object.keys(provided))if(!declaredInputs[input])throw new Error('Workflow subflow maps an undeclared input');
+      for(const [name,declaration] of Object.entries(declaredInputs) as Array<[string,{required:boolean}]>)if(declaration.required&&!Object.hasOwn(provided,name))throw new Error(`Workflow subflow is missing required input ${name}`);
+      const declaredOutputs=child.outputs??{};
+      for(const output of Object.keys(step.outputs??{}))if(!declaredOutputs[output])throw new Error('Workflow subflow maps an undeclared output');
+      for(const parentVariable of Object.values(step.outputs??{}) as string[])if(workflow.variables?.[parentVariable]?.source!=='flow')throw new Error('Workflow subflow output type or target is incompatible');
+      for(const [name,declaration] of Object.entries(declaredOutputs) as Array<[string,{type:string}]>)if(step.outputs?.[name]&&declaration.type!=='string')throw new Error('Workflow subflow output type is incompatible');
+      for(const [name,mapping] of Object.entries(provided) as Array<[string,{variable?:string;value?:string}]>)if(mapping.variable&& !workflow.variables?.[mapping.variable] && !workflow.inputs?.[mapping.variable])throw new Error(`Workflow subflow input ${name} references an undeclared variable`);
+    }
+    edges.set(id,calls);
+  }
+  const visiting=new Set<string>(),visited=new Set<string>();
+  const visit=(id:string)=>{if(visiting.has(id))throw new Error('Recursive workflow subflow calls are not allowed');if(visited.has(id))return;visiting.add(id);for(const child of edges.get(id)??[])visit(child);visiting.delete(id);visited.add(id);};
+  for(const id of workflows.keys())visit(id);
 }
 
 async function walk(dir: string): Promise<string[]> {
@@ -278,6 +302,10 @@ export async function validateKnowledgeContents(contents:Array<{path:string;cont
     }
     if (doc.kind === 'navigation_rules') for (const rule of doc.rules) { ref(rule.from, 'screen'); ref(rule.to, 'screen'); }
     } catch (error) { if (error instanceof KnowledgeContentValidationError) throw error; throw new KnowledgeContentValidationError(entry.file,'invalid_reference'); }
+  }
+  try{validateWorkflowCalls(docs);}catch{
+    const caller=docs.find(entry=>entry.doc.kind==='workflow'&&entry.doc.steps?.some((step:any)=>step.action==='run_flow'));
+    throw new KnowledgeContentValidationError(caller?.file??'knowledge','invalid_reference');
   }
   return docs.length;
 }

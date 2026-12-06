@@ -1,4 +1,5 @@
 import type { ElementHandle } from 'playwright';
+import { createHash } from 'node:crypto';
 import type { Store } from '../memory/store.js';
 import type { BrowserController } from '../browser/controller.js';
 import { parseStoredWorkflowDocument, resolveWorkflowVariables, type WorkflowAssertion, type WorkflowDocument, type WorkflowStep, type WorkflowTarget } from './contract.js';
@@ -7,13 +8,14 @@ import {locatorEquals,normalizeLocator,readLocatorProposalSource} from '../knowl
 const RUN_LIMIT_MS=5*60_000;
 type SessionLike={id:string;closed:boolean};
 type Approval={handle:ElementHandle<HTMLElement>;release:()=>Promise<void>};
-type RunnerOptions={store:Store;browser:BrowserController;session:SessionLike;workflowId:string;role?:string;environment?:string;expectedRevision:number;authorize:(action:string,target:any,revision:number)=>Promise<Approval|undefined>;knowledgeRoot?:string;env?:NodeJS.ProcessEnv};
+type RunnerOptions={store:Store;browser:BrowserController;session:SessionLike;workflowId:string;role?:string;environment?:string;inputs?:Record<string,string>;expectedRevision:number;authorize:(action:string,target:any,revision:number)=>Promise<Approval|undefined>;knowledgeRoot?:string;env?:NodeJS.ProcessEnv};
 type SafeCode='precondition_failed'|'missing_variable'|'timeout'|'approval_denied'|'revision_conflict'|'navigation_denied'|'target_invalid'|'assertion_failed'|'action_failed'|'interrupted';
 type Outcome={status:'passed'|'failed'|'interrupted';errorCode?:SafeCode;assertionPassed?:boolean;observedCount?:number;observedValue?:string;artifactRef?:string};
 const screenId=(value:string)=>value.replace(/^(screen:|role:)/,'');
 
 function substitute(value:string,variables:Record<string,string>){const match=value.match(/^\$\{\{\s*variables\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$/);return match?variables[match[1]!]??'':value;}
-export function safeWorkflowErrorCode(error:unknown):SafeCode{const message=error instanceof Error?error.message:'';if(/precondition_failed/i.test(message))return'precondition_failed';if(/missing environment variable/i.test(message))return'missing_variable';if(/approval_denied/i.test(message))return'approval_denied';if(/revision[ _]conflict/i.test(message))return'revision_conflict';if(/navigation.*denied|origin not allowed/i.test(message))return'navigation_denied';if(/timeout|timed out/i.test(message))return'timeout';if(/unique and visible|target|locator|expired snapshot/i.test(message))return'target_invalid';return'action_failed';}
+function nestedStepReportId(callPath:string[],stepId:string){const path=[...callPath,stepId].join('/');const suffix=stepId.slice(0,56);return `sub_${createHash('sha256').update(path).digest('hex').slice(0,24)}_${suffix}`;}
+export function safeWorkflowErrorCode(error:unknown):SafeCode{const message=error instanceof Error?error.message:'';if(/precondition_failed/i.test(message))return'precondition_failed';if(/missing (environment )?variable|missing flow input/i.test(message))return'missing_variable';if(/approval_denied/i.test(message))return'approval_denied';if(/revision[ _]conflict/i.test(message))return'revision_conflict';if(/navigation.*denied|origin not allowed/i.test(message))return'navigation_denied';if(/timeout|timed out/i.test(message))return'timeout';if(/unique and visible|target|locator|expired snapshot/i.test(message))return'target_invalid';return'action_failed';}
 
 export async function runWorkflow(options:RunnerOptions){try{return await runWorkflowInner(options);}finally{try{options.browser.setActionTimeout(30_000);}catch{}}}
 
@@ -27,9 +29,21 @@ async function runWorkflowInner(options:RunnerOptions){
   try{workflow=parseStoredWorkflowDocument(JSON.parse(workflowNode.attributes_json));}catch{return earlyFailure('precondition_failed');}
   const metadata:Record<string,unknown>={...(options.role?{role:options.role}:{}),...(options.environment?{environment:options.environment}:{})};const boundedNames:string[]=[];for(const name of Object.keys(workflow.variables??{})){const candidate=[...boundedNames,name];if(JSON.stringify({...metadata,variable_names:candidate}).length>900)break;boundedNames.push(name);}if(boundedNames.length)metadata.variable_names=boundedNames;
     const workflowSnapshotHash=store.workflowSnapshotHash(workflowId);if(!workflowSnapshotHash)return earlyFailure('precondition_failed');
-    const runId=store.createRun(session.id,workflowNode.id,metadata,workflowSnapshotHash),started=Date.now();let active:{stepId:string;attempt:number;ordinal:number;action:string;started:number}|undefined,attemptCount=0,evidenceAttempted=false;const proposalIds:string[]=[];
-  const startAttempt=(stepId:string,ordinal:number,attempt:number,action:string)=>{const at=Date.now();store.createWorkflowStepAttempt({runId,stepId,ordinal,attempt,action,startedAt:new Date(at).toISOString()});attemptCount++;active={stepId,attempt,ordinal,action,started:at};};
-  const finishAttempt=(outcome:Outcome)=>{if(!active)return;store.finishWorkflowStepAttempt({runId,stepId:active.stepId,attempt:active.attempt,status:outcome.status,finishedAt:new Date().toISOString(),durationMs:Math.min(10_000_000,Math.max(0,Date.now()-active.started)),errorCode:outcome.errorCode,assertionPassed:outcome.assertionPassed,observedCount:outcome.observedCount,artifactRef:outcome.artifactRef??null});active=undefined;};
+    const pinnedFlows=new Map<string,WorkflowDocument>([[workflowId,workflow]]),expandedFlows=new Set<string>();
+    const pinSubflows=(current:WorkflowDocument,stack:string[]):boolean=>{
+      if(expandedFlows.has(current.id))return true;if(expandedFlows.size>=128)return false;expandedFlows.add(current.id);
+      for(const step of current.steps)if(step.action==='run_flow'){
+        if(stack.includes(step.workflow_id))return false;
+        let child=pinnedFlows.get(step.workflow_id);
+        if(!child){const node=store.currentYamlWorkflow(step.workflow_id) as any;if(!node||node.origin!=='yaml'||!store.workflowSnapshotHash(step.workflow_id))return false;try{child=parseStoredWorkflowDocument(JSON.parse(node.attributes_json));}catch{return false;}if(child.id!==step.workflow_id)return false;pinnedFlows.set(child.id,child);}
+        if(!pinSubflows(child,[...stack,step.workflow_id]))return false;
+      }
+      return true;
+    };
+    if(!pinSubflows(workflow,[workflowId]))return earlyFailure('precondition_failed');
+    const runId=store.createRun(session.id,workflowNode.id,metadata,workflowSnapshotHash),started=Date.now();const activeStack:Array<{stepId:string;attempt:number;ordinal:number;action:string;started:number}>=[];let attemptCount=0,evidenceAttempted=false,executionOrdinal=0,executedSteps=0;const proposalIds:string[]=[];
+  const startAttempt=(stepId:string,ordinal:number,attempt:number,action:string)=>{if(attemptCount>=302)throw Error('timeout: workflow attempt limit exceeded');if(stepId.length>100||ordinal<0||ordinal>101)throw Error('timeout: workflow report limit exceeded');const at=Date.now();store.createWorkflowStepAttempt({runId,stepId,ordinal,attempt,action,startedAt:new Date(at).toISOString()});attemptCount++;activeStack.push({stepId,attempt,ordinal,action,started:at});};
+  const finishAttempt=(outcome:Outcome)=>{const active=activeStack.at(-1);if(!active)return;store.finishWorkflowStepAttempt({runId,stepId:active.stepId,attempt:active.attempt,status:outcome.status,finishedAt:new Date().toISOString(),durationMs:Math.min(10_000_000,Math.max(0,Date.now()-active.started)),errorCode:outcome.errorCode,assertionPassed:outcome.assertionPassed,observedCount:outcome.observedCount,artifactRef:outcome.artifactRef??null});activeStack.pop();};
   let failure:SafeCode|undefined,failureMessage:string|undefined,capture:{snapshot?:unknown;console_errors?:number;screenshot?:string|null;screenshot_error?:string}={};const initialConsole=browser.consoleErrorCount();
   const persistTerminalEvidence=(status:'passed'|'failed'|'interrupted')=>{if(evidenceAttempted)return;evidenceAttempted=true;try{store.addEvidence({run_id:runId,subject_node_id:workflowNode.id,kind:'workflow',outcome:status,metadata:{step_count:workflow.steps.length,attempt_count:Math.max(0,Math.min(302,attemptCount)),duration_ms:Math.max(0,Math.min(10_000_000,Date.now()-started)),...(failureMessage?{failure_message:failureMessage}:{}),...(Object.keys(capture).length?{capture}:{})},...(typeof capture.screenshot==='string'?{artifact_ref:capture.screenshot}:{})});}catch{}};
    const captureFailure=async()=>{for(const mode of workflow.on_failure?.capture??[]){if(mode==='screenshot'){try{capture.screenshot=(await browser.takeScreenshot(false)).artifactPath;delete capture.screenshot_error;}catch(error){capture.screenshot=null;capture.screenshot_error=error instanceof Error?error.message:String(error);}}else if(mode==='snapshot'){try{capture.snapshot=await browser.snapshot({mode:'compact',interactive_only:true});}catch(error){capture.snapshot=error instanceof Error?error.message:String(error);}}else if(mode==='console_errors')capture.console_errors=Math.min(10000,Math.max(0,browser.consoleErrorCount()-initialConsole));}};
@@ -38,41 +52,70 @@ async function runWorkflowInner(options:RunnerOptions){
   const runAssertion=async(check:WorkflowAssertion,variables:Record<string,string>,timeout:number)=>{const c=check as any;const target=c.target?resolveTarget(c.target):undefined;const expected=typeof c.expected==='string'?substitute(c.expected,variables):c.expected;return browser.assertCondition(c.condition,target,expected,Math.max(1,Math.min(timeout,30_000)),c.match??'contains');};
   const currentScreenRoute=async(id:string)=>{const normalized=screenId(id),node=store.getByTypeKey('screen',normalized) as any;if(!node||node.origin!=='yaml')return undefined;try{const local=JSON.parse(node.attributes_json).route;if(typeof local==='string')return local;}catch{}const appSubject=store.applicationSubject() as any;if(!appSubject)return undefined;let app=store.get(appSubject.id) as any;if(app?.origin!=='yaml')app=store.db.prepare("SELECT * FROM nodes WHERE project_id=? AND environment=? AND type='application' AND origin='yaml' AND tombstone=0 ORDER BY id LIMIT 1").get(store.projectId,store.memoryEnvironment);if(!app||app.origin!=='yaml')return undefined;try{const routes=JSON.parse(app.attributes_json).route_patterns;if(!Array.isArray(routes))return undefined;const matched=routes.find((route:any)=>route&&screenId(String(route.screen??''))===normalized&&typeof route.path==='string');return matched?.path as string|undefined;}catch{return undefined;}};
   const routeMatches=async(id:string)=>{const route=await currentScreenRoute(id);if(!route)return undefined;try{return new URL(browser.page.url()).pathname===new URL(route,'http://workflow.invalid').pathname;}catch{return false;}};
-  let variables:Record<string,string>={};
-  try{
-    startAttempt('__preflight__',0,1,'assert');
-    try{
-      if(session.closed)throw Error('interrupted');
-      if(workflow.requires?.role&&screenId(workflow.requires.role)!==screenId(options.role??''))throw Error('precondition_failed');
-      if(workflow.requires?.environment?.length&&!workflow.requires.environment.includes(options.environment??''))throw Error('precondition_failed');
-      variables=resolveWorkflowVariables(workflow,options.env??process.env);store.updateRunEnvironment?.(runId,{...metadata,resolved_variables:variables});
-      if(workflow.start_screen){const matches=await routeMatches(workflow.start_screen);if(matches===false)throw Error('precondition_failed');if(matches===undefined&&!(workflow.preconditions?.length))throw Error('precondition_failed');}
-      for(const check of workflow.preconditions??[]){const remaining=Math.max(1,Math.min(5_000,RUN_LIMIT_MS-(Date.now()-started)));const r=await runAssertion(check,variables,remaining);if(!r.passed)throw Error('precondition_failed');}
-      finishAttempt({status:'passed'});
-    }catch(error){const code=session.closed?'interrupted':error instanceof Error&&['missing_variable','precondition_failed'].includes(error.message)?error.message as SafeCode:safeWorkflowErrorCode(error);failure=code;failureMessage=error instanceof Error?error.message:String(error);await captureFailure();finishAttempt({status:code==='interrupted'?'interrupted':'failed',errorCode:code,artifactRef:capture.screenshot??undefined});}
-    if(!failure){
-      for(let index=0;index<workflow.steps.length;index++){
+  const prepareFlow=async(flow:WorkflowDocument,incoming:Record<string,string>)=>{
+    const declared=flow.inputs??{};for(const name of Object.keys(incoming))if(!declared[name])throw Error('precondition_failed');
+    for(const [name,input] of Object.entries(declared))if(input.required&&incoming[name]===undefined)throw Error(`missing flow input ${name}`);
+    const vars=resolveWorkflowVariables(flow,options.env??process.env,incoming);
+    if(flow.requires?.role&&screenId(flow.requires.role)!==screenId(options.role??''))throw Error('precondition_failed');
+    if(flow.requires?.environment?.length&&!flow.requires.environment.includes(options.environment??''))throw Error('precondition_failed');
+    if(flow.start_screen){const matches=await routeMatches(flow.start_screen);if(matches===false)throw Error('precondition_failed');if(matches===undefined&&!(flow.preconditions?.length))throw Error('precondition_failed');}
+    for(const check of flow.preconditions??[]){const remaining=Math.max(1,Math.min(5_000,RUN_LIMIT_MS-(Date.now()-started)));const result=await runAssertion(check,vars,remaining);if(!result.passed)throw Error('precondition_failed');}
+    return vars;
+  };
+  const executeFlow=async(flow:WorkflowDocument,incoming:Record<string,string>,callPath:string[],depth:number):Promise<Record<string,string>>=>{
+    if(depth>8||callPath.length>9)throw Error('precondition_failed');
+    let vars:Record<string,string>={};
+    startAttempt(depth===0?'__preflight__':nestedStepReportId(callPath,'__preflight__'),depth===0?0:Math.min(100,++executionOrdinal),1,'assert');
+    try{if(session.closed)throw Error('interrupted');vars=await prepareFlow(flow,incoming);if(depth===0){const persisted=Object.fromEntries(Object.entries(vars).filter(([name])=>{const declaration=flow.variables?.[name];return declaration!==undefined&&'from_env'in declaration;}));store.updateRunEnvironment?.(runId,{...metadata,resolved_variables:persisted});}finishAttempt({status:'passed'});}
+    catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error);failure=code;failureMessage=error instanceof Error?error.message:String(error);await captureFailure();finishAttempt({status:code==='interrupted'?'interrupted':'failed',errorCode:code,artifactRef:capture.screenshot??undefined});return{};}
+    const byId=new Map(flow.steps.map(step=>[step.id,step]));
+    let cursor=flow.control_flow?.start??flow.steps[0]?.id;let linearIndex=0;
+    while(cursor&&!failure){
+      if(session.closed){failure='interrupted';break;}if(Date.now()-started>=RUN_LIMIT_MS){failure='timeout';break;}if(++executedSteps>300){failure='timeout';failureMessage='Nested workflow step limit exceeded';break;}
+      const step=byId.get(cursor);if(!step){failure='precondition_failed';failureMessage='Workflow graph references a missing step';break;}
+      const stepOrdinal=depth===0&&!flow.control_flow?linearIndex+1:Math.min(100,++executionOrdinal);const stepKey=depth===0?step.id:nestedStepReportId(callPath,step.id);let next=flow.control_flow?undefined:flow.steps[linearIndex+1]?.id;let decisionNext:string|undefined;
+      const maxAttempts=step.action==='wait'?Math.min(3,step.max_attempts??1):1;let done=false;
+      for(let attempt=1;attempt<=maxAttempts&&!done;attempt++){
         if(session.closed){failure='interrupted';break;}if(Date.now()-started>=RUN_LIMIT_MS){failure='timeout';break;}
-        const step=workflow.steps[index]!;const maxAttempts=step.action==='wait'?Math.min(3,step.max_attempts??1):1;let done=false;
-        for(let attempt=1;attempt<=maxAttempts&&!done;attempt++){
-          if(session.closed){failure='interrupted';break;}if(Date.now()-started>=RUN_LIMIT_MS){failure='timeout';break;}
-          startAttempt(step.id,index+1,attempt,step.action);
-          try{
-            const remaining=Math.max(1,Math.min(step.timeout_ms??30_000,RUN_LIMIT_MS-(Date.now()-started)));browser.setActionTimeout(remaining);
-            let outcome:Outcome={status:'passed'};
-            if(step.action==='navigate')await browser.navigate(step.path,'load',remaining);
-            else if(step.action==='scroll')await browser.scroll(step.direction,step.amount);
-            else if(step.action==='wait')await browser.waitFor(step.condition,typeof step.target==='string'?substitute(step.target,variables):resolveTarget(step.target),remaining);
-            else if(step.action==='assert'){const r=await runAssertion(step,variables,remaining);outcome={status:r.passed?'passed':'failed',assertionPassed:r.passed,observedCount:r.observedCount,...(r.observedValue!==undefined?{observedValue:r.observedValue}:{}),...(!r.passed?{errorCode:'assertion_failed' as const}:{})};}
-            else {const target=resolveTarget(step.target),action=step.action;const approval=await options.authorize(action,target,browser.revision);try{if(approval)await browser.performCaptured(action,approval.handle,action==='press'?step.key:action==='fill'||action==='type'||action==='select'?substitute(step.value,variables):undefined);else if(action==='click')await browser.act('click',target);else if(action==='press')await browser.act('press',target,step.key);else if(action==='fill'||action==='select')await browser.act(action,target,substitute(step.value,variables));else if(action==='type')await browser.type(target,substitute(step.value,variables));else throw Error('action_failed');}finally{await approval?.release();}}
-            if(outcome.status==='failed'){failure=outcome.errorCode??'action_failed';failureMessage=outcome.observedValue??'Workflow assertion failed';await captureFailure();finishAttempt({...outcome,artifactRef:capture.screenshot??undefined});done=true;}else{if(session.closed){failure='interrupted';finishAttempt({status:'interrupted',errorCode:'interrupted'});}else finishAttempt(outcome);done=true;}
-          }catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error),status=code==='interrupted'?'interrupted':'failed';if(step.action==='wait'&&code==='timeout'&&attempt<maxAttempts&&Date.now()-started<RUN_LIMIT_MS){finishAttempt({status,errorCode:code});continue;}failure=code;failureMessage=error instanceof Error?error.message:String(error);if(code==='target_invalid')await proposeFallbacks(step);await captureFailure();finishAttempt({status,errorCode:code,artifactRef:capture.screenshot??undefined});done=true;}
-        }
-        if(failure)break;
+        startAttempt(stepKey,stepOrdinal,attempt,step.action);
+        try{
+          const remaining=Math.max(1,Math.min(step.timeout_ms??30_000,RUN_LIMIT_MS-(Date.now()-started)));browser.setActionTimeout(remaining);
+          let outcome:Outcome={status:'passed'};
+          if(step.action==='decision'){
+            const value=vars[step.variable];const matched=step.operator==='present'?value!==undefined:value!==undefined&&value===step.value;
+            decisionNext=matched?step.on_true:step.on_false;
+          }else if(step.action==='run_flow'){
+            const child=pinnedFlows.get(step.workflow_id);if(!child||child.id!==step.workflow_id)throw Error('precondition_failed');
+            const inputValues:Record<string,string>={};for(const [name,mapping] of Object.entries(step.inputs)){if('value'in mapping)inputValues[name]=mapping.value;else{const value=vars[mapping.variable];if(value===undefined)throw Error(`missing variable ${mapping.variable}`);inputValues[name]=value;}}
+            for(const [name,value] of Object.entries(inputValues))if(value.length>10_000)throw Error(`Flow input ${name} exceeds the workflow value limit`);
+            const returned=await executeFlow(child,inputValues,[...callPath,step.id,child.id],depth+1);
+            if(failure){finishAttempt({status:'failed',errorCode:failure});done=true;break;}
+            for(const [output,parentVariable] of Object.entries(step.outputs)){const value=returned[output];if(value===undefined)throw Error(`missing variable flow output ${output}`);vars[parentVariable]=value;}
+            finishAttempt({status:'passed'});
+            if(flow.control_flow)next=step.next;
+            done=true;continue;
+          }else if(step.action==='navigate')await browser.navigate(step.path,'load',remaining);
+          else if(step.action==='scroll')await browser.scroll(step.direction,step.amount);
+          else if(step.action==='wait')await browser.waitFor(step.condition,typeof step.target==='string'?substitute(step.target,vars):resolveTarget(step.target),remaining);
+          else if(step.action==='assert'){const result=await runAssertion(step,vars,remaining),captureAs='capture_as'in step?step.capture_as:undefined;if(result.passed&&captureAs){if(result.observedValue===undefined)throw Error(`missing variable captured by step ${step.id}`);vars[captureAs]=result.observedValue;}outcome={status:result.passed?'passed':'failed',assertionPassed:result.passed,observedCount:result.observedCount,...(!captureAs&&result.observedValue!==undefined?{observedValue:result.observedValue}:{}),...(!result.passed?{errorCode:'assertion_failed' as const}:{})};}
+          else {const target=resolveTarget(step.target),action=step.action;const approval=await options.authorize(action,target,browser.revision);try{if(approval)await browser.performCaptured(action,approval.handle,action==='press'?step.key:action==='fill'||action==='type'||action==='select'?substitute(step.value,vars):undefined);else if(action==='click')await browser.act('click',target);else if(action==='press')await browser.act('press',target,step.key);else if(action==='fill'||action==='select')await browser.act(action,target,substitute(step.value,vars));else if(action==='type')await browser.type(target,substitute(step.value,vars));else throw Error('action_failed');}finally{await approval?.release();}}
+          if(outcome.status==='failed'){failure=outcome.errorCode??'action_failed';failureMessage=outcome.observedValue??'Workflow assertion failed';await captureFailure();finishAttempt({...outcome,artifactRef:capture.screenshot??undefined});done=true;}
+          else{if(session.closed){failure='interrupted';finishAttempt({status:'interrupted',errorCode:'interrupted'});}else finishAttempt(outcome);if(step.action==='decision')next=decisionNext;else if(flow.control_flow)next=step.next;done=true;}
+        }catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error),status=code==='interrupted'?'interrupted':'failed';if(step.action==='wait'&&code==='timeout'&&attempt<maxAttempts&&Date.now()-started<RUN_LIMIT_MS){finishAttempt({status,errorCode:code});continue;}failure=code;failureMessage=error instanceof Error?error.message:String(error);if(code==='target_invalid')await proposeFallbacks(step);await captureFailure();finishAttempt({status,errorCode:code,artifactRef:capture.screenshot??undefined});done=true;}
       }
+      if(failure)break;
+      if(step.action==='decision')cursor=decisionNext;
+      else cursor=next;
+      if(!flow.control_flow)linearIndex++;
     }
-    if(!failure&&workflow.end_screen){startAttempt('__postflight__',101,1,'assert');try{if(session.closed)throw Error('interrupted');const matches=await routeMatches(workflow.end_screen);if(matches===false)throw Error('precondition_failed');finishAttempt({status:'passed'});}catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error);failure=code;failureMessage=error instanceof Error?error.message:String(error);await captureFailure();finishAttempt({status:code==='interrupted'?'interrupted':'failed',errorCode:code,artifactRef:capture.screenshot??undefined});}}
+    if(!failure&&flow.end_screen){startAttempt(depth===0?'__postflight__':nestedStepReportId(callPath,'__postflight__'),depth===0?101:Math.min(100,++executionOrdinal),1,'assert');try{if(session.closed)throw Error('interrupted');const matches=await routeMatches(flow.end_screen);if(matches===false)throw Error('precondition_failed');finishAttempt({status:'passed'});}catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error);failure=code;failureMessage=error instanceof Error?error.message:String(error);await captureFailure();finishAttempt({status:code==='interrupted'?'interrupted':'failed',errorCode:code,artifactRef:capture.screenshot??undefined});}}
+    if(failure)return{};
+    const result:Record<string,string>={};for(const [name,output] of Object.entries(flow.outputs??{})){const value=vars[output.from_variable];if(value===undefined){failure='missing_variable';failureMessage=`Missing variable ${output.from_variable} for output ${name}`;return{};}result[name]=value;}
+    return result;
+  };
+  try{
+    await executeFlow(workflow,options.inputs??{},[workflow.id],0);
     if(failure&&!Object.keys(capture).length)await captureFailure();
-     const status=session.closed||failure==='interrupted'?'interrupted':failure?'failed':'passed';if(active)finishAttempt({status:'interrupted',errorCode:'interrupted'});persistTerminalEvidence(status);browser.setActionTimeout(30_000);store.finishRun(runId,status);return{ok:!failure,run_id:runId,status,...(failure?{errorCode:failure,error_message:failureMessage}:{}),step_attempts:(store.getRunReport(runId) as any)?.stepAttempts??[],actions:typeof (browser as any).actionSequence==='function'?(browser as any).actionSequence(100):[],...(proposalIds.length?{locator_proposals:proposalIds.slice(0,8).map(id=>({id,status:'pending'}))}:{}),...(Object.keys(capture).length?{capture}:{})};
- }catch(error){if(active){try{finishAttempt({status:session.closed?'interrupted':'failed',errorCode:session.closed?'interrupted':'action_failed'});}catch{}}const status=session.closed?'interrupted':'failed';failureMessage=error instanceof Error?error.message:String(error);persistTerminalEvidence(status);try{browser.setActionTimeout(30_000);}catch{}store.finishRun(runId,status);return{ok:false,run_id:runId,status,errorCode:status==='interrupted'?'interrupted':'action_failed',error_message:failureMessage,step_attempts:(store.getRunReport(runId) as any)?.stepAttempts??[],actions:typeof (browser as any).actionSequence==='function'?(browser as any).actionSequence(100):[],...(proposalIds.length?{locator_proposals:proposalIds.slice(0,8).map(id=>({id,status:'pending'}))}:{}),...(Object.keys(capture).length?{capture}:{})};}
+     const status=session.closed||failure==='interrupted'?'interrupted':failure?'failed':'passed';while(activeStack.length)finishAttempt({status:'interrupted',errorCode:'interrupted'});persistTerminalEvidence(status);browser.setActionTimeout(30_000);store.finishRun(runId,status);return{ok:!failure,run_id:runId,status,...(failure?{errorCode:failure,error_message:failureMessage}:{}),step_attempts:(store.getRunReport(runId) as any)?.stepAttempts??[],actions:typeof (browser as any).actionSequence==='function'?(browser as any).actionSequence(100):[],...(proposalIds.length?{locator_proposals:proposalIds.slice(0,8).map(id=>({id,status:'pending'}))}:{}),...(Object.keys(capture).length?{capture}:{})};
+ }catch(error){while(activeStack.length){try{finishAttempt({status:session.closed?'interrupted':'failed',errorCode:session.closed?'interrupted':'action_failed'});}catch{break;}}const status=session.closed?'interrupted':'failed';failureMessage=error instanceof Error?error.message:String(error);persistTerminalEvidence(status);try{browser.setActionTimeout(30_000);}catch{}store.finishRun(runId,status);return{ok:false,run_id:runId,status,errorCode:status==='interrupted'?'interrupted':'action_failed',error_message:failureMessage,step_attempts:(store.getRunReport(runId) as any)?.stepAttempts??[],actions:typeof (browser as any).actionSequence==='function'?(browser as any).actionSequence(100):[],...(proposalIds.length?{locator_proposals:proposalIds.slice(0,8).map(id=>({id,status:'pending'}))}:{}),...(Object.keys(capture).length?{capture}:{})};}
 }
