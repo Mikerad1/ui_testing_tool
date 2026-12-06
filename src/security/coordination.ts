@@ -343,7 +343,7 @@ export class CoordinationManager {
     const screen = url ? rules.screenForUrl(url) : undefined;
     if (!screen || !lease.screens.includes(screen)) throw new Error(`coordination_mapping_required: ${input.name} targets an unknown screen or a screen outside ${lease.kind} ${lease.selector}; release and use the project-wide fallback`);
     if (input.name === 'browser_tab_create' && !input.url) throw new Error(`coordination_mapping_required: browser_tab_create requires a mapped destination URL under ${lease.kind} ${lease.selector}`);
-    if (lease.kind === 'workflow' && !['browser_status', 'browser_errors', 'browser_screenshot', 'browser_snapshot', 'browser_find', 'browser_wait_for', 'browser_tabs', 'test_assert', 'memory_recall'].includes(input.name)) throw new Error(`coordination_mapping_required: workflow lease ${lease.selector} only permits that workflow and read-only inspection`);
+    if (lease.kind === 'workflow' && !['browser_status', 'browser_errors', 'browser_diagnostics', 'browser_screenshot', 'browser_snapshot', 'browser_find', 'browser_wait_for', 'browser_tabs', 'test_assert', 'memory_recall'].includes(input.name)) throw new Error(`coordination_mapping_required: workflow lease ${lease.selector} only permits that workflow and read-only inspection`);
     if (lease.kind !== 'scope' && lease.kind !== 'workflow') throw new Error('coordination_mapping_required: browser action requires a configured scope');
     const target = input.target;
     if (['browser_click', 'browser_fill', 'browser_press', 'browser_select', 'browser_type', 'browser_keyboard', 'browser_upload'].includes(input.name) && !target) throw new Error(`coordination_mapping_required: ${input.name} requires a mapped target under scope ${lease.selector}`);

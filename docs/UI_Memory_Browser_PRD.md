@@ -157,7 +157,7 @@ All tools return machine-readable result objects with `{ ok, project_id, session
 | `browser_tab_select` | `{tab_id}` | Activated tab state. |
 | `browser_back` / `browser_forward` | `{}` | Navigation result. |
 | `browser_screenshot` | `{full_page?, path?}` | Artifact path/resource URI (inside permitted root). |
-| `browser_errors` | `{since_revision?}` | Relevant console/page/network errors, redacted. |
+| `browser_diagnostics` | `{after_cursor?, limit?, types?, severity?, status?, since_timestamp?, include_successes?}` | Bounded, context-scoped network and console events; credentials, query strings, fragments, and common token formats are redacted. `browser_errors` remains a compatibility alias. |
 | `browser_close_session` | `{session_id?}` | Shutdown confirmation. |
 
 Targets accept the current snapshot ref or a typed persistent locator object. Snapshot refs are temporary; durable memory must store semantic locators and fallbacks, never only snapshot refs.
