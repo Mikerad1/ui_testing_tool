@@ -7,6 +7,7 @@ import { RuntimeConfigurationComponent } from './runtime-configuration';
 import { QaConfigurationComponent } from './qa-configuration';
 import { CoordinationConfigurationComponent } from './coordination-configuration';
 import { InstanceConfigurationComponent } from './instance-configuration';
+import { ScreenDiscoveryComponent } from './screen-discovery';
 import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
@@ -16,7 +17,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, InstanceConfigurationComponent],
+  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -34,7 +35,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
       <details class="runtime-drawer"><summary>Runtime configuration <span>Effective values · pending apply points</span></summary><umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration></details>
       <details class="runtime-drawer"><summary>QA &amp; coordination <span>Project-scoped providers · resource rules</span></summary><umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration><umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration></details>
       @if (instanceMode) { <details class="runtime-drawer"><summary>Shared instance manifest <span>Listener · browser capacity · project access</span></summary><umb-instance-configuration [disabled]="dirty()"></umb-instance-configuration></details> }
-      <details class="knowledge-drawer"><summary>Project knowledge <span>Applications · roles · screens · navigation rules</span></summary><umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio></details>
+      <details class="knowledge-drawer"><summary>Project knowledge <span>Applications · roles · screens · navigation rules</span></summary><umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-screen-discovery><umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio></details>
 
       @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
       @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }

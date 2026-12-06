@@ -24,6 +24,7 @@ import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess
 import { applyCoordinationRulesToYaml, DEFAULT_COORDINATION_PATH, readCoordinationConfig } from '../studio/coordination-config.js';
 import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstanceManifest } from '../studio/instance-config.js';
 import { buildFlowBundle, importFlowBundle, MAX_FLOW_BUNDLE_BYTES, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
+import { buildDiscoveredScreen, type DiscoveredScreen, type RawChoiceGroup } from '../studio/discovery.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules, validateCoordinationDocument } from '../security/coordination.js';
@@ -89,6 +90,8 @@ function reply(res: ServerResponse, status: number, message: string) { if (!res.
 export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
 
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string};
+type StudioDiscoveryCapture={projectId:string;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;lastRevision:number;screens:Map<string,DiscoveredScreen>;notice?:string};
+type StudioDiscoveryCandidate={mcpSessionId:string;tabId:string};
 const STUDIO_SESSION_COOKIE='umb_studio_session';
 const STUDIO_SESSION_TTL_MS=8*60*60*1000;
 const STUDIO_STATIC_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../studio/browser');
@@ -125,6 +128,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   if(!options.stdio){try{studioAvailable=(await stat(path.join(studioRoot,'index.html'))).isFile();}catch{studioAvailable=false;}}
   const studioOperatorCode=studioAvailable?(options.studioOperatorCode??randomBytes(24).toString('base64url')):undefined;
   const studioSessions=new Map<string,StudioAuthSession>();
+  const studioDiscoveryCaptures=new WeakMap<StudioAuthSession,StudioDiscoveryCapture>();
+  const studioDiscoveryCandidates=new WeakMap<StudioAuthSession,Map<string,StudioDiscoveryCandidate>>();
   const studioOrigin=studioAvailable?`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`:undefined;
   const studioDraftManagers=new Map<string,StudioDraftManager>();
   if(studioAvailable)for(const project of projects){
@@ -574,6 +579,39 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(error instanceof StudioDraftError){studioJson(res,error.status,error.toJSON());return;}
           studioJson(res,500,{error:'internal_error',message:'Studio could not complete the draft operation.'});
         };
+        const allowedDiscoveryPage=(project:ServeProject,controller:BrowserController)=>{
+          try{const url=new URL(controller.page.url()),allowed=new Set([new URL(project.config.project.base_url).origin,...project.config.browser.allowed_origins.map(value=>new URL(value).origin)]);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password&&allowed.has(url.origin);}catch{return false;}
+        };
+        const discoveryView=async(auth:StudioAuthSession)=>{
+          const projectId=auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
+          if(!project)return{project_id:projectId??null,status:'idle',browser_sessions:[],screens:[],headless:true,notice:'Select a project before starting discovery.'};
+          let capture=studioDiscoveryCaptures.get(auth);
+          if(capture&&capture.projectId!==projectId){studioDiscoveryCaptures.delete(auth);capture=undefined;}
+          if(capture?.mcpSessionId){
+            const active=sessions.get(capture.mcpSessionId),controller=active?.sessionBrowser;
+            if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser session ended. Start a new discovery session to continue.';}
+            else if(controller.activeId!==capture.tabId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The active browser tab changed. Attach again to the tab you want to document.';}
+            else if(!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The browser moved outside this project’s allowed origins. Discovery detached without capturing the page.';}
+            else if(capture.status==='active'&&controller.revision!==capture.lastRevision){
+              try{
+                const scanTab=controller.activeId,scanUrl=controller.page.url(),scanRevision=controller.revision,found=await controller.discoverySnapshot(),screen=buildDiscoveredScreen({url:found.url,revision:found.revision,elements:found.elements,choices:found.choices as RawChoiceGroup[],truncated:found.truncated,unsupported:found.unsupported});
+                if(found.tab_id!==scanTab||found.revision!==scanRevision||controller.activeId!==scanTab||controller.page.url()!==scanUrl||controller.revision!==scanRevision||!allowedDiscoveryPage(project,controller))throw Error('stale_discovery_observation');
+                const prior=capture.screens.get(screen.id);
+                if(prior){const controls=new Map(prior.controls.map(item=>[item.id,item]));for(const item of screen.controls)controls.set(item.id,item);screen.controls=[...controls.values()].sort((a,b)=>a.label.localeCompare(b.label)||a.id.localeCompare(b.id));screen.partial=prior.partial||screen.partial;screen.skipped=Math.max(prior.skipped,screen.skipped);screen.unsupported=Math.max(prior.unsupported,screen.unsupported);screen.name=prior.name;}
+                capture.screens.set(screen.id,screen);capture.lastRevision=controller.revision;capture.notice=undefined;
+              }catch{capture.lastRevision=controller.revision;capture.notice='The page changed during the read-only scan. Navigate to a stable screen and scan again.';}
+            }
+          }
+          const byKey=studioDiscoveryCandidates.get(auth)??new Map<string,StudioDiscoveryCandidate>();studioDiscoveryCandidates.set(auth,byKey);
+          const eligible:Array<{mcpSessionId:string;tabId:string}>=[];
+          for(const active of sessions.values()){
+            const controller=active.sessionBrowser;if(active.closed||!controller||active.selectedProject?.config.project.id!==projectId||!allowedDiscoveryPage(project,controller))continue;
+            eligible.push({mcpSessionId:active.id,tabId:controller.activeId});
+          }
+          const activeIds=new Map(eligible.map(item=>[item.mcpSessionId,item.tabId]));for(const[key,item]of byKey)if(activeIds.get(item.mcpSessionId)!==item.tabId)byKey.delete(key);
+          const browserSessions=eligible.map((item,index)=>{let key=[...byKey].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key){key=randomBytes(18).toString('base64url');byKey.set(key,item);}return{browser_session_id:key,label:`Agent browser ${index+1} · active tab ${item.tabId}`};});
+          return{project_id:projectId,status:capture?.status??'idle',browser_sessions:browserSessions,screens:[...(capture?.screens.values()??[])].sort((a,b)=>a.route.localeCompare(b.route)),headless:project.config.browser.headless===true,notice:capture?.notice??(browserSessions.length?'Only the currently active, project-authorized tab can be observed.':'No eligible browser tab is active for this project.')};
+        };
         if(isStudioApi){
           if(req.method==='GET'&&requestPath==='/studio/api/session'){
             const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;
@@ -596,10 +634,48 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!session||session.expiresAt<Date.now()){studioJson(res,401,{error:'unauthorized'});return;}
             let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
             if(!body||typeof body!=='object'||Array.isArray(body)||!Object.hasOwn(body,'project_id')||(body.project_id!==null&&typeof body.project_id!=='string')){studioJson(res,400,{error:'invalid_request'});return;}
+            const previousProject=session.selectedProjectId;
             if(body.project_id===null||body.project_id==='')delete session.selectedProjectId;
             else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
             else{studioJson(res,404,{error:'unknown_project'});return;}
+            if(previousProject!==session.selectedProjectId){studioDiscoveryCaptures.delete(session);studioDiscoveryCandidates.delete(session);}
             studioJson(res,200,state(session));return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/discovery'){
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            try{studioJson(res,200,await discoveryView(auth));}catch{studioJson(res,500,{error:'discovery_unavailable',message:'Studio could not read the authorized browser session.'});}return;
+          }
+          if(req.method==='POST'&&requestPath.startsWith('/studio/api/discovery/')){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const action=requestPath.slice('/studio/api/discovery/'.length);
+            if(!['start','pause','resume','scan','end'].includes(action)){studioJson(res,404,{error:'not_found'});return;}
+            let body:any;try{body=await readJsonBody(req,32*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id'].includes(key))||action==='start'&&typeof body.browser_session_id!=='string'||action!=='start'&&body.browser_session_id!==undefined){studioJson(res,400,{error:'invalid_request',message:'Choose an active browser session for discovery.'});return;}
+            if(!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before using discovery.'});return;}
+            const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            let capture=studioDiscoveryCaptures.get(auth);
+            if(action==='start'){
+              const candidate=studioDiscoveryCandidates.get(auth)?.get(body.browser_session_id),active=candidate?sessions.get(candidate.mcpSessionId):undefined,controller=active?.sessionBrowser;
+              if(!candidate||!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||!allowedDiscoveryPage(project,controller)){studioJson(res,409,{error:'browser_session_unavailable',message:'That exact browser tab is no longer active on an allowed project origin. Refresh the list and choose an eligible tab.'});return;}
+              const mcpSessionId=candidate.mcpSessionId;
+              capture={projectId:auth.selectedProjectId,status:'active',mcpSessionId,tabId:controller.activeId,lastRevision:-1,screens:new Map()};studioDiscoveryCaptures.set(auth,capture);
+            }else{
+              if(!capture||capture.projectId!==auth.selectedProjectId){studioJson(res,409,{error:'discovery_not_started',message:'Start discovery on an eligible active browser session first.'});return;}
+              if(action==='pause')capture.status='paused';
+              else if(action==='resume'){
+                const active=capture.mcpSessionId?sessions.get(capture.mcpSessionId):undefined,controller=active?.sessionBrowser;
+                if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The original browser tab is no longer available. Choose an eligible browser session and start a new discovery session.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
+                capture.status='active';capture.lastRevision=-1;capture.notice=undefined;
+              }else if(action==='end'){
+                capture.status='ended';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='Discovery ended. These observations exist only in this Studio session until you save a reviewed draft.';
+              }else if(action==='scan'){
+                const active=capture.mcpSessionId?sessions.get(capture.mcpSessionId):undefined,controller=active?.sessionBrowser;
+                if(capture.status!=='active'||!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser tab changed or left the project’s allowed origins. Start a new discovery session.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
+                capture.lastRevision=-1;
+              }
+            }
+            try{studioJson(res,200,await discoveryView(auth));}catch{studioJson(res,500,{error:'discovery_unavailable',message:'Studio could not read the authorized browser session.'});}return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/workflow-runs'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
