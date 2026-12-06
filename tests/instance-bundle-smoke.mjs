@@ -29,6 +29,12 @@ let child,client,transport,stderr='';
 try{
   await mkdir(path.join(project,'knowledge'),{recursive:true});
   await writeFile(configPath,stringify({version:1,project:{id:'bundle-smoke',name:'Bundle smoke',base_url:appUrl},server:{host:'127.0.0.1',port:1,auth:{mode:'token',token_env:'UMB_PROJECT_TOKEN_IGNORED'}},browser:{headless:true,allowed_origins:[appUrl]},memory:{database:'./.umb/memory.sqlite'},knowledge:{path:'./knowledge'}}));
+  await writeFile(path.join(project,'knowledge','check-ready.yaml'),stringify({
+    schema_version:1,kind:'workflow',id:'check-ready',name:'Check readiness',control_flow:{start:'open-app'},steps:[
+      {id:'open-app',label:'Open test app',action:'navigate',path:'/',next:'verify-ready'},
+      {id:'verify-ready',label:'Check the page',action:'assert',condition:'visible',target:{by:'role',role:'heading',name:'Ready'}},
+    ],
+  }));
   await writeFile(manifestPath,stringify({version:1,server:{host:'127.0.0.1',port:mcpPort,auth:{mode:'token',token_env:tokenEnv}},max_browser_contexts:1,projects:['./project/umb.config.yaml']}));
   await writeFile(path.join(root,'.env'),`${tokenEnv}=${token}\n`);
   const env={...process.env};delete env[tokenEnv];
@@ -63,16 +69,21 @@ try{
   const {chromium}=await import('playwright');
   const studioBrowser=await chromium.launch({headless:true});
   try{
-    const page=await studioBrowser.newPage(),requestOrigins=new Set();
+    const page=await studioBrowser.newPage(),requestOrigins=new Set(),pageErrors=[];
     page.on('request',request=>requestOrigins.add(new URL(request.url()).origin));
+    page.on('pageerror',error=>pageErrors.push(error.message));
     await page.goto(studioBase);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
     await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').click();
-    await page.getByRole('heading',{name:/Good work starts/}).waitFor();
+    const studio=page.getByRole('region',{name:'Workflow studio',exact:true});
+    await studio.getByRole('heading',{name:'Flows',exact:true}).waitFor();
+    await studio.getByRole('button',{name:/Check readiness/}).waitFor();
+    await studio.getByRole('button',{name:'Check the page: verify-ready',exact:true}).waitFor();
     assert.deepEqual([...requestOrigins],[studioOrigin],'browser loads Studio without third-party requests');
     const browserSecrets=await page.evaluate(()=>({cookie:document.cookie,localStorage:localStorage.length,sessionStorage:sessionStorage.length}));
     assert.deepEqual(browserSecrets,{cookie:'',localStorage:0,sessionStorage:0},'session credentials are inaccessible to page scripts and browser storage');
     await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
-    console.log('Packaged Studio browser smoke passed (offline assets, operator session, origin guards, and explicit project selection).');
+    assert.deepEqual(pageErrors,[],'the bundled editor opens without browser exceptions');
+    console.log('Packaged Studio browser smoke passed (offline assets, operator session, origin guards, and project workflow rendering).');
   }finally{await studioBrowser.close();}
   const denied=await fetch(base,{headers:{authorization:'Bearer wrong-token'}});assert.equal(denied.status,401,'instance token from shared .env is required');
   transport=new StreamableHTTPClientTransport(new URL(base),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}})});

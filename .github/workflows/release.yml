@@ -87,6 +87,7 @@ jobs:
           $bundle = Join-Path $env:RUNNER_TEMP 'umb-windows-x64'
           node scripts/package-release.mjs --platform windows --node-runtime "$env:NODE_RUNTIME_DIR" --memory-sidecar "$env:RUNNER_TEMP\memory-sidecar" --output "$bundle"
           node (Join-Path $env:GITHUB_WORKSPACE 'tests/instance-bundle-smoke.mjs') $bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $archive = Join-Path $env:RUNNER_TEMP 'umb-windows-x64.zip'
           Compress-Archive -Path $bundle -DestinationPath $archive -Force
           $checksum = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
