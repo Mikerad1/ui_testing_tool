@@ -10,13 +10,13 @@ const RUN_LIMIT_MS=5*60_000;
 type SessionLike={id:string;closed:boolean};
 type Approval={handle:ElementHandle<HTMLElement>;release:()=>Promise<void>};
 type RunnerOptions={store:Store;browser:BrowserController;session:SessionLike;workflowId:string;role?:string;environment?:string;inputs?:Record<string,string>;expectedRevision:number;authorize:(action:string,target:any,revision:number)=>Promise<Approval|undefined>;knowledgeRoot?:string;env?:NodeJS.ProcessEnv};
-type SafeCode='precondition_failed'|'missing_variable'|'timeout'|'approval_denied'|'revision_conflict'|'navigation_denied'|'target_invalid'|'assertion_failed'|'action_failed'|'interrupted';
+type SafeCode='precondition_failed'|'missing_variable'|'timeout'|'approval_denied'|'revision_conflict'|'navigation_denied'|'target_invalid'|'assertion_failed'|'choice_unmatched'|'choice_stale'|'choice_disabled'|'choice_missing'|'choice_duplicate'|'action_failed'|'interrupted';
 type Outcome={status:'passed'|'failed'|'interrupted';errorCode?:SafeCode;assertionPassed?:boolean;observedCount?:number;observedValue?:string;artifactRef?:string};
 const screenId=(value:string)=>value.replace(/^(screen:|role:)/,'');
 
 function substitute(value:string,variables:Record<string,string>){const match=value.match(/^\$\{\{\s*variables\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$/);return match?variables[match[1]!]??'':value;}
 function nestedStepReportId(callPath:string[],stepId:string){const path=[...callPath,stepId].join('/');const suffix=stepId.slice(0,56);return `sub_${createHash('sha256').update(path).digest('hex').slice(0,24)}_${suffix}`;}
-export function safeWorkflowErrorCode(error:unknown):SafeCode{const message=error instanceof Error?error.message:'';if(/precondition_failed/i.test(message))return'precondition_failed';if(/missing (environment )?variable|missing flow input/i.test(message))return'missing_variable';if(/approval_denied/i.test(message))return'approval_denied';if(/revision[ _]conflict/i.test(message))return'revision_conflict';if(/navigation.*denied|origin not allowed/i.test(message))return'navigation_denied';if(/timeout|timed out/i.test(message))return'timeout';if(/unique and visible|target|locator|expired snapshot/i.test(message))return'target_invalid';return'action_failed';}
+export function safeWorkflowErrorCode(error:unknown):SafeCode{const message=error instanceof Error?error.message:'';if(/precondition_failed/i.test(message))return'precondition_failed';if(/missing (environment )?variable|missing flow input/i.test(message))return'missing_variable';if(/approval_denied/i.test(message))return'approval_denied';if(/revision[ _]conflict/i.test(message))return'revision_conflict';if(/navigation.*denied|origin not allowed/i.test(message))return'navigation_denied';if(/timeout|timed out/i.test(message))return'timeout';for(const code of ['choice_unmatched','choice_stale','choice_disabled','choice_missing','choice_duplicate'] as const)if(message.startsWith(`${code}:`))return code;if(/unique and visible|target|locator|expired snapshot/i.test(message))return'target_invalid';return'action_failed';}
 
 export async function runWorkflow(options:RunnerOptions){try{return await runWorkflowInner(options);}finally{try{options.browser.setActionTimeout(30_000);}catch{}}}
 
@@ -80,7 +80,7 @@ async function runWorkflowInner(options:RunnerOptions){
         if(refresh){try{const updated=parseStoredWorkflowDocument(JSON.parse(refresh.workflow));if(updated.id!==workflow.id||!updated.steps.some(item=>item.id===cursor&&item.action===checkpoint.action))throw Error('Invalid refreshed checkpoint');flow=updated;workflow=updated;pinnedFlows.set(workflowId,updated);byId=new Map(flow.steps.map(item=>[item.id,item]));linearIndex=flow.steps.findIndex(item=>item.id===cursor);}catch{failure='revision_conflict';failureMessage='Published workflow could not be applied at this checkpoint';break;}}
       }
       const step=byId.get(cursor);if(!step){failure='precondition_failed';failureMessage='Workflow graph references a missing step';break;}
-      const stepOrdinal=depth===0&&!flow.control_flow?linearIndex+1:Math.min(100,++executionOrdinal);const stepKey=depth===0?step.id:nestedStepReportId(callPath,step.id);let next=flow.control_flow?undefined:flow.steps[linearIndex+1]?.id;let decisionNext:string|undefined;
+      const stepOrdinal=depth===0&&!flow.control_flow?linearIndex+1:Math.min(100,++executionOrdinal);const stepKey=depth===0?step.id:nestedStepReportId(callPath,step.id);let next=flow.control_flow?undefined:flow.steps[linearIndex+1]?.id;let decisionNext:string|undefined,choiceNext:string|undefined;
       const maxAttempts=step.action==='wait'?Math.min(3,step.max_attempts??1):1;let done=false;
       for(let attempt=1;attempt<=maxAttempts&&!done;attempt++){
         if(session.closed){failure='interrupted';break;}if(Date.now()-started>=RUN_LIMIT_MS){failure='timeout';break;}
@@ -91,6 +91,8 @@ async function runWorkflowInner(options:RunnerOptions){
           if(step.action==='decision'){
             const value=vars[step.variable];const matched=step.operator==='present'?value!==undefined:value!==undefined&&value===step.value;
             decisionNext=matched?step.on_true:step.on_false;
+          }else if(step.action==='choice'){
+            choiceNext=await browser.resolveChoice(resolveTarget(step.target),step.branches,step.fallback);
           }else if(step.action==='run_flow'){
             const child=pinnedFlows.get(step.workflow_id);if(!child||child.id!==step.workflow_id)throw Error('precondition_failed');
             const inputValues:Record<string,string>={};for(const [name,mapping] of Object.entries(step.inputs)){if('value'in mapping)inputValues[name]=mapping.value;else{const value=vars[mapping.variable];if(value===undefined)throw Error(`missing variable ${mapping.variable}`);inputValues[name]=value;}}
@@ -107,12 +109,13 @@ async function runWorkflowInner(options:RunnerOptions){
           else if(step.action==='assert'){const result=await runAssertion(step,vars,remaining),captureAs='capture_as'in step?step.capture_as:undefined;if(result.passed&&captureAs){if(result.observedValue===undefined)throw Error(`missing variable captured by step ${step.id}`);vars[captureAs]=result.observedValue;}outcome={status:result.passed?'passed':'failed',assertionPassed:result.passed,observedCount:result.observedCount,...(!captureAs&&result.observedValue!==undefined?{observedValue:result.observedValue}:{}),...(!result.passed?{errorCode:'assertion_failed' as const}:{})};}
           else {const target=resolveTarget(step.target),action=step.action;const approval=await options.authorize(action,target,browser.revision);try{if(approval)await browser.performCaptured(action,approval.handle,action==='press'?step.key:action==='fill'||action==='type'||action==='select'?substitute(step.value,vars):undefined);else if(action==='click')await browser.act('click',target);else if(action==='press')await browser.act('press',target,step.key);else if(action==='fill'||action==='select')await browser.act(action,target,substitute(step.value,vars));else if(action==='type')await browser.type(target,substitute(step.value,vars));else throw Error('action_failed');}finally{await approval?.release();}}
           if(outcome.status==='failed'){failure=outcome.errorCode??'action_failed';failureMessage=outcome.observedValue??'Workflow assertion failed';await captureFailure();finishAttempt({...outcome,artifactRef:capture.screenshot??undefined});done=true;}
-          else{if(session.closed){failure='interrupted';finishAttempt({status:'interrupted',errorCode:'interrupted'});}else finishAttempt(outcome);if(step.action==='decision')next=decisionNext;else if(flow.control_flow)next=step.next;done=true;}
+          else{if(session.closed){failure='interrupted';finishAttempt({status:'interrupted',errorCode:'interrupted'});}else finishAttempt(outcome);if(step.action==='decision')next=decisionNext;else if(step.action==='choice')next=choiceNext;else if(flow.control_flow)next=step.next;done=true;}
         }catch(error){const code=session.closed?'interrupted':safeWorkflowErrorCode(error),status=code==='interrupted'?'interrupted':'failed';if(step.action==='wait'&&code==='timeout'&&attempt<maxAttempts&&Date.now()-started<RUN_LIMIT_MS){finishAttempt({status,errorCode:code});continue;}failure=code;failureMessage=error instanceof Error?error.message:String(error);if(code==='target_invalid')await proposeFallbacks(step);await captureFailure();finishAttempt({status,errorCode:code,artifactRef:capture.screenshot??undefined});done=true;}
       }
       if(failure)break;
       if(depth===0)completedRootSteps.push(step.id);
       if(step.action==='decision')cursor=decisionNext;
+      else if(step.action==='choice')cursor=choiceNext;
       else cursor=next;
       if(!flow.control_flow)linearIndex++;
     }

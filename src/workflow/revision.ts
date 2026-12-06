@@ -11,6 +11,7 @@ function successors(workflow: WorkflowDocument, stepId: string): string[] {
   const step = workflow.steps.find(item => item.id === stepId);
   if (!step) return [];
   if (step.action === 'decision') return [step.on_true, step.on_false];
+  if (step.action === 'choice') return [...step.branches.map(branch => branch.next), ...(step.fallback ? [step.fallback.next] : [])];
   if (step.next) return [step.next];
   if (workflow.control_flow) return [];
   const index = workflow.steps.indexOf(step);

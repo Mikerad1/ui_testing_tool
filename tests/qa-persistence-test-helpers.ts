@@ -19,5 +19,5 @@ export function resetQaPersistenceSchemaForLegacyFixture(database: Database.Data
     DROP TABLE IF EXISTS qa_run_sources;
     DROP TABLE IF EXISTS qa_runs;
   `);
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21)').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22)').run();
 }

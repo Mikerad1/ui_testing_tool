@@ -15,6 +15,18 @@ const locator = z.discriminatedUnion('by', [
   z.object({by:z.literal('text'),value:z.string().min(1).max(1000)}).strict(),
   z.object({by:z.literal('css'),value:z.string().min(1).max(1000)}).strict(),
 ]);
+// Choice branches must not be keyed by mutable display text. A native value is
+// deliberately narrower than a general workflow value; callers with no safe
+// value must provide a stable test id or CSS locator for the option itself.
+const choiceValue = z.string().min(1).max(80).regex(/^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/).refine(value=>!value.startsWith('REPLACE_'),'Replace the example with an observed stable option value');
+const choiceOptionTarget = z.discriminatedUnion('by', [
+  z.object({by:z.literal('test_id'),value:z.string().min(1).max(1000).refine(value=>!value.startsWith('REPLACE_'),'Replace the example with a stable option locator')}).strict(),
+  z.object({by:z.literal('css'),value:z.string().min(1).max(1000).refine(value=>!value.startsWith('REPLACE_'),'Replace the example with a stable option locator')}).strict(),
+]);
+const choiceMatcher = z.union([
+  z.object({value:choiceValue}).strict(),
+  z.object({target:choiceOptionTarget}).strict(),
+]);
 const target = z.union([
   z.object({screen:screenRef,element:safeId}).strict(),
   locator,
@@ -54,6 +66,14 @@ const workflowStepSchema=z.union([
     if(step.operator==='equals'&&step.value===undefined)ctx.addIssue({code:'custom',path:['value'],message:'An equals decision requires a value'});
     if(step.operator==='present'&&step.value!==undefined)ctx.addIssue({code:'custom',path:['value'],message:'A present decision does not use a value'});
   }),
+  z.object({id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,action:z.literal('choice'),target,branches:z.array(z.object({id:safeId,label:z.string().min(1).max(120),match:choiceMatcher,next:safeId}).strict()).min(2).max(50),fallback:z.object({label:z.string().min(1).max(120),next:safeId,reviewed:z.literal(true)}).strict().optional()}).strict().superRefine((step,ctx)=>{
+    const branchIds=new Set<string>(),matchers=new Set<string>();
+    for(const [index,branch] of step.branches.entries()){
+      if(branchIds.has(branch.id))ctx.addIssue({code:'custom',path:['branches',index,'id'],message:'Choice branch IDs must be unique'});branchIds.add(branch.id);
+      const signature='value'in branch.match?`value:${branch.match.value}`:`target:${JSON.stringify(branch.match.target)}`;
+      if(matchers.has(signature))ctx.addIssue({code:'custom',path:['branches',index,'match'],message:'Choice matchers must be unique'});matchers.add(signature);
+    }
+  }),
   z.object({...commonStep,action:z.literal('run_flow'),workflow_id:safeId,inputs:z.record(safeId,z.union([z.object({variable:safeId}).strict(),z.object({value:boundedText}).strict()])),outputs:z.record(safeId,safeId),next:safeId.optional()}).strict(),
 ]);
 export {workflowStepSchema};
@@ -70,7 +90,7 @@ export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
   for(const name of Object.keys(input.inputs??{}))if(input.variables?.[name]&&input.variables[name].source!=='flow')ctx.addIssue({code:'custom',path:['inputs',name],message:'A flow input may share a name only with its flow-bound variable'});
   for(const [name,output] of Object.entries(input.outputs??{}) as Array<[string,any]>)if(!input.variables?.[output.from_variable])ctx.addIssue({code:'custom',path:['outputs',name,'from_variable'],message:`Output source variable ${output.from_variable} is not declared`});
   const declaredVariables=new Set([...Object.keys(input.variables??{}),...Object.keys(input.inputs??{})]);
-  if(!input.control_flow&&input.steps.some((step:any)=>step.action==='decision'||step.next!==undefined))ctx.addIssue({code:'custom',path:['control_flow'],message:'Decisions and explicit edges require a control_flow start'});
+  if(!input.control_flow&&input.steps.some((step:any)=>step.action==='decision'||step.action==='choice'||step.next!==undefined))ctx.addIssue({code:'custom',path:['control_flow'],message:'Decisions, choice branches, and explicit edges require a control_flow start'});
   for(const step of input.steps){
     if(step.action==='decision'&&!declaredVariables.has(step.variable))ctx.addIssue({code:'custom',path:['steps',step.id,'variable'],message:`Decision references undeclared variable ${step.variable}`});
     if(step.action==='run_flow')for(const [childInput,mapping] of Object.entries(step.inputs??{}) as Array<[string,any]>)if('variable'in mapping&&!declaredVariables.has(mapping.variable))ctx.addIssue({code:'custom',path:['steps',step.id,'inputs',childInput],message:`Input mapping references undeclared variable ${mapping.variable}`});
@@ -81,7 +101,7 @@ export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
     if(!ids.has(input.control_flow.start))ctx.addIssue({code:'custom',path:['control_flow','start'],message:'Control-flow start references a missing step'});
     const adjacency=new Map<string,string[]>();
     for(const step of input.steps){
-      const next=step.action==='decision'?[step.on_true,step.on_false]:step.next?[step.next]:[];
+      const next=step.action==='decision'?[step.on_true,step.on_false]:step.action==='choice'?[...step.branches.map((branch:any)=>branch.next),...(step.fallback?[step.fallback.next]:[])]:step.next?[step.next]:[];
       adjacency.set(step.id,next);
       for(const target of next)if(!ids.has(target))ctx.addIssue({code:'custom',path:['steps',step.id],message:`Control-flow edge references missing step ${target}`});
     }
@@ -118,6 +138,7 @@ export type WorkflowStep=StepBase & (
   | {action:'assert';condition:'url_matches';expected:string}
   | {action:'assert';condition:'count';target:WorkflowTarget;expected:number}
   | {action:'decision';notes?:string;label?:string;variable:string;operator:'present'|'equals';value?:string;on_true:string;on_false:string;timeout_ms?:number}
+  | {action:'choice';notes?:string;label?:string;target:WorkflowTarget;branches:Array<{id:string;label:string;match:{value:string}|{target:{by:'test_id'|'css';value:string}};next:string}>;fallback?:{label:string;next:string;reviewed:true};timeout_ms?:number}
   | {action:'run_flow';workflow_id:string;inputs:Record<string,{variable:string}|{value:string}>;outputs:Record<string,string>}
 );
 export type WorkflowDocument={schema_version:1;kind:'workflow';id:string;name:string;start_screen?:string;end_screen?:string;requires?:{role?:string;environment?:string[]};inputs?:Record<string,{type:'string';required:boolean}>;outputs?:Record<string,{type:'string';from_variable:string}>;variables?:Record<string,{from_env:string}|{source:'flow';type:'string'}>;preconditions?:WorkflowAssertion[];control_flow?:{start:string};steps:WorkflowStep[];on_failure?:{capture?:('snapshot'|'screenshot'|'console_errors')[];stop:true}};

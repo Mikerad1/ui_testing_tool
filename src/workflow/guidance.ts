@@ -27,6 +27,7 @@ function stepTarget(step: WorkflowStep): Record<string, unknown> | undefined {
 }
 function nextIds(workflow: WorkflowDocument, step: WorkflowStep): string[] {
   if (step.action === 'decision') return [step.on_true, step.on_false];
+  if (step.action === 'choice') return [...step.branches.map(branch => branch.next), ...(step.fallback ? [step.fallback.next] : [])];
   if (step.next) return [step.next];
   if (workflow.control_flow) return [];
   const index = workflow.steps.indexOf(step);
@@ -119,6 +120,8 @@ export function workflowGuidance(store: Store, query: Query): Record<string, unk
       if (workflow.requires?.environment?.length) applicable.allowed_environments = workflow.requires.environment.slice(0, 20);
       if (preconditions.length) applicable.preconditions = preconditions;
       if (step.action === 'decision') applicable.branch_condition = { variable_name: step.variable, operator: step.operator };
+      if (step.action === 'choice') applicable.choice_branches = step.branches.slice(0, 50).map(branch => ({ branch_id: branch.id, label: capped(branch.label, 120), matcher_kind: 'value' in branch.match ? 'stable_option_value' : 'stable_option_locator', next_step_id: branch.next }));
+      if (step.action === 'choice' && step.fallback) applicable.reviewed_fallback = { label: capped(step.fallback.label, 120), next_step_id: step.fallback.next, reviewed: true };
       if ('value' in step && typeof step.value === 'string') applicable.value_source = /^\$\{\{\s*variables\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$/.test(step.value) ? 'flow_variable' : 'workflow_literal_redacted';
       return {
         workflow_id: workflow.id,
@@ -132,7 +135,7 @@ export function workflowGuidance(store: Store, query: Query): Record<string, unk
         applicable_conditions: applicable,
         blocking_prerequisite: { workflow_preconditions: preconditions, preceding_steps: predecessors },
         referenced_flows: related,
-        next_action: { step_id: step.id, action: step.action, ...(stepTarget(step) ? { target: stepTarget(step) } : {}), ...(step.action === 'navigate' ? { path: step.path } : {}), ...(step.action === 'wait' ? { condition: step.condition } : {}), ...(step.action === 'assert' ? { condition: step.condition } : {}), ...(step.action === 'decision' ? { variable_name: step.variable, operator: step.operator, true_step_id: step.on_true, false_step_id: step.on_false } : {}), ...(step.action === 'run_flow' ? { referenced_workflow_id: step.workflow_id } : {}), ...applicable },
+        next_action: { step_id: step.id, action: step.action, ...(stepTarget(step) ? { target: stepTarget(step) } : {}), ...(step.action === 'navigate' ? { path: step.path } : {}), ...(step.action === 'wait' ? { condition: step.condition } : {}), ...(step.action === 'assert' ? { condition: step.condition } : {}), ...(step.action === 'decision' ? { variable_name: step.variable, operator: step.operator, true_step_id: step.on_true, false_step_id: step.on_false } : {}), ...(step.action === 'choice' ? { read_only_choice: true, on_unmatched: step.fallback ? 'reviewed_fallback' : 'stop', branches: step.branches.slice(0, 50).map(branch => ({ branch_id: branch.id, label: capped(branch.label, 120), next_step_id: branch.next })) } : {}), ...(step.action === 'run_flow' ? { referenced_workflow_id: step.workflow_id } : {}), ...applicable },
         verification: verificationFor(workflow, step),
       };
     }),
