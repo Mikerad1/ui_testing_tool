@@ -1,6 +1,8 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -76,7 +78,30 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy'};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
+
+type StudioAuthSession={expiresAt:number;selectedProjectId?:string};
+const STUDIO_SESSION_COOKIE='umb_studio_session';
+const STUDIO_SESSION_TTL_MS=8*60*60*1000;
+const STUDIO_STATIC_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../studio/browser');
+const STUDIO_MIME:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.ico':'image/x-icon','.png':'image/png','.woff2':'font/woff2','.json':'application/json; charset=utf-8'};
+
+function sameSecret(provided:string,expected:string):boolean{const a=Buffer.from(provided),b=Buffer.from(expected);return a.length===b.length&&timingSafeEqual(a,b);}
+function studioCookie(req:IncomingMessage):string|undefined{
+  const raw=req.headers.cookie;if(!raw)return;
+  for(const part of raw.split(';')){const [key,...value]=part.trim().split('=');if(key===STUDIO_SESSION_COOKIE)return value.join('=');}
+  return;
+}
+function studioSecurityHeaders(res:ServerResponse):void{
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('Referrer-Policy','no-referrer');
+  res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+  res.setHeader('Cache-Control','no-store');
+}
+function studioJson(res:ServerResponse,status:number,value:unknown):void{
+  studioSecurityHeaders(res);res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));
+}
 export async function serve(config: Config, store: Store, browser: BrowserController, options: ServeOptions = {}) {
   const sharedBrowser=browser;
   const token = !options.stdio && config.server.auth.mode === 'token' ? process.env[config.server.auth.token_env] : undefined;
@@ -87,6 +112,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const multiProject=Boolean(options.projects?.length);
   const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
   const projectById=new Map(projects.map(project=>[project.config.project.id,project]));
+  const studioRoot=options.studioRoot??STUDIO_STATIC_ROOT;
+  let studioAvailable=false;
+  if(!options.stdio){try{studioAvailable=(await stat(path.join(studioRoot,'index.html'))).isFile();}catch{studioAvailable=false;}}
+  const studioOperatorCode=studioAvailable?(options.studioOperatorCode??randomBytes(24).toString('base64url')):undefined;
+  const studioSessions=new Map<string,StudioAuthSession>();
+  const studioOrigin=studioAvailable?`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`:undefined;
   const qaRuntimes=new Map<string,QaProjectRuntime>();
   for(const project of projects){
     if(!project.config.qa?.enabled||options.qaWorkflowProvider)continue;
@@ -495,6 +526,63 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       if (closing) { reply(res, 503, 'Server is shutting down'); return; }
       const expectedHost = `${config.server.host === '::1' ? '[::1]' : config.server.host}:${config.server.port}`;
       if ((req.headers.host ?? '').toLowerCase() !== expectedHost.toLowerCase()) { reply(res, 403, 'Forbidden Host'); return; }
+      const requestPath=req.url?.split('?')[0]??'';
+      if(studioAvailable&&(requestPath==='/studio'||requestPath.startsWith('/studio/'))){
+        if(requestPath==='/studio'){res.writeHead(308,{location:'/studio/','cache-control':'no-store'});res.end();return;}
+        studioSecurityHeaders(res);
+        const origin=req.headers.origin;
+        const isStudioApi=requestPath.startsWith('/studio/api/');
+        const requireSameOriginWrite=()=>{
+          if(req.method!=='POST')return false;
+          const contentType=(req.headers['content-type']??'').split(';',1)[0]?.trim().toLowerCase();
+          if(contentType!=='application/json'||origin!==studioOrigin){reply(res,403,'Forbidden Origin');return false;}
+          const fetchSite=req.headers['sec-fetch-site'];
+          if(fetchSite&&fetchSite!=='same-origin'){reply(res,403,'Forbidden Origin');return false;}
+          return true;
+        };
+        const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name}))});
+        if(isStudioApi){
+          if(req.method==='GET'&&requestPath==='/studio/api/session'){
+            const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;
+            if(!session||session.expiresAt<Date.now()){if(cookie)studioSessions.delete(cookie);res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=0`);studioJson(res,401,{error:'unauthorized'});return;}
+            studioJson(res,200,state(session));return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/session'){
+            if(!requireSameOriginWrite())return;
+            let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.operator_code!=='string'||!sameSecret(body.operator_code,studioOperatorCode!)){studioJson(res,401,{error:'unauthorized'});return;}
+            const id=randomBytes(32).toString('base64url'),session:StudioAuthSession={expiresAt:Date.now()+STUDIO_SESSION_TTL_MS};
+            if(!multiProject)session.selectedProjectId=projects[0]!.config.project.id;
+            studioSessions.set(id,session);
+            res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=${Math.floor(STUDIO_SESSION_TTL_MS/1000)}`);
+            studioJson(res,200,state(session));return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/project'){
+            if(!requireSameOriginWrite())return;
+            const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;
+            if(!session||session.expiresAt<Date.now()){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||!Object.hasOwn(body,'project_id')||(body.project_id!==null&&typeof body.project_id!=='string')){studioJson(res,400,{error:'invalid_request'});return;}
+            if(body.project_id===null||body.project_id==='')delete session.selectedProjectId;
+            else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
+            else{studioJson(res,404,{error:'unknown_project'});return;}
+            studioJson(res,200,state(session));return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/logout'){
+            if(!requireSameOriginWrite())return;
+            const cookie=studioCookie(req);if(cookie)studioSessions.delete(cookie);
+            res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=0`);studioJson(res,200,{authenticated:false});return;
+          }
+          studioJson(res,404,{error:'not_found'});return;
+        }
+        if(req.method!=='GET'&&req.method!=='HEAD'){reply(res,405,'Method not allowed');return;}
+        let requested:string;
+        try{requested=decodeURIComponent(requestPath==='/studio'||requestPath==='/studio/'?'/index.html':requestPath.slice('/studio/'.length));}catch{reply(res,400,'Invalid path');return;}
+        const file=path.resolve(studioRoot,requested.replace(/^\/+/,''));
+        if(file!==path.resolve(studioRoot)&&!file.startsWith(path.resolve(studioRoot)+path.sep)){reply(res,403,'Forbidden');return;}
+        try{const contents=await readFile(file),extension=path.extname(file).toLowerCase();res.writeHead(200,{'content-type':STUDIO_MIME[extension]??'application/octet-stream'});res.end(req.method==='HEAD'?undefined:contents);}catch{reply(res,404,'Not found');}
+        return;
+      }
       if (!originAllowed(req.headers.origin, Boolean(token), config.server.port)) { reply(res, 403, 'Forbidden Origin'); return; }
       if (token) {
         const auth = req.headers.authorization ?? '', provided = Buffer.from(auth.startsWith('Bearer ') ? auth.slice(7) : ''), expected = Buffer.from(token);
@@ -542,6 +630,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     }
   });
   await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(config.server.port, config.server.host, resolve); });
+  if(studioOperatorCode){
+    const displayHost=config.server.host==='::1'?'[::1]':config.server.host;
+    console.error(`UMB Studio available at http://${displayHost}:${config.server.port}/studio/`);
+    console.error(`UMB Studio operator code (shown once; enter in Studio, never share): ${studioOperatorCode}`);
+  }else if(!options.stdio){
+    console.error('UMB Studio is not built; run "npm --prefix studio ci" and "npm run studio:build" to enable the local UI.');
+  }
   const knowledgeWatchers:KnowledgeWatchHandle[]=[];
   if(options.watchKnowledge){
     try{
@@ -575,6 +670,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }
     const active = [...sessions.values()];
     await Promise.all(active.map(async s => { try { await closeSession(s); } catch (e) { console.error('MCP session shutdown failed', e); } }));
+    studioSessions.clear();
     await Promise.all([...qaRuntimes.values()].map(runtime=>runtime.drain()));
     await listenerClosed;
   };

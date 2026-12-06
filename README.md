@@ -325,6 +325,23 @@ To locate existing results, use the explicitly supplied issue in your Jira MCP a
 
 ## CLI essentials
 
+### UMB Studio (local workflow UI)
+
+Build the Angular Studio app before starting the source checkout:
+
+```bash
+npm ci
+npm ci --prefix studio
+npm run build
+npm run studio:build
+```
+
+The root `npm run build` and `npm run typecheck` remain Node/UMB-only for existing source workflows. Studio has explicit `studio:build` and `studio:typecheck` commands; CI runs those alongside UMB checks. `npm run build:full` is a convenience for both builds.
+
+`umb serve` serves the bundled UI at `http://127.0.0.1:<port>/studio/` (using the configured loopback host and port). At startup UMB prints a one-time Studio operator code in the terminal. Enter it in the UI; it is exchanged for a short-lived, HTTP-only same-site session cookie and is not placed in a URL, local storage, or client bundle. In instance mode, select the project explicitly before opening its workspace. The Studio API enforces loopback binding, Host and same-origin checks; keep the terminal output private. MCP's existing token/transport behavior is unchanged. Official release bundles include the prebuilt UI and do not need network access to render it.
+
+The shell, local authentication, and project picker are the first Studio slice. Flow editing and the remaining project editors are tracked separately in GitHub.
+
 Run `umb --help` or `umb <command> --help` for generated options. Config defaults to `umb.config.yaml`.
 
 | Command | Purpose |
