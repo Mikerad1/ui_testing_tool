@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, EventEmitter, HostListener, Input, OnChanges, Output, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
+import { FlowSharingComponent } from './flow-sharing';
 import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
@@ -10,7 +11,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DraftValidationSummaryComponent],
+  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -23,6 +24,8 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
           <button uiButton class="publish-button" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !snapshot()?.validation?.valid || snapshot()?.stale">Publish</button>
         </div>
       </header>
+
+      <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
 
       @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
       @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
@@ -303,6 +306,12 @@ export class WorkflowStudioComponent implements OnChanges {
     this.openFlow(file);
     if (run.step_id && file.doc.steps.some(step => step.id === run.step_id)) this.selectStep(run.step_id);
     this.notice.set(`Opened ${run.workflow_id}${run.step_id ? ` at step ${run.step_id}` : ''}. Runtime evidence and operator notes are not shown here.`);
+  }
+  async onBundleImported(event: { workflowId: string; layout?: Record<string, DiagramPoint> }): Promise<void> {
+    if(event.layout)writeLayout(this.projectId,event.workflowId,event.layout);
+    await this.load();
+    const imported=this.flows().find(item=>item.doc.id===event.workflowId);
+    if(imported){this.openFlow(imported);if(event.layout)this.points.set(event.layout);}
   }
   async reload(): Promise<void> { if (this.dirty() && !confirm('Discard your unsaved diagram changes and reload the project?')) return; await this.load(); }
   private mutate(update: (doc: WorkflowDoc) => void): void { const old = this.doc(); if (!old) return; const next = structuredClone(old); update(next); this.doc.set(next); this.dirty.set(true); this.reflowMissingPoints(next); }
