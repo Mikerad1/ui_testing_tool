@@ -9,6 +9,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z, ZodError } from 'zod';
+import { parseDocument } from 'yaml';
 import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
 import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
@@ -19,11 +20,13 @@ import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
-import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
+import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
+import { applyCoordinationRulesToYaml, DEFAULT_COORDINATION_PATH, readCoordinationConfig } from '../studio/coordination-config.js';
+import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstanceManifest } from '../studio/instance-config.js';
 import { buildFlowBundle, importFlowBundle, MAX_FLOW_BUNDLE_BYTES, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
-import { CoordinationConflictError, CoordinationManager, CoordinationRules } from '../security/coordination.js';
+import { CoordinationConflictError, CoordinationManager, CoordinationRules, validateCoordinationDocument } from '../security/coordination.js';
 import {
   DecisionSchema,
   McpQaCancelRequestSchema, McpQaCancelResponseSchema,
@@ -83,7 +86,7 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string};
 
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string};
 const STUDIO_SESSION_COOKIE='umb_studio_session';
@@ -558,7 +561,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(fetchSite&&fetchSite!=='same-origin'){reply(res,403,'Forbidden Origin');return false;}
           return true;
         };
-        const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name}))});
+        const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,instance_mode:Boolean(options.instanceManifestPath),projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name}))});
         const studioSession=()=>{const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;if(!session||session.expiresAt<Date.now()){if(cookie)studioSessions.delete(cookie);return undefined;}return session;};
         const selectedDraftManager=(session:StudioAuthSession)=>{
           const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
@@ -604,6 +607,107 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             studioJson(res,200,{runs:project.store.listBlockedWorkflowRuns(12)});return;
           }
+          if(req.method==='GET'&&requestPath==='/studio/api/coordination'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            const selectedProjectId=session.selectedProjectId,project=selectedProjectId?projectById.get(selectedProjectId):undefined;
+            if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            try{
+              const manager=selectedDraftManager(session),source=await manager.runtimeSource();
+              if(session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before viewing coordination rules.'});return;}
+              const snapshot=await readCoordinationConfig(project,source.config_text,source.source_revision);
+              if(session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before viewing coordination rules.'});return;}
+              const {file_content:_,...view}=snapshot;
+              studioJson(res,200,{...view,project_id:selectedProjectId,draft_blocking:source.draft_blocking});
+            }catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/coordination/apply'){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req,320*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Coordination settings are invalid or too large.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','rules_revision','rules'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||typeof body.rules_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.rules_revision)||!body.rules||typeof body.rules!=='object'||Array.isArray(body.rules)){
+              studioJson(res,400,{error:'invalid_request',message:'Coordination settings are invalid.'});return;
+            }
+            const selectedProjectId=session.selectedProjectId;
+            if(!selectedProjectId||body.project_id!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before applying coordination rules.'});return;}
+            const project=projectById.get(selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            const guard=()=>session.selectedProjectId===selectedProjectId;
+            try{
+              const manager=selectedDraftManager(session),source=await manager.runtimeSource();
+              if(source.source_revision!==body.source_revision)throw new StudioDraftError(409,'source_changed','Project files changed while coordination rules were being edited. Refresh before applying.');
+              if(source.draft_blocking)throw new StudioDraftError(409,'draft_exists','Save or discard the open Studio draft before applying coordination rules.');
+              const config=parseRuntimeConfig(source.config_text);
+              const snapshot=await readCoordinationConfig(project,source.config_text,source.source_revision);
+              if(snapshot.rules_revision!==body.rules_revision)throw new StudioDraftError(409,'coordination_changed','Coordination rules changed outside Studio. Refresh before applying.');
+              const rules=validateCoordinationDocument({...project,config},body.rules);
+              const edited=applyCoordinationRulesToYaml(snapshot.file_content,rules);
+              let enableConfigContent:string|undefined;
+              if(!snapshot.configured){
+                const document=parseDocument(source.config_text,{uniqueKeys:true,version:'1.2'});
+                if(document.errors.length)throw new Error('Project configuration YAML could not be parsed.');
+                document.setIn(['coordination','path'],DEFAULT_COORDINATION_PATH);
+                parseRuntimeConfig(document.toString());
+                enableConfigContent=document.toString();
+              }
+              const committed=await manager.applyCoordinationFile({
+                base_revision:source.source_revision,configured_path:snapshot.path,expected_content:snapshot.file_content,content:edited.content,
+                ...(enableConfigContent!==undefined?{enable_config_path:DEFAULT_COORDINATION_PATH,enable_config_content:enableConfigContent}:{}),guard,
+                validate:configText=>{validateCoordinationDocument({...project,config:parseRuntimeConfig(configText)},edited.rules);},
+              });
+              studioJson(res,200,{project_id:selectedProjectId,source_revision:committed.source_revision,rules_revision:committed.coordination_revision,applied:true,config_updated:committed.config_updated,apply_point:'process_restart',active_leases_unchanged:true,message:'Coordination YAML was saved for this project. Active leases were not reloaded or reset; restart UMB deliberately to load the new rules.'});
+            }catch(error){
+              if(error instanceof StudioDraftError){studioJson(res,error.status,error.toJSON());return;}
+              studioJson(res,error instanceof ZodError?422:400,{error:error instanceof ZodError?'validation_failed':'coordination_apply_failed',message:error instanceof ZodError?'Coordination settings reference an unknown or invalid project resource.':error instanceof Error?error.message:'Coordination settings were not applied.'});
+            }return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/instance-config'){
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            if(!session.selectedProjectId||!projectById.has(session.selectedProjectId)){studioJson(res,409,{error:'project_selection_required'});return;}
+            if(!options.instanceManifestPath){studioJson(res,404,{error:'not_instance_mode',message:'This UMB server was not started with --instance.'});return;}
+            try{
+              const selectedProjectId=session.selectedProjectId;
+              const snapshot=await readInstanceManifest(options.instanceManifestPath),expected=options.instanceProjectPaths??[];
+              if(session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before viewing shared settings.'});return;}
+              if(snapshot.manifest.projects.length>expected.length||snapshot.manifest.projects.some(item=>!expected.includes(item))){studioJson(res,409,{error:'instance_projects_changed',message:'The manifest includes an unregistered project path. Restart UMB from a reviewed manifest before editing shared settings.'});return;}
+              const manifestRoot=path.dirname(path.resolve(options.instanceManifestPath));
+              const availableProjects=expected.map((file,index)=>{
+                const absolute=path.resolve(manifestRoot,file);
+                const project=projects.find(item=>item.configPath&&path.resolve(item.configPath)===absolute)??projects[index];
+                return {project_id:project?.config.project.id??'',name:project?.config.project.name??'Unknown project',selected:snapshot.manifest.projects.includes(file)};
+              });
+              if(availableProjects.some(item=>!item.project_id)){studioJson(res,409,{error:'instance_projects_changed',message:'The registered project list does not match this running instance. Restart UMB from a reviewed manifest before editing shared settings.'});return;}
+              studioJson(res,200,{source_revision:snapshot.source_revision,manifest:{server:snapshot.manifest.server,max_browser_contexts:snapshot.manifest.max_browser_contexts},available_projects:availableProjects,active_sessions:sessions.size,active_browser_contexts:activeBrowserContexts,listener_effective:{host:config.server.host,port:config.server.port,auth_mode:config.server.auth.mode,token_env:config.server.auth.token_env}});
+            }catch(error){studioJson(res,409,{error:'manifest_unavailable',message:error instanceof Error?error.message:'Could not read the local instance manifest.'});}return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/instance-config/apply'){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req,64*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Shared instance settings are invalid or too large.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['source_revision','changes','project_ids','confirm_security_changes','confirm_scope_changes'].includes(key))||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)||Object.hasOwn(body.changes,'projects')||(body.project_ids!==undefined&&(!Array.isArray(body.project_ids)||body.project_ids.some((id:any)=>typeof id!=='string')))||(body.confirm_security_changes!==undefined&&typeof body.confirm_security_changes!=='boolean')||(body.confirm_scope_changes!==undefined&&typeof body.confirm_scope_changes!=='boolean')){
+              studioJson(res,400,{error:'invalid_request',message:'Shared instance settings are invalid.'});return;
+            }
+            if(!options.instanceManifestPath){studioJson(res,404,{error:'not_instance_mode',message:'This UMB server was not started with --instance.'});return;}
+            const selectedProjectId=session.selectedProjectId;if(!selectedProjectId||!projectById.has(selectedProjectId)){studioJson(res,409,{error:'project_selection_required'});return;}
+            const guard=()=>session.selectedProjectId===selectedProjectId;
+            try{
+              const before=await readInstanceManifest(options.instanceManifestPath),expected=options.instanceProjectPaths??[];
+              if(before.source_revision!==body.source_revision){studioJson(res,409,{error:'source_changed',message:'The shared instance manifest changed. Refresh before applying.'});return;}
+              if(before.manifest.projects.length>expected.length||before.manifest.projects.some(item=>!expected.includes(item))){studioJson(res,409,{error:'instance_projects_changed',message:'The manifest includes an unregistered project path. Restart UMB from a reviewed manifest before editing shared settings.'});return;}
+              const manifestRoot=path.dirname(path.resolve(options.instanceManifestPath));
+              const pathByProjectId=new Map(expected.map((file,index)=>{
+                const absolute=path.resolve(manifestRoot,file);
+                const project=projects.find(item=>item.configPath&&path.resolve(item.configPath)===absolute)??projects[index];
+                return [project?.config.project.id??'',file] as const;
+              }).filter(([id])=>Boolean(id)));
+              const projectIds=body.project_ids as string[]|undefined;
+              if(projectIds&&(!projectIds.length||new Set(projectIds).size!==projectIds.length||projectIds.some(id=>!pathByProjectId.has(id)))){studioJson(res,400,{error:'invalid_project_scope',message:'Choose one or more projects already registered with this running instance.'});return;}
+              const changes={...(body.changes as Record<string,unknown>),...(projectIds?{projects:projectIds.map(id=>pathByProjectId.get(id)!)}:{})};
+              const edited=applyInstanceManifestEditsToYaml(before.text,changes,expected);
+              if(projectIds&&JSON.stringify([...before.manifest.projects].sort())!==JSON.stringify([...edited.manifest.projects].sort())&&body.confirm_scope_changes!==true){studioJson(res,409,{error:'project_scope_confirmation_required',message:'Changing instance project access affects which workspaces the shared MCP listener exposes after restart. Review the selection and explicitly confirm.'});return;}
+              if(before.manifest.server.auth.mode!=='none'&&edited.manifest.server.auth.mode==='none'&&body.confirm_security_changes!==true){studioJson(res,409,{error:'security_confirmation_required',message:'Disabling MCP authentication weakens access control. Review the shared impact and explicitly confirm before saving.'});return;}
+              const saved=await publishInstanceManifest({filename:options.instanceManifestPath,source_revision:body.source_revision,content:edited.content,expectedProjectPaths:expected,guard});
+              studioJson(res,200,{source_revision:saved.source_revision,applied:true,apply_point:'listener_restart',active_sessions_unchanged:true,message:'Shared settings were saved. The running listener, browser capacity, sessions, and leases were not changed; restart UMB deliberately to apply them.'});
+            }catch(error){studioJson(res,400,{error:'manifest_apply_failed',message:error instanceof Error?error.message:'Shared instance settings were not applied.'});}return;
+          }
           if(req.method==='GET'&&requestPath==='/studio/api/runtime-config'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
             const selectedProjectId=session.selectedProjectId,project=selectedProjectId?projectById.get(selectedProjectId):undefined;
@@ -613,14 +717,16 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before viewing settings.'});return;}
               const configured=parseRuntimeConfig(source.config_text);
               const settings=runtimeSettingInventory(project.config,configured).map(item=>multiProject&&item.path.startsWith('server.')?{...item,editable:false}:item);
-              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings});
+              // The typed QA form only receives authored configuration. Env references are
+              // variable names; process.env and provider APIs are never consulted here.
+              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings,qa:configured.qa??null});
             }catch(error){sendDraftError(error);}return;
           }
           if(req.method==='POST'&&requestPath==='/studio/api/runtime-config/apply'){
             if(!requireSameOriginWrite())return;
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
             let body:any;try{body=await readJsonBody(req,64*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Configuration update is invalid or too large.'});return;}
-            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','changes','clear_paths','confirm_security_changes'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)||(body.clear_paths!==undefined&&(!Array.isArray(body.clear_paths)||!body.clear_paths.every((item:any)=>typeof item==='string')))||(body.confirm_security_changes!==undefined&&typeof body.confirm_security_changes!=='boolean')){
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','changes','clear_paths','confirm_security_changes','confirm_qa_impact'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)||(body.clear_paths!==undefined&&(!Array.isArray(body.clear_paths)||!body.clear_paths.every((item:any)=>typeof item==='string')))||(body.confirm_security_changes!==undefined&&typeof body.confirm_security_changes!=='boolean')||(body.confirm_qa_impact!==undefined&&typeof body.confirm_qa_impact!=='boolean')){
               studioJson(res,400,{error:'invalid_request',message:'Configuration update is invalid.'});return;
             }
             const selectedProjectId=session.selectedProjectId;
@@ -637,6 +743,9 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 studioJson(res,status,{error:status===422?'validation_failed':'invalid_request',message:status===422?'Configuration is invalid and was not applied.':'Only supported live settings can be changed here.'});return;
               }
               const configured=parseRuntimeConfig(source.config_text);
+              if(Object.hasOwn(body.changes as object,'qa')&&(broadensQaAccess(project.config.qa,candidate.qa)||broadensQaAccess(configured.qa,candidate.qa))&&body.confirm_qa_impact!==true){
+                studioJson(res,409,{error:'qa_scope_confirmation_required',message:'This edit adds or changes an external QA source, destination, model data policy, Xray integration, or execution environment. Review the scope and confirm before saving.'});return;
+              }
               const securitySensitivePaths=new Set(['security.high_risk','server.auth.mode','browser.ignore_https_errors','browser.allowed_origins','project.base_url']);
               const explicitlyChangingSecurity=Object.keys(body.changes as object).some(key=>securitySensitivePaths.has(key))||(body.clear_paths as string[]|undefined)?.includes('security');
               if(explicitlyChangingSecurity&&weakensRuntimeSecurity(configured,candidate)&&body.confirm_security_changes!==true){

@@ -4,6 +4,9 @@ import { Button } from '@ui-sdk/angular/button';
 import { FlowSharingComponent } from './flow-sharing';
 import { KnowledgeStudioComponent } from './knowledge-studio';
 import { RuntimeConfigurationComponent } from './runtime-configuration';
+import { QaConfigurationComponent } from './qa-configuration';
+import { CoordinationConfigurationComponent } from './coordination-configuration';
+import { InstanceConfigurationComponent } from './instance-configuration';
 import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
@@ -13,7 +16,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent],
+  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, InstanceConfigurationComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -29,6 +32,8 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 
       <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
       <details class="runtime-drawer"><summary>Runtime configuration <span>Effective values · pending apply points</span></summary><umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration></details>
+      <details class="runtime-drawer"><summary>QA &amp; coordination <span>Project-scoped providers · resource rules</span></summary><umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration><umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration></details>
+      @if (instanceMode) { <details class="runtime-drawer"><summary>Shared instance manifest <span>Listener · browser capacity · project access</span></summary><umb-instance-configuration [disabled]="dirty()"></umb-instance-configuration></details> }
       <details class="knowledge-drawer"><summary>Project knowledge <span>Applications · roles · screens · navigation rules</span></summary><umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio></details>
 
       @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
@@ -116,6 +121,8 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
                   <div class="settings-block"><h3>Run context</h3>
                     <label>Start screen ID<input type="text" [value]="current.start_screen ?? ''" (input)="setOptionalWorkflowField('start_screen', inputValue($event))" placeholder="Optional screen ID"></label>
                     <label>End screen ID<input type="text" [value]="current.end_screen ?? ''" (input)="setOptionalWorkflowField('end_screen', inputValue($event))" placeholder="Optional screen ID"></label>
+                    @if (current.control_flow) { <label>First step<select [value]="current.control_flow.start" (change)="setControlFlowStart(inputValue($event))">@for(step of current.steps; track step.id){<option [value]="step.id">{{step.label || step.id}}</option>}</select><small>Explicit graph start. Every branch must remain reachable.</small></label> }
+                    @else { <p class="quiet-help">Sequential flows start at the first listed step. Add a decision/explicit branch to enable a graph start selector.</p> }
                     <label>Required role ID<input type="text" [value]="current.requires?.role ?? ''" (input)="setRequirement('role', inputValue($event))" placeholder="Optional role ID"></label>
                     <label>Allowed environments<input type="text" [value]="(current.requires?.environment ?? []).join(', ')" (input)="setEnvironments(inputValue($event))" placeholder="local, staging"><small>Comma-separated. Leave blank to allow any environment.</small></label>
                     <h3>Environment variable names</h3>
@@ -248,6 +255,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 export class WorkflowStudioComponent implements OnChanges {
   @Input() projectId = '';
   @Input() projectName = 'Workspace';
+  @Input() instanceMode = false;
   @Output() switchProject = new EventEmitter<void>();
   readonly snapshot = signal<StudioDraftSnapshot | null>(null);
   readonly validation = signal<StudioValidation | null>(null);
@@ -336,6 +344,7 @@ export class WorkflowStudioComponent implements OnChanges {
   }
   setWorkflowField(key: string, value: string): void { this.mutate(doc => { (doc as any)[key] = value; }); }
   setOptionalWorkflowField(key: string, value: string): void { this.mutate(doc => { if (value.trim()) doc[key] = value.trim(); else delete doc[key]; }); }
+  setControlFlowStart(value: string): void { this.mutate(doc => { if (!value.trim()) return; doc.control_flow ??= { start: value.trim() }; doc.control_flow.start = value.trim(); }); }
   setOptionalNumberField(id: string, key: string, value: string): void { this.mutate(doc => { const step = doc.steps.find(item => item.id === id); if (!step) return; if (value === '') delete step[key]; else step[key] = Number(value); }); }
   setRequirement(key: 'role', value: string): void { this.mutate(doc => { doc.requires ??= {}; if (value.trim()) doc.requires[key] = value.trim(); else delete doc.requires[key]; if (!doc.requires.role && !doc.requires.environment?.length) delete doc.requires; }); }
   setEnvironments(value: string): void { this.mutate(doc => { const environment = value.split(',').map(item => item.trim()).filter(Boolean); doc.requires ??= {}; if (environment.length) doc.requires.environment = environment; else delete doc.requires.environment; if (!doc.requires.role && !doc.requires.environment?.length) delete doc.requires; }); }

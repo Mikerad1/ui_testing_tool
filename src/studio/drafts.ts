@@ -394,6 +394,90 @@ export class StudioDraftManager {
     });
   }
 
+  /** Serialize coordination-file edits with this project's drafts and config publications. */
+  async applyCoordinationFile(input: {
+    base_revision: string;
+    configured_path: string;
+    expected_content: string | null;
+    content: string;
+    enable_config_path?: string;
+    enable_config_content?: string;
+    guard: () => boolean;
+    validate: (config_text: string) => Promise<void> | void;
+  }) {
+    return this.serial(async () => {
+      const source = await this.source(), draft = await this.saved();
+      if (source.revision !== input.base_revision) throw new StudioDraftError(409, 'source_changed', 'Project YAML changed while coordination rules were being edited. Refresh before applying.');
+      if (draft?.base_revision !== undefined) throw new StudioDraftError(409, 'draft_exists', 'Save or discard the open Studio draft before applying coordination rules.');
+      if (!input.guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed. Refresh Studio before applying coordination rules.');
+      const configFile = source.files.get('config');
+      if (!configFile) throw new StudioDraftError(409, 'missing_config', 'Project config is not available.');
+      const coordinationTarget = await assertNoSymlinkPath(this.projectRoot, path.resolve(this.projectRoot, input.configured_path), true);
+      let previousCoordination: string | null = null, coordinationMode = 0o600;
+      try {
+        const info = await lstat(coordinationTarget);
+        if (!info.isFile() || info.isSymbolicLink()) throw new StudioDraftError(409, 'unsafe_source', 'Coordination YAML must be a regular project-local file.');
+        if (info.size > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', 'Coordination YAML exceeds the Studio draft limit.');
+        previousCoordination = await readFile(coordinationTarget, 'utf8'); coordinationMode = info.mode & 0o777;
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      if (previousCoordination !== input.expected_content) throw new StudioDraftError(409, 'coordination_changed', 'Coordination rules changed outside Studio. Refresh before applying.');
+      if (Buffer.byteLength(input.content, 'utf8') > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', 'Coordination YAML exceeds the Studio draft limit.');
+      await input.validate(configFile.content);
+      let configContent: string | undefined;
+      if (input.enable_config_path !== undefined || input.enable_config_content !== undefined) {
+        if (typeof input.enable_config_path !== 'string' || !input.enable_config_content) throw new StudioDraftError(400, 'invalid_request', 'Enabling the coordination path requires a validated project config.');
+        configContent = input.enable_config_content;
+        const candidate = new Map(source.files);
+        candidate.set('config', { ...configFile, content: configContent });
+        const validation = await this.validate(candidate, source.files);
+        if (!validation.valid) throw new StudioDraftError(422, 'validation_failed', 'Coordination path is not safe in the project config.', validation.diagnostics);
+        if (await assertNoSymlinkPath(this.projectRoot, path.resolve(this.projectRoot, input.enable_config_path), true) !== coordinationTarget) throw new StudioDraftError(400, 'invalid_request', 'The configured coordination path must match the project-local file being saved.');
+      }
+      const transactionId = randomUUID();
+      const coordinationTemp = coordinationTarget + '.' + transactionId + '.tmp';
+      const configTemp = configFile.absolute + '.' + transactionId + '.tmp';
+      const coordinationRestore = coordinationTarget + '.' + transactionId + '.restore';
+      let coordinationCommitted = false, configCommitted = false;
+      try {
+        await mkdir(path.dirname(coordinationTarget), { recursive: true, mode: 0o755 });
+        await assertNoSymlinkPath(this.projectRoot, coordinationTarget, true);
+        await writeFile(coordinationTemp, input.content, { flag: 'wx', mode: coordinationMode });
+        await chmod(coordinationTemp, coordinationMode);
+        if (configContent !== undefined) {
+          await writeFile(configTemp, configContent, { flag: 'wx', mode: configFile.mode });
+          await chmod(configTemp, configFile.mode);
+        }
+        const latestSource = await this.source(false);
+        const latestFile = await lstat(coordinationTarget).catch(error => (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : Promise.reject(error));
+        const latestContent = latestFile?.isFile() ? await readFile(coordinationTarget, 'utf8') : null;
+        if (latestSource.revision !== source.revision || latestContent !== input.expected_content) throw new StudioDraftError(409, 'source_changed', 'Project or coordination files changed while publishing. Nothing was applied.', { source_revision: latestSource.revision });
+        if (!input.guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while coordination settings were being prepared.');
+        await rename(coordinationTemp, coordinationTarget); coordinationCommitted = true;
+        if (configContent !== undefined) {
+          if (!input.guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed before the coordination path could be saved.');
+          if (await readFile(configFile.absolute, 'utf8') !== configFile.content) throw new StudioDraftError(409, 'source_changed', 'Project config changed outside Studio while coordination rules were being published.');
+          await rename(configTemp, configFile.absolute); configCommitted = true;
+        }
+        const updatedFiles = new Map(source.files);
+        if (configContent !== undefined) updatedFiles.set('config', { ...configFile, content: configContent });
+        return { source_revision: sourceRevision(updatedFiles), coordination_revision: createHash('sha256').update(input.configured_path + '\0' + input.content).digest('hex'), config_updated: configContent !== undefined };
+      } catch (error) {
+        if (coordinationCommitted && !configCommitted) {
+          try {
+            if (previousCoordination === null) await rm(coordinationTarget, { force: true });
+            else { await writeFile(coordinationRestore, previousCoordination, { flag: 'wx', mode: coordinationMode }); await chmod(coordinationRestore, coordinationMode); await rename(coordinationRestore, coordinationTarget); }
+          } catch { throw new StudioDraftError(500, 'coordination_rollback_failed', 'Coordination publishing failed and automatic rollback could not complete. Stop UMB and restore the project files from backup before restarting.'); }
+        }
+        if (error instanceof StudioDraftError) throw error;
+        throw new StudioDraftError(500, 'coordination_apply_failed', 'Coordination settings were not applied.');
+      } finally {
+        await rm(coordinationTemp, { force: true }).catch(() => {});
+        await rm(configTemp, { force: true }).catch(() => {});
+        await rm(coordinationRestore, { force: true }).catch(() => {});
+      }
+    });
+  }
+
   /** Recover before CLI startup loads/reconciles a possibly interrupted multi-file publish. */
   recoverBeforeStartup(): Promise<boolean> { return this.serial(() => this.recoverInterrupted()); }
 
