@@ -8,6 +8,8 @@ import path from 'node:path';
 import { serve } from '../src/mcp/server.js';
 import type { Config } from '../src/config/config.js';
 import { chromium } from 'playwright';
+import { parse } from 'yaml';
+import { parseWorkflowDocument } from '../src/workflow/contract.js';
 
 const freePort=async()=>{const server=createServer();server.listen(0,'127.0.0.1');await once(server,'listening');const port=(server.address() as {port:number}).port;await new Promise<void>(resolve=>server.close(()=>resolve()));return port;};
 
@@ -81,6 +83,22 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await page.getByLabel('Continue to').inputValue(),'use-existing-invoice','adding from a decision inserts the action into the selected true branch');
         await page.getByRole('button',{name:'Save draft'}).click();
         await page.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
+        const draft = await page.evaluate(async () => {
+          const response = await fetch('/studio/api/draft');
+          if (!response.ok) throw new Error(`Could not read saved workflow draft: ${response.status}`);
+          return await response.json() as {files: Array<{path: string; content: string; is_draft: boolean}>};
+        });
+        const savedPayment = draft.files.find(file => file.path === 'knowledge/workflows/record-payment.yaml');
+        assert.equal(savedPayment?.is_draft, true, 'the branch edit is saved in the draft, not published');
+        const savedSteps = parseWorkflowDocument(parse(savedPayment!.content)).steps;
+        const decision = savedSteps.find(step => step.id === 'invoice-choice');
+        assert.equal(decision?.action, 'decision');
+        assert.equal(decision.on_true, 'step_1');
+        assert.equal(decision.on_false, 'create-invoice');
+        assert.equal(savedSteps.find(step => step.id === 'step_1')?.next, 'use-existing-invoice');
+        await page.locator('.node-card[aria-label*="invoice-choice"]').click();
+        assert.equal(await page.getByLabel('Yes, go to').inputValue(), 'step_1');
+        assert.equal(await page.getByLabel('No, go to').inputValue(), 'create-invoice');
         await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
         const browserCredentials=await page.evaluate(()=>({cookie:document.cookie,localStorage:Object.keys(localStorage),sessionStorage:sessionStorage.length,url:location.href}));
         assert.equal(browserCredentials.cookie,'','Studio session credentials remain HttpOnly');
