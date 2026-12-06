@@ -9,12 +9,14 @@ export type StudioDraftSnapshot = {
   draft_revision: string | null;
   stale: boolean;
   files: Array<{ path: string; content: string; is_draft: boolean }>;
+  /** Original project paths distinguish removal of a newly drafted file from deletion of source. */
+  source_paths: string[];
   deletions: string[];
   validation: StudioValidation;
   config_apply: 'restart_required' | 'unchanged';
   knowledge_apply: 'pending_publish' | 'unchanged';
 };
-export type StudioDraftStatus = Omit<StudioDraftSnapshot, 'files' | 'deletions'>;
+export type StudioDraftStatus = Omit<StudioDraftSnapshot, 'files' | 'deletions' | 'source_paths'>;
 export type StudioWorkflowRun = { run_id: string; status: 'running' | 'failed' | 'interrupted'; workflow_id: string | null; step_id?: string; action?: string; error_code?: string; pinned_revision?: string };
 
 @Injectable({ providedIn: 'root' })
@@ -38,8 +40,8 @@ export class StudioDraftApi {
     return Array.isArray(result.runs) ? result.runs.slice(0, 12) : [];
   }
 
-  async save(input: { base_revision: string; draft_revision: string | null; changes: Array<{ path: string; content: string | null }> }): Promise<StudioDraftSaveResult> {
-    return this.write<StudioDraftSaveResult>('/studio/api/draft', input);
+  async save(input: { base_revision: string; draft_revision: string | null; changes: Array<{ path: string; content: string | null }> }, projectId?: string): Promise<StudioDraftSaveResult> {
+    return this.write<StudioDraftSaveResult>('/studio/api/draft', { ...input, ...(projectId ? { project_id: projectId } : {}) });
   }
 
   async validate(draftRevision: string): Promise<StudioValidation> {
@@ -47,8 +49,8 @@ export class StudioDraftApi {
     return { valid: result.valid, diagnostics: result.diagnostics, effects: result.effects, document_count: result.document_count, knowledge_scope: result.knowledge_scope };
   }
 
-  async publish(baseRevision: string, draftRevision: string): Promise<StudioDraftPublishResult> {
-    return this.write<StudioDraftPublishResult>('/studio/api/draft/publish', { base_revision: baseRevision, draft_revision: draftRevision });
+  async publish(baseRevision: string, draftRevision: string, projectId?: string): Promise<StudioDraftPublishResult> {
+    return this.write<StudioDraftPublishResult>('/studio/api/draft/publish', { base_revision: baseRevision, draft_revision: draftRevision, ...(projectId ? { project_id: projectId } : {}) });
   }
 
   async discard(): Promise<{ discarded: true }> { return this.write<{ discarded: true }>('/studio/api/draft/discard', {}); }

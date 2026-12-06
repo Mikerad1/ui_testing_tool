@@ -647,14 +647,18 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
             let body:unknown;try{body=await readJsonBody(req,MAX_STUDIO_DRAFT_BODY);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request'});return;}
             try{
+              const requestedProject=body&&typeof body==='object'&&!Array.isArray(body)?(body as Record<string,unknown>).project_id:undefined;
+              const selectedProjectId=session.selectedProjectId;
+              if(requestedProject!==undefined&&(typeof requestedProject!=='string'||requestedProject!==selectedProjectId))throw new StudioDraftError(409,'project_changed','The selected project changed. Reload Studio before saving this draft.');
+              const projectStillSelected=()=>session.selectedProjectId===selectedProjectId&&(requestedProject===undefined||requestedProject===selectedProjectId);
               const manager=selectedDraftManager(session);
-              if(requestPath==='/studio/api/draft')studioJson(res,200,await manager.save(body));
+              if(requestPath==='/studio/api/draft')studioJson(res,200,await manager.save(body,projectStillSelected));
               else if(requestPath==='/studio/api/draft/validate'){
                 if(!body||typeof body!=='object'||Array.isArray(body))throw new StudioDraftError(400,'invalid_request','Validation request is invalid.');
                 const value=body as Record<string,unknown>;
                 if(Object.keys(value).some(key=>key!=='draft_revision'))throw new StudioDraftError(400,'invalid_request','Validation request contains unsupported fields.');
                 studioJson(res,200,await manager.validateDraft(value.draft_revision));
-              }else if(requestPath==='/studio/api/draft/publish')studioJson(res,200,await manager.publish(body));
+              }else if(requestPath==='/studio/api/draft/publish')studioJson(res,200,await manager.publish(body,projectStillSelected));
               else{
                 if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body as object).length)throw new StudioDraftError(400,'invalid_request','Discard request is invalid.');
                 studioJson(res,200,await manager.discard());

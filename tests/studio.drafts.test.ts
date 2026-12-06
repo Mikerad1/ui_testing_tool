@@ -52,6 +52,22 @@ const freePort = async () => {
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 
+test('project-selection guards abort draft saves and publishes without touching source files', async () => {
+  const f = await fixture();
+  try {
+    const before = await f.manager.get();
+    const proposed = `${appYaml}# selected project\n`;
+    const saveInput = { base_revision: before.source_revision, draft_revision: null, changes: [{ path: 'knowledge/app.yaml', content: proposed }], project_id: 'demo' };
+    await assert.rejects(() => f.manager.save(saveInput, () => false), (error: unknown) => error instanceof StudioDraftError && error.code === 'project_changed');
+    assert.equal((await f.manager.get()).draft_revision, null, 'a project switch during a save must not create a draft in the wrong workspace');
+
+    const draft = await f.manager.save(saveInput, () => true);
+    await assert.rejects(() => f.manager.publish({ base_revision: before.source_revision, draft_revision: draft.draft_revision, project_id: 'demo' }, () => false), (error: unknown) => error instanceof StudioDraftError && error.code === 'project_changed');
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'app.yaml'), 'utf8'), appYaml, 'a selection change blocks publication before the source YAML is touched');
+    assert.equal((await f.manager.get()).draft_revision, draft.draft_revision, 'the draft remains available to its project after a blocked publish');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
 test('validation is strict, reports safe relative file/field locations, and never echoes YAML values', async () => {
   const f = await fixture();
   try {
