@@ -342,6 +342,9 @@ The root `npm run build` and `npm run typecheck` remain Node/UMB-only for existi
 
 Use the Studio sidebar (or **Navigate** on smaller windows) to switch between Flows, Recording, Import / export, Screen discovery, Project knowledge, Runtime config, QA policy, and Coordination. Switching pages keeps unsaved edits in the open workspace. Select **Shared instance** for instance-wide settings when running in instance mode.
 
+In **Flows**, select a workflow and choose **Delete workflow**. A draft-only workflow is removed from the draft. A published workflow stays available until you confirm **Publish with deletions**. Use **Undo deletion** to restore the published copy before publishing. Remove any surviving subflow references or Coordination workflow rules before deletion.
+
+
 In **Coordination → Active leases**, see each resource or scope, the holding MCP client, and its idle timeout. Open **End lease** and confirm the exact row to release it without restarting UMB. In-flight browser actions must finish first. Ending a lease does not cancel the agent run, but blocks its implicit browser lease until the agent explicitly acquires a new one. Coordination rule edits below this list are still restart-only.
 
 

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ZodError } from 'zod';
+import { parse } from 'yaml';
+import { parseCoordinationRules } from '../security/coordination.js';
 import { parseConfigYaml } from '../config/config.js';
 import { KnowledgeContentValidationError, validateKnowledgeContents } from '../knowledge/reconcile.js';
 
@@ -26,6 +28,17 @@ export class StudioRecoveryRestartError extends Error {
 }
 
 function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
+function workflowIdentity(content: string): { id: string; name: string } | undefined {
+  try {
+    const doc: unknown = parse(content, { uniqueKeys: true, maxAliasCount: 25 });
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
+    const row = doc as Record<string, unknown>;
+    if (row.kind === 'workflow' && typeof row.id === 'string' && typeof row.name === 'string') {
+      return { id: row.id, name: row.name };
+    }
+  } catch { /* Non-workflow or invalid content is not a deletion target. */ }
+}
+
 function sourceRevision(files: SourceFiles): string {
   return digest([...files].sort(([a], [b]) => a.localeCompare(b)).map(([logical, value]) => [logical, digest(value.content), value.mode]));
 }
@@ -111,6 +124,7 @@ export class StudioDraftManager {
     configPath: string;
     knowledgeRoot: string;
     activateKnowledge?: () => Promise<void>;
+    activeCoordinationWorkflows?: () => ReadonlySet<string>;
   }) {
     this.projectRoot = path.resolve(options.projectRoot);
   }
@@ -188,6 +202,28 @@ export class StudioDraftManager {
       else {
         try {
           const parsed = parseConfigYaml(config.content);
+          const deletedWorkflows = baseline ? [...baseline].flatMap(([key, previous]) => {
+            if (!key.startsWith('knowledge/') || files.has(key)) return [];
+            const workflow = workflowIdentity(previous.content);
+            return workflow ? [workflow.id] : [];
+          }) : [];
+          if (deletedWorkflows.length) {
+            const active = this.options.activeCoordinationWorkflows?.();
+            if (deletedWorkflows.some(id => active?.has(id))) {
+              diagnostics.push({ path: 'config.coordination', code: 'active_workflow_reference', message: 'Remove the workflow from active Coordination rules and restart UMB before deleting it.' });
+            }
+            if (parsed.coordination) {
+              try {
+                const file = await assertNoSymlinkPath(this.projectRoot, parsed.coordination.path, false);
+                const info = await lstat(file);
+                if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new Error('invalid coordination file');
+                const rules = parseCoordinationRules(parse(await readFile(file, 'utf8'), { uniqueKeys: true, maxAliasCount: 25 }));
+                if (deletedWorkflows.some(id => Object.hasOwn(rules.workflows, id))) {
+                  diagnostics.push({ path: 'config.coordination', code: 'workflow_reference', message: 'Remove the workflow from the project’s Coordination rules before deleting it.' });
+                }
+              } catch { diagnostics.push({ path: 'config.coordination', code: 'coordination_unavailable', message: 'Coordination rules could not be checked for workflow references.' }); }
+            }
+          }
           const pathFields: Array<{ key: string; value: string; kind: 'file' | 'directory' }> = [
             { key: 'knowledge.path', value: parsed.knowledge.path, kind: 'directory' },
             { key: 'memory.database', value: parsed.memory.database, kind: 'file' },
@@ -504,6 +540,11 @@ export class StudioDraftManager {
           path: pathname, content: file.content, is_draft: changes.some(change => change.path === pathname),
         })),
         deletions: changes.filter(change => change.content === null).map(change => change.path),
+        workflow_deletions: changes.flatMap(change => {
+          const original = change.content === null ? source.files.get(change.path) : undefined;
+          const workflow = original ? workflowIdentity(original.content) : undefined;
+          return workflow ? [{ path: change.path, ...workflow }] : [];
+        }),
         validation: await this.validate(files, source.files, changes.some(change => change.path.startsWith('knowledge/'))),
         config_apply: changes.some(change => change.path === 'config') ? 'restart_required' : 'unchanged',
         knowledge_apply: changes.some(change => change.path.startsWith('knowledge/')) ? 'pending_publish' : 'unchanged',
@@ -564,6 +605,45 @@ export class StudioDraftManager {
       await this.persist(draft);
       const candidate = this.merged(source.files, draft?.changes ?? []);
       return { source_revision: source.revision, draft_revision: this.draftRevision(draft), stale: false, changes: draft?.changes.length ?? 0, validation: await this.validate(candidate, source.files, (draft?.changes ?? []).some(change => change.path.startsWith('knowledge/'))) };
+    });
+  }
+
+  /** Stage a specific workflow's deletion, or restore its published copy before publish. */
+  async changeWorkflowDeletion(input: { action: 'delete' | 'restore'; path: string; workflow_id: string; base_revision: string; draft_revision: string | null }, guard: () => boolean) {
+    return this.serial(async () => {
+      const source = await this.source(), prior = await this.saved();
+      if (source.revision !== input.base_revision || (prior && prior.base_revision !== source.revision)) {
+        throw new StudioDraftError(409, 'source_changed', 'Project files changed. Reload Studio before changing this workflow.');
+      }
+      if (this.draftRevision(prior) !== input.draft_revision) throw new StudioDraftError(409, 'draft_changed', 'This draft changed in another window. Reload Studio before trying again.');
+      const pathname = logicalPath(input.path);
+      if (!pathname.startsWith('knowledge/')) throw new StudioDraftError(400, 'invalid_path', 'Choose a project workflow.');
+      const changes = new Map((prior?.changes ?? []).map(change => [change.path, change.content]));
+      const published = source.files.get(pathname);
+      const effective = changes.has(pathname) ? changes.get(pathname) : published?.content;
+      const target = input.action === 'restore' ? (changes.get(pathname) === null ? published?.content : undefined) : effective;
+      if (!target || workflowIdentity(target)?.id !== input.workflow_id) {
+        throw new StudioDraftError(409, 'workflow_changed', 'That workflow is no longer available in the requested state. Reload Studio.');
+      }
+      if (input.action === 'delete' && published && workflowIdentity(published.content)?.id !== input.workflow_id) {
+        throw new StudioDraftError(409, 'workflow_changed', 'This draft replaces a different published record. Restore or publish that edit before deleting the workflow.');
+      }
+      if (input.action === 'delete' && published) changes.set(pathname, null);
+      else changes.delete(pathname);
+      const next = [...changes].map(([path, content]) => ({ path, content })).sort((a, b) => a.path.localeCompare(b.path));
+      const validation = await this.validate(this.merged(source.files, next), source.files, true);
+      if (input.action === 'delete' && !validation.valid) {
+        const issue = validation.diagnostics[0];
+        throw new StudioDraftError(422, 'workflow_deletion_invalid', issue?.path === 'config.coordination'
+          ? issue.message
+          : `This deletion would leave invalid project YAML. Remove any references to this workflow and resolve diagnostics in ${issue?.path ?? 'Project YAML'} first.`, validation.diagnostics);
+      }
+      if (!guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed. No workflow was modified.');
+      // Recheck the source after validating so a concurrent external edit cannot stage a stale deletion.
+      if ((await this.source()).revision !== source.revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed while checking the deletion. Reload Studio.');
+      if (!guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed. No workflow was modified.');
+      await this.persist(next.length ? { schema_version: DRAFT_SCHEMA, base_revision: source.revision, changes: next } : null);
+      return { staged: input.action === 'delete' && Boolean(published), restored: input.action === 'restore' };
     });
   }
 

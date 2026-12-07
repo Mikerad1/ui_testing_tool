@@ -12,11 +12,12 @@ export type StudioDraftSnapshot = {
   /** Original project paths distinguish removal of a newly drafted file from deletion of source. */
   source_paths: string[];
   deletions: string[];
+  workflow_deletions?: Array<{ path: string; id: string; name: string }>;
   validation: StudioValidation;
   config_apply: 'restart_required' | 'unchanged';
   knowledge_apply: 'pending_publish' | 'unchanged';
 };
-export type StudioDraftStatus = Omit<StudioDraftSnapshot, 'files' | 'deletions' | 'source_paths'>;
+export type StudioDraftStatus = Omit<StudioDraftSnapshot, 'files' | 'deletions' | 'workflow_deletions' | 'source_paths'>;
 export type StudioWorkflowRun = { run_id: string; status: 'running' | 'failed' | 'interrupted'; workflow_id: string | null; step_id?: string; action?: string; error_code?: string; pinned_revision?: string };
 
 @Injectable({ providedIn: 'root' })
@@ -42,6 +43,10 @@ export class StudioDraftApi {
 
   async save(input: { base_revision: string; draft_revision: string | null; changes: Array<{ path: string; content: string | null }> }, projectId?: string): Promise<StudioDraftSaveResult> {
     return this.write<StudioDraftSaveResult>('/studio/api/draft', { ...input, ...(projectId ? { project_id: projectId } : {}) });
+  }
+
+  async changeWorkflowDeletion(input: { action: 'delete' | 'restore'; path: string; workflow_id: string; base_revision: string; draft_revision: string | null; project_id: string }) {
+    return this.write<{ staged: boolean; restored: boolean }>('/studio/api/draft/workflow-deletion', input);
   }
 
   async validate(draftRevision: string): Promise<StudioValidation> {

@@ -160,6 +160,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     if(!project.configPath)continue;
     studioDraftManagers.set(project.config.project.id,new StudioDraftManager({
       projectRoot:project.projectRoot,configPath:project.configPath,knowledgeRoot:project.knowledgeRoot,
+      activeCoordinationWorkflows:()=>new Set(Object.keys(coordination.rules(project.config.project.id)?.config.workflows??{})),
       ...(project.learningWriter?{activateKnowledge:async()=>{await reconcile(project.knowledgeRoot,project.store,project.learningWriter!);}}:{}),
     }));
   }
@@ -1123,6 +1124,17 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               const saved=await manager.save({base_revision:body.base_revision,draft_revision:body.draft_revision,changes},()=>body.project_id===session.selectedProjectId);
               studioJson(res,200,{saved,imported_workflows:plan.imported_workflows,root_workflow_id:plan.root_workflow_id,layout:plan.layout??null,preview});return;
             }catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/draft/workflow-deletion'){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            const projectId=session.selectedProjectId, revision=session.projectRevision, cookie=studioCookie(req);
+            let body:unknown;try{body=await readJsonBody(req,8192);}catch{studioJson(res,400,{error:'invalid_request',message:'Workflow deletion request is invalid.'});return;}
+            const request=z.object({action:z.enum(['delete','restore']),path:z.string().max(1024),workflow_id:z.string().max(120).min(1),base_revision:z.string().length(64),draft_revision:z.string().length(64).nullable(),project_id:z.string().min(1).max(120)}).strict().safeParse(body);
+            if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Choose the exact workflow and draft revision.'});return;}
+            const stillSelected=()=>studioAuthCurrent(session,cookie,revision)&&session.selectedProjectId===projectId&&request.data.project_id===projectId;
+            if(!stillSelected()){studioJson(res,409,{error:'project_changed',message:'The selected project changed. No workflow was modified.'});return;}
+            try{studioJson(res,200,await selectedDraftManager(session).changeWorkflowDeletion(request.data,stillSelected));}catch(error){sendDraftError(error);}return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/draft'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}

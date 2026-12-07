@@ -15,7 +15,7 @@ import type { Config } from '../src/config/config.js';
 const configText = `# Keep this existing YAML formatting.\nversion: 1\nproject:\n  id: demo\n  name: Demo app\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: 7317\n  auth:\n    mode: none\nmemory:\n  database: ./.umb/memory.sqlite\nknowledge:\n  path: ./knowledge\n`;
 const appYaml = `schema_version: 1\nkind: application\nid: demo-app\nname: Demo application\n`;
 
-async function fixture(options: { activateKnowledge?: () => Promise<void> } = {}) {
+async function fixture(options: { activateKnowledge?: () => Promise<void>; activeCoordinationWorkflows?: () => ReadonlySet<string> } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-studio-drafts-'));
   const configPath = path.join(root, 'umb.config.yaml'), knowledgeRoot = path.join(root, 'knowledge');
   await mkdir(knowledgeRoot, { recursive: true });
@@ -286,4 +286,50 @@ test('authenticated Studio draft API is project scoped and publishes only explic
     assert.equal(result.config_apply, 'restart_required'); assert.equal(result.knowledge_apply, 'unchanged');
     assert.equal(await readFile(f.configPath, 'utf8'), changed);
   } finally { await stop?.(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('workflow deletion respects references and revisions, restores the published copy, and only removes source on publish', async () => {
+  let mapped = false;
+  const f = await fixture({ activateKnowledge: async () => {}, activeCoordinationWorkflows: () => new Set(mapped ? ['child'] : []) });
+  const child = 'schema_version: 1\nkind: workflow\nid: child\nname: Child\nsteps: [{id: open, action: navigate, path: /}]\n';
+  const parent = 'schema_version: 1\nkind: workflow\nid: parent\nname: Parent\nsteps: [{id: call, action: run_flow, workflow_id: child, inputs: {}, outputs: {}}]\n';
+  try {
+    await writeFile(path.join(f.knowledgeRoot, 'child.yaml'), child);
+    await writeFile(path.join(f.knowledgeRoot, 'parent.yaml'), parent);
+    const change = (action: 'delete' | 'restore', file: string, id: string, state: Awaited<ReturnType<typeof f.manager.get>>, guard = () => true) =>
+      f.manager.changeWorkflowDeletion({ action, path: `knowledge/${file}`, workflow_id: id, base_revision: state.source_revision, draft_revision: state.draft_revision }, guard);
+    const initial = await f.manager.get();
+    assert.equal(initial.validation.valid, true);
+    await assert.rejects(() => change('delete', 'child.yaml', 'child', initial), (e: unknown) => e instanceof StudioDraftError && e.code === 'workflow_deletion_invalid');
+    await assert.rejects(() => change('delete', 'app.yaml', 'demo-app', initial), (e: unknown) => e instanceof StudioDraftError && e.code === 'workflow_changed');
+    assert.equal((await f.manager.get()).draft_revision, null);
+    const parentEdited = parent.replace('action: run_flow, workflow_id: child, inputs: {}, outputs: {}', 'action: navigate, path: /');
+    const edited = await save(f.manager, initial.source_revision, [{ path: 'knowledge/parent.yaml', content: parentEdited }]);
+    await assert.rejects(() => change('delete', 'child.yaml', 'child', initial), (e: unknown) => e instanceof StudioDraftError && e.code === 'draft_changed');
+    const current = await f.manager.get();
+    await assert.rejects(() => change('delete', 'child.yaml', 'child', current, () => false), (e: unknown) => e instanceof StudioDraftError && e.code === 'project_changed');
+    assert.equal((await f.manager.get()).draft_revision, edited.draft_revision);
+    mapped = true;
+    await assert.rejects(() => change('delete', 'child.yaml', 'child', current), /active Coordination rules/);
+    mapped = false;
+    assert.equal((await change('delete', 'child.yaml', 'child', current)).staged, true);
+    const staged = await f.manager.get();
+    assert.deepEqual(staged.workflow_deletions, [{ path: 'knowledge/child.yaml', id: 'child', name: 'Child' }]);
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'child.yaml'), 'utf8'), child);
+    assert.equal(staged.files.find(file => file.path === 'knowledge/parent.yaml')?.content, parentEdited);
+    assert.equal((await change('restore', 'child.yaml', 'child', staged)).restored, true);
+    const restored = await f.manager.get();
+    assert.equal(restored.files.find(file => file.path === 'knowledge/child.yaml')?.content, child);
+    assert.deepEqual(restored.workflow_deletions, []);
+
+    const draftOnly = child.replace('id: child', 'id: temporary').replace('name: Child', 'name: Temporary');
+    await save(f.manager, initial.source_revision, [{ path: 'knowledge/parent.yaml', content: parentEdited }, { path: 'knowledge/temporary.yaml', content: draftOnly }], restored.draft_revision);
+    assert.equal((await change('delete', 'temporary.yaml', 'temporary', await f.manager.get())).staged, false);
+    assert.deepEqual((await f.manager.get()).deletions, []);
+    await change('delete', 'child.yaml', 'child', await f.manager.get());
+    const ready = await f.manager.get();
+    await f.manager.publish({ base_revision: ready.source_revision, draft_revision: ready.draft_revision });
+    await assert.rejects(() => readFile(path.join(f.knowledgeRoot, 'child.yaml')), { code: 'ENOENT' });
+    assert.equal(await readFile(path.join(f.knowledgeRoot, 'parent.yaml'), 'utf8'), parentEdited);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
 });
