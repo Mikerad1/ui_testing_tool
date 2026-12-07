@@ -165,6 +165,23 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(JSON.stringify(qaResponse).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(qaResponse).includes('STUDIO_UI_JIRA_TOKEN'), true, 'the environment-variable name is an authored reference, not its resolved value');
 
+    await page.getByText('GitHub Projects board', { exact: true }).click();
+    await page.getByLabel('Use a GitHub Projects board').check();
+    await page.getByLabel('Board owner', { exact: true }).fill('acme');
+    await page.getByRole('combobox', { name: /Owner type/ }).selectOption('user');
+    await page.locator('umb-qa-configuration').getByRole('spinbutton', { name: /Board number/ }).fill('7');
+    await page.getByLabel('Allowed repositories').fill('acme/app');
+    await page.getByRole('button', { name: 'Review impact' }).click();
+    await page.getByLabel(/I reviewed the added\/changed external provider/).check();
+    const [savedBoard] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
+      page.getByRole('button', { name: 'Save reviewed QA settings' }).click(),
+    ]);
+    assert.equal(savedBoard.status(), 200, await savedBoard.text());
+    await page.getByText('Reviewed QA settings saved', { exact: false }).waitFor({ state: 'visible' });
+    const boardConfig = parseConfigYaml(await readFile(path.join(root, 'alpha/umb.config.yaml'), 'utf8'));
+    assert.deepEqual(boardConfig.qa?.github_projects, { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/app'] });
+
     await page.getByRole('link', { name: 'Shared instance', exact: true }).click();
     const betaCheckbox = page.locator('.instance-panel .project input').nth(1);
     await betaCheckbox.uncheck();

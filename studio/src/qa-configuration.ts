@@ -9,7 +9,9 @@ type QaProvider = { id: ProviderId; endpoint: string; credential_env?: string; a
 type Repository = { provider: 'azure_devops' | 'github'; project_id: string; repository: string };
 type Mapping = { project_id: string; repositories: Repository[] };
 type Environment = { id: string; base_url: string; classification: 'local' | 'test' | 'staging'; safe_test_data: true };
+type GitHubBoard = { owner: string; owner_type: 'organization'|'user'; number: number; repositories: string[] };
 type Qa = {
+  github_projects?: GitHubBoard;
   enabled: boolean;
   sources?: { allowed_providers: ProviderId[]; providers: QaProvider[]; project_repository_mappings: Mapping[] };
   limits: { max_active_runs: number; per_run_deadline_ms: number; max_result_page_size: number; max_result_page_bytes: number; max_context_tokens: number; reserved_output_tokens: number; max_input_tokens_per_run: number };
@@ -65,6 +67,19 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
             </section>
           }
           <button type="button" class="minor" (click)="addMapping()" [disabled]="disabled || busy()">+ Jira project mapping</button>
+        </details>
+
+        <details [open]="!!q.github_projects"><summary>GitHub Projects board</summary>
+          <p class="help">Run QA using GitHub issues on one board without Jira or Xray. Only repositories listed here are read.</p>
+          <label class="check"><input type="checkbox" [checked]="!!q.github_projects" (change)="toggleGithubBoard(checked($event))" [disabled]="disabled || busy()"> Use a GitHub Projects board</label>
+          @if (q.github_projects; as board) {
+            <div class="grid">
+              <label>Board owner<input [value]="board.owner" (input)="updateGithubBoard('owner', inputValue($event))" [disabled]="disabled || busy()"></label>
+              <label>Owner type<select [value]="board.owner_type" (change)="updateGithubBoard('owner_type', inputValue($event))" [disabled]="disabled || busy()"><option value="organization">Organization</option><option value="user">Personal account</option></select></label>
+              <label>Board number<input type="number" min="1" max="2147483647" [value]="board.number" (input)="updateGithubBoard('number', inputValue($event))" [disabled]="disabled || busy()"><small>The number after /projects/ in the board URL.</small></label>
+              <label>Allowed repositories<textarea rows="3" placeholder="owner/repository, one per line" [value]="board.repositories.join('\n')" (change)="updateGithubBoard('repositories', inputValue($event))" [disabled]="disabled || busy()"></textarea></label>
+            </div>
+          }
         </details>
 
         <details><summary>Limits and retention</summary>
@@ -161,7 +176,7 @@ export class QaConfigurationComponent implements OnChanges {
   inputValue(event: Event): string { return (event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value; }
   private mutate(edit: (value: Qa) => void): void {
     const value = this.qa(); if (!value) return;
-    const next = structuredClone(value); edit(next); this.qa.set(next); this.review.set(false); this.confirmImpact.set(false); this.error.set('');
+    const next = structuredClone(value); edit(next); this.qa.set(next); this.review.set(false); this.confirmImpact.set(false); this.error.set(''); this.notice.set('');
   }
   private sources(value: Qa): NonNullable<Qa['sources']> { return value.sources ??= { allowed_providers: [], providers: [], project_repository_mappings: [] }; }
   private newProvider(id: ProviderId): QaProvider { return { id, endpoint: providerDefaults[id] }; }
@@ -174,12 +189,32 @@ export class QaConfigurationComponent implements OnChanges {
         if (!source.allowed_providers.includes(id)) source.allowed_providers.push(id);
         if (!source.providers.some(item => item.id === id)) source.providers.push(this.newProvider(id));
       } else {
+        if (id === 'github') delete q.github_projects;
         source.allowed_providers = source.allowed_providers.filter(item => item !== id);
         source.providers = source.providers.filter(item => item.id !== id);
         for (const mapping of source.project_repository_mappings) mapping.repositories = mapping.repositories.filter(repo => repo.provider !== id);
         source.project_repository_mappings = source.project_repository_mappings.filter(mapping => mapping.repositories.length > 0);
         if (!source.providers.length && !source.project_repository_mappings.length) delete q.sources;
       }
+    });
+  }
+  toggleGithubBoard(enabled: boolean): void {
+    this.mutate(q => {
+      if (!enabled) { delete q.github_projects; return; }
+      const source = this.sources(q);
+      if (!source.allowed_providers.includes('github')) source.allowed_providers.push('github');
+      if (!source.providers.some(provider => provider.id === 'github')) source.providers.push({ ...this.newProvider('github'), credential_env: 'UMB_GITHUB_TOKEN' });
+      q.github_projects ??= { owner: '', owner_type: 'organization', number: 1, repositories: [] };
+    });
+  }
+  updateGithubBoard(key: keyof GitHubBoard, value: string): void {
+    this.mutate(q => {
+      const board = q.github_projects;
+      if (!board) return;
+      if (key === 'owner') board.owner = value.trim();
+      if (key === 'owner_type' && (value === 'organization' || value === 'user')) board.owner_type = value;
+      if (key === 'number') board.number = Number(value);
+      if (key === 'repositories') board.repositories = value.split(/[\n,]/).map(item => item.trim()).filter(Boolean);
     });
   }
   removeProvider(id: ProviderId): void { this.toggleProvider(id, false); }
@@ -231,6 +266,9 @@ export class QaConfigurationComponent implements OnChanges {
     })) return true;
     const oldMappings = new Map((before.sources?.project_repository_mappings ?? []).map(mapping => [mapping.project_id, new Set(mapping.repositories.map(repo => repo.provider + ':' + repo.project_id + ':' + repo.repository))]));
     if (after.sources?.project_repository_mappings.some(mapping => mapping.repositories.some(repo => !oldMappings.get(mapping.project_id)?.has(repo.provider + ':' + repo.project_id + ':' + repo.repository)))) return true;
+    const oldBoard = before.github_projects, board = after.github_projects;
+    if (board && (!oldBoard || oldBoard.owner.toLowerCase() !== board.owner.toLowerCase() || oldBoard.owner_type !== board.owner_type
+      || oldBoard.number !== board.number || board.repositories.some(repo => !oldBoard.repositories.some(old => old.toLowerCase() === repo.toLowerCase())))) return true;
     if (after.model?.external_data_policy?.allow_source_data && !before.model?.external_data_policy?.allow_source_data) return true;
     if (after.model?.external_data_policy?.allow_source_data && before.model && (before.model.endpoint !== after.model.endpoint || before.model.credential_env !== after.model.credential_env)) return true;
     if (after.xray?.enabled && (!before.xray?.enabled || before.xray.endpoint !== after.xray.endpoint || before.xray.client_id_env !== after.xray.client_id_env || before.xray.api_key_env !== after.xray.api_key_env)) return true;
@@ -242,6 +280,7 @@ export class QaConfigurationComponent implements OnChanges {
     const changes: string[] = [];
     if (before.enabled !== after.enabled) changes.push('enabled flag');
     if (JSON.stringify(before.sources) !== JSON.stringify(after.sources)) changes.push('providers/mappings');
+    if (JSON.stringify(before.github_projects) !== JSON.stringify(after.github_projects)) changes.push('GitHub Projects board');
     if (JSON.stringify(before.limits) !== JSON.stringify(after.limits)) changes.push('limits');
     if (before.retention_days !== after.retention_days) changes.push('retention');
     if (JSON.stringify(before.model) !== JSON.stringify(after.model)) changes.push('model/data policy');

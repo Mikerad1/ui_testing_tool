@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
+import { GithubProjectRunSourceSchema } from '../qa/contracts/index.js';
 import type { QaPersistence } from '../qa/persistence.js';
 
 const issueKey = z.string().regex(/^[A-Z][A-Z0-9_]{0,79}-[1-9][0-9]{0,18}$/);
@@ -48,10 +49,13 @@ export function studioQaHistoryDetail(
           .map(key => ({ ...issue(key), scenario_id: test.scenario_id }))) : [],
     };
   });
+  const parsedBoard = GithubProjectRunSourceSchema.safeParse(data.github_project_issue);
+  const board = parsedBoard.success ? parsedBoard.data : undefined;
   return {
-    jira_status_available: Boolean(jira),
-    stories: data.issue_keys.map(issue), work_item_id: data.work_item_id,
-    pull_requests: [...pullRequests.values()], xray,
+    jira_status_available: Boolean(jira) && !board,
+    github_board_url: board ? `https://github.com/${board.board_owner_type === 'organization' ? 'orgs' : 'users'}/${board.board_owner}/projects/${board.board_number}` : undefined,
+    stories: board ? [{ key: `${board.repository}#${board.number}`, url: `https://github.com/${board.repository}/issues/${board.number}` }] : data.issue_keys.map(issue), work_item_id: data.work_item_id,
+    pull_requests: [...pullRequests.values()], xray: board ? [] : xray,
     attempts: data.attempts.map(({ owner_id, ...attempt }) => ({
       ...attempt, ...(owner_id ? { session_ref: createHmac('sha256', sessionSalt).update(owner_id).digest('hex').slice(0, 12) } : {}),
     })),

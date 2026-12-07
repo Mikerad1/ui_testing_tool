@@ -87,7 +87,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await nav.getByRole('link',{name:'QA history',exact:true}).click();
         await page.getByRole('heading',{name:'QA history',exact:true}).waitFor();
         await page.getByText('No matching QA runs.',{exact:false}).waitFor();
-        await page.getByLabel('Jira key or run ID').fill('QA-101');
+        await page.getByLabel('Issue key or run ID').fill('QA-101');
         await page.getByRole('button',{name:'Search',exact:true}).click();
         await page.getByText('No matching QA runs.',{exact:false}).waitFor();
         await page.route('**/qa/history?*',route=>route.fulfill({json:{project_id:'one',runs:[{

@@ -444,19 +444,23 @@ export class QaPersistence {
     const project = this.#assertProject(projectInput);
     const rows = this.#database.prepare(`
       SELECT run_id, execution_status, created_at, updated_at,
-             json_extract(request_json, '$.requirement_ids') AS keys_json
+             json_extract(request_json, '$.requirement_ids') AS keys_json,
+             json_extract(request_json, '$.github_project_issue.repository') AS gh_repo,
+             json_extract(request_json, '$.github_project_issue.number') AS gh_number
       FROM qa_runs AS q
       WHERE project_id=@project AND environment_id=@environment
         AND EXISTS (SELECT 1 FROM qa_execution_attempts AS a WHERE a.project_id=q.project_id
           AND a.environment_id=q.environment_id AND a.run_id=q.run_id)
         AND (@status='' OR execution_status=@status)
-        AND (@key='' OR instr(upper(run_id), @key)>0 OR EXISTS (
+        AND (@key='' OR instr(upper(run_id), @key)>0
+          OR instr(upper(json_extract(request_json, '$.github_project_issue.repository') || '#' ||
+            json_extract(request_json, '$.github_project_issue.number')), @key)>0 OR EXISTS (
           SELECT 1 FROM json_each(q.request_json, '$.requirement_ids') WHERE instr(upper(value), @key)>0))
       ORDER BY created_at DESC, run_id DESC LIMIT 26 OFFSET @offset
     `).all({ project: project.project_id, environment: project.environment_id, ...query }) as Array<{
-      run_id: string; execution_status: QaExecutionStatus; created_at: string; updated_at: string; keys_json: string;
+      run_id: string; execution_status: QaExecutionStatus; created_at: string; updated_at: string; keys_json: string; gh_repo: string | null; gh_number: number | null;
     }>;
-    return { runs: rows.slice(0, 25).map(({ keys_json, ...row }) => ({ ...row, issue_keys: JSON.parse(keys_json) as string[] })),
+    return { runs: rows.slice(0, 25).map(({ keys_json, gh_repo, gh_number, ...row }) => ({ ...row, issue_keys: gh_repo && gh_number ? [gh_repo + '#' + gh_number] : JSON.parse(keys_json) as string[] })),
       has_more: rows.length > 25 };
   }
 
@@ -479,6 +483,7 @@ export class QaPersistence {
       ).all(...scope) as Array<{ status: string; result_json: string | null; updated_at: string }>;
       return {
         issue_keys: run.request.requirement_ids,
+        github_project_issue: run.request.github_project_issue,
         work_item_id: run.request.azure_devops_work_item_id,
         sources: [...run.request.source_refs, ...sourceRows.map(row => SourceRefSchema.parse(JSON.parse(row.source_ref_json)))],
         xray_imports: imports,

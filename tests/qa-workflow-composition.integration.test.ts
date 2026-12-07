@@ -473,3 +473,67 @@ for (const recover of [false,true]) test(recover ? 'stdio recovers a saved PASS 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray credentials', { timeout: 20_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-github-projects-http-'));
+  const mcpPort = await freePort();
+  const tokenEnv = 'UMB_GITHUB_PROJECTS_MCP_FIXTURE_TOKEN';
+  const oldToken = process.env[tokenEnv];
+  const token = process.env[tokenEnv] = 'github-projects-mcp-test';
+  const config = qaFixtureConfig(root, 'github-projects-http', 31999, mcpPort, tokenEnv);
+  const { qaConfigSchema } = await import('../src/config/qa.js');
+  const board = { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/shop'] };
+  config.qa = qaConfigSchema.parse({
+    enabled: true,
+    sources: { allowed_providers: ['github'], providers: [{ id: 'github', endpoint: 'https://api.github.com', credential_env: 'GH_FIXTURE' }] },
+    github_projects: board, execution: config.qa!.execution,
+  });
+  const store = new Store(':memory:', config.project.id, QA_ENVIRONMENT);
+  const browser = new BrowserController(config, root);
+  const client = new Client({ name: 'github-projects-fixture', version: '1.0.0' });
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const auth = { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' };
+    const pages = { hasNextPage: false, endCursor: null };
+    const sha = 'a'.repeat(40);
+    stop = await serve(config, store, browser, {
+      projectRoot: root, knowledgeRoot: config.knowledge.path,
+      qaRuntimeOverrides: { environment: { GH_FIXTURE: 'test-gh-secret' }, fetch: async (input, init) => {
+        const url = new URL(String(input));
+        assert.equal(url.hostname, 'api.github.com');
+        if (url.pathname === '/graphql') {
+          assert.equal(JSON.parse(String(init?.body)).variables.issue, 42);
+          return Response.json({ data:{repository:{nameWithOwner:'acme/shop',issue:{
+            number:42, title:'Checkout', state:'CLOSED', body:'## Acceptance criteria\n- Checkout shows a receipt.',
+            projectItems:{pageInfo:pages,nodes:[{isArchived:false,project:{number:7,owner:{__typename:'User',login:'acme'}}}]},
+            closedByPullRequestsReferences:{pageInfo:pages,nodes:[{number:21,merged:true,mergeCommit:{oid:sha},repository:{nameWithOwner:'acme/shop'}}]},
+          }}} });
+        }
+        if (url.pathname === '/repos/acme/shop/pulls/21') return Response.json({
+          number:21, title:'Implement receipt', state:'closed', html_url:'https://github.com/acme/shop/pull/21',
+          merged_at:'2026-12-02T10:00:00Z',merge_commit_sha:sha,base:{sha:'b'.repeat(40)},head:{sha:'c'.repeat(40),ref:'receipt'},
+        });
+        if (url.pathname === '/repos/acme/shop/pulls/21/files') return Response.json([]);
+        assert.fail('Unexpected provider URL');
+      } },
+    });
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp`), {
+      requestInit: { headers: auth },
+      fetch: (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...auth } }),
+    });
+    await client.connect(transport);
+    const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<any>;
+    const started = await call('qa_start', { github_issue:{repository:'acme/shop',number:42},request_id:'fixture-gh-project' });
+    assert.equal(started.structuredContent.ok, true, JSON.stringify(started));
+    await waitForStatus(call, started.structuredContent.data.run_id, 'awaiting_generation');
+    const mixed = await call('qa_start', { github_issue:{repository:'acme/shop',number:42},issue_key:'QA-42' });
+    assert.equal(mixed.structuredContent.error.code, 'invalid_request');
+  } finally {
+    await client.close();
+    await stop?.();
+    await browser.close();
+    store.close();
+    if (oldToken === undefined) delete process.env[tokenEnv]; else process.env[tokenEnv] = oldToken;
+    await rm(root, { recursive: true, force: true });
+  }
+});
