@@ -331,25 +331,31 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
   }
 });
 
-test('default stdio composition uses host-generated scenarios and completes browser, evidence, and report workflow', { timeout: 120_000 }, async () => {
+for (const recover of [false,true]) test(recover ? 'stdio recovers a saved PASS after reconnect, without replay' : 'default stdio composition uses host-generated scenarios and completes browser, evidence, and report workflow', { timeout: 120_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-qa-composition-stdio-'));
   const app = createServer((_request, response) => response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>Checkout fixture</title><h1>Checkout complete</h1>'));
   const appPort = await listen(app);
   const fixture = path.join(repo, 'tests/fixtures/qa-default-composition-stdio-server.ts');
   const browserCache = process.env.PLAYWRIGHT_BROWSERS_PATH;
-  const transport = new StdioClientTransport({ command: process.execPath, args: ['--import', 'tsx/esm', fixture, root, String(appPort)], cwd: repo, stderr: 'pipe',
+  const createTransport = () => new StdioClientTransport({ command: process.execPath, args: ['--import', 'tsx/esm', fixture, root, String(appPort)], cwd: repo, stderr: 'pipe',
     ...(browserCache ? { env: { PLAYWRIGHT_BROWSERS_PATH: browserCache } } : {}),
   });
-  const client = new Client({ name: 'qa-default-composition-stdio', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
+  const createClient = () => new Client({ name: 'qa-default-composition-stdio', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
+  let transport=createTransport(), client=createClient();
   const elicitationMessages: string[] = [];
+  let approveRecovery = false;
   let explicitlyApproveExecution = false;
-  try {
+  const connect = async () => {
     client.setRequestHandler(ElicitRequestSchema, async request => {
       elicitationMessages.push(request.params.message);
       if (request.params.message.includes('Decision: approve_and_execute') && !explicitlyApproveExecution) return { action: 'decline' };
+      if (request.params.message.includes('Action: recover_pass') && !approveRecovery) return { action: 'decline' };
       return { action: 'accept', content: { approved: true } };
     });
     await client.connect(transport);
+  };
+  try {
+    await connect();
     const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<any>;
     const tools = new Set((await client.listTools()).tools.map(tool => tool.name));
     for (const name of ['qa_start', 'qa_status', 'qa_result', 'qa_validate', 'qa_review', 'qa_execution_start', 'qa_execution_record', 'qa_report', 'qa_export', 'browser_navigate', 'test_assert', 'test_report']) {
@@ -424,11 +430,33 @@ test('default stdio composition uses host-generated scenarios and completes brow
       run_id: runId,
       execution_id: claim.structuredContent.data.execution_id,
       scenario_id: revisedScenario.scenario_id,
-      outcome: 'passed',
-      evidence_refs,
+      outcome: recover ? 'blocked' : 'passed',
+      ...(recover ? { reason: 'Evidence handoff failed' } : { evidence_refs }),
       request_id: 'stdio-composition-record',
     });
-    assert.equal(recorded.structuredContent.data.outcome, 'passed', 'a passing outcome records the real UMB assertion references');
+    assert.equal(recorded.structuredContent.data.outcome, recover ? 'blocked' : 'passed');
+    if (recover) {
+      await client.close();
+      await transport.close();
+      transport=createTransport();
+      client=createClient();
+      await connect();
+      const args = {run_id:runId,execution_id:claim.structuredContent.data.execution_id,scenario_id:revisedScenario.scenario_id,assertions:[{assertion_run_id:assertionRef.run_id,evidence_id:assertionRef.evidence_id}]};
+      const wrongEvidence = await call('qa_execution_recover_pass', {...args,assertions:[{...args.assertions[0],evidence_id:'00000000-0000-4000-8000-000000000001'}]});
+      assert.equal(wrongEvidence.structuredContent.error.code, 'invalid_reference');
+      const dry = await call('qa_execution_recover_pass',args);
+      assert.equal(dry.structuredContent.data?.status,'ready_for_confirmation',JSON.stringify(dry.structuredContent));
+      const refused = await call('qa_execution_recover_pass',{...args,dry_run:false});
+      assert.equal(refused.structuredContent.error.code,'unauthorized');
+      const stillBlocked = await call('qa_report',{run_id:runId,limit:1});
+      assert.equal(stillBlocked.structuredContent.data.scenarios[0].status,'blocked');
+      approveRecovery=true;
+      const restored=await call('qa_execution_recover_pass',{...args,dry_run:false});
+      assert.equal(restored.structuredContent.data?.status,'recovered',JSON.stringify(restored.structuredContent));
+      const duplicate = await call('qa_execution_recover_pass',{...args,dry_run:false});
+      assert.equal(duplicate.structuredContent.data?.status,'already_recovered',JSON.stringify(duplicate.structuredContent));
+      assert(elicitationMessages.some(message=>message.includes('Action: recover_pass')&&message.includes(assertionRef.evidence_id)&&message.includes(revisedScenario.scenario_id)));
+    }
 
     const report = await call('qa_report', { run_id: runId, limit: 1 });
     assert.equal(report.structuredContent.data.scenarios[0].status, 'passed');

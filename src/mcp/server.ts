@@ -321,6 +321,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(request.action==='context_read'&&authorization.context_read_authorized&&authorization.context_read_scope_hash!==scope_hash)return undefined;
             if(request.action==='publish_report'&&authorization.report_publication_authorization?.scope_hash!==scope_hash)return undefined;
             if(request.action==='create_xray_tests'&&authorization.xray_creation_authorization?.scope_hash!==scope_hash)return undefined;
+            if(request.action==='recover_pass'&&authorization.pass_recovery_authorization?.scope_hash!==scope_hash)return undefined;
             if(request.action==='context_read'&&authorization.context_read_authorized)contextAuthorizationCache.set(scope_hash,authorization);
             return authorization;
           }catch{return undefined;}
@@ -331,6 +332,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             ? `Evidence page cursor: ${request.evidence!.cursor ?? '(first page)'}\nEvidence page limit: ${request.evidence!.limit}`
             : request.action==='context_read'
               ? `Context revision: ${request.context!.context_revision}\nSource context will be returned in bounded pages for this run.`
+              : request.action==='recover_pass'
+              ? `Restore a PASS without replaying browser actions.\nAttempt: ${request.recovery!.execution_id}\nScenario: ${request.recovery!.scenario_id}\nSaved assertion run / evidence IDs: ${request.recovery!.assertions.map(ref=>ref.assertion_run_id+' / '+ref.evidence_id).join(', ')}\nConfirm these assertions cover this specific scenario. Nothing will be published to Jira or Xray.`
               : request.action==='create_xray_tests'
               ? `Jira issue: ${request.xray!.source_issue_key}\nJira site: ${request.xray!.jira_site}\nXray Cloud site: ${request.xray!.site}\nOperation: ${request.xray!.operation}\nScenario revision: ${request.xray!.scenario_set_revision}\nScenario IDs: ${request.xray!.scenario_ids.join(', ')}`
                 : `Jira issue: ${request.issue_key}\nJira site: ${request.site}\nOperation: ${request.operation}`;
@@ -356,6 +359,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             contextAuthorizationCache.set(scope_hash,authorization);
             return authorization;
           }
+          if(request.action==='recover_pass')return{review_authorized:false,evidence_read_authorized:false,pass_recovery_authorization:{scope_hash,authorization_id:authorizationId}} satisfies QaMcpHostAuthorization;
           if(request.action==='create_xray_tests')return{
             review_authorized:false,
             evidence_read_authorized:false,
@@ -440,6 +444,28 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(a.evidence_refs?.some((reference:z.infer<typeof ExecutionReferenceSchema>)=>reference.project.project_id!==identity.project_id||reference.project.environment_id!==identity.environment_id))qaError('environment_mismatch','Execution evidence belongs to a different project or environment.');
           const request=McpQaExecutionRecordRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,execution_id:a.execution_id,scenario_id:a.scenario_id,outcome:a.outcome,...(a.evidence_refs?{evidence_refs:a.evidence_refs}:{}),...(a.reason!==undefined?{reason:a.reason}:{}),request_id:a.request_id});
           return qaResponse(McpQaExecutionRecordResponseSchema,await port.executionRecord(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_execution_recover_pass','Recover a blocked or not-run result in the latest finished attempt from exact saved passing test_assert IDs. Dry run by default. Writing requires confirmation of the scenario and evidence in this host; never replays browser actions or writes to Jira/Xray.',z.object({
+          run_id:z.string().min(1).max(128),execution_id:z.string().min(1).max(128),scenario_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/),
+          assertions:z.array(z.object({assertion_run_id:z.string().uuid(),evidence_id:z.string().uuid()}).strict()).min(1).max(10),dry_run:z.boolean().default(true),
+        }).strict(),async a=>{
+          const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
+          if(!runtime)qaError('provider_unavailable','QA recovery is not available for this project.');
+          const identity=qaIdentity(project);
+          const {assertions,execution_id,scenario_id,run_id}=a;
+          const ordered=[...assertions].sort((left,right)=>left.evidence_id.localeCompare(right.evidence_id));
+          const recovery={execution_id,scenario_id,assertions:ordered};
+          const input={run_id,...recovery};
+          const preview=runtime.recoverExecutionPass(identity,input);
+          if(a.dry_run||preview.status==='already_recovered')return preview;
+          const authScope={action:'recover_pass' as const,recovery};
+          const sessionId=session.id;
+          const auth=await qaHostAuthorization(project,run_id,authScope);
+          const expected=qaMcpAuthorizationScopeHash({project:identity,session_id:sessionId,run_id,...authScope});
+          if(!auth?.pass_recovery_authorization?.authorization_id||auth.pass_recovery_authorization.scope_hash!==expected||session.closed||session.id!==sessionId||selected()!==project) {
+            qaError('unauthorized','Recovery requires explicit confirmation for these exact assertions and scenario.');
+          }
+          return runtime.recoverExecutionPass(identity,input,auth.pass_recovery_authorization.authorization_id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_report','Read a bounded project-scoped QA report page. This operation is read-only.',z.object({run_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
           const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);

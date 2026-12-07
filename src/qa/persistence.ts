@@ -79,6 +79,12 @@ export type QaScenarioSetWrite = {
 };
 export type QaScenarioSetResult = { created: boolean; manifest_hash: string; scenario_set_revision: string };
 export type QaDecisionResult = { created: boolean; decision: Decision };
+export type QaPassRecoveryInput = {
+  run_id: string;
+  execution_id: string;
+  scenario_id: string;
+  assertions: readonly { assertion_run_id: string; evidence_id: string }[];
+};
 export type QaExecutionResultInput = {
   request_id: string;
   scenario_id: string;
@@ -1158,6 +1164,91 @@ export class QaPersistence {
         'UPDATE qa_runs SET execution_status=\'executing\',summary=?,failure_json=NULL,cancel_requested=0,finished_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?',
       ).run(claimSummary, now, project.project_id, project.environment_id, runId);
       return { attempt_id: attemptId, attempt_number: attemptNumber, created: true, started_at: now, manifest };
+    }).immediate();
+  }
+
+  /** Recover an outcome without opening a browser or starting a new attempt. */
+  recoverExecutionPass(projectInput: unknown, input: QaPassRecoveryInput, authorizationId?: string) {
+    const project = this.#assertProject(projectInput);
+    const { run_id: runId, execution_id: attemptId, scenario_id: scenarioId } = input;
+    return this.#database.transaction(() => {
+      const run = this.getRun(project, runId);
+      const scope = [project.project_id, project.environment_id, runId] as const;
+      const attempt = this.#database.prepare(
+        'SELECT attempt_id,owner_id,status,manifest_json,started_at,finished_at FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY attempt_number DESC LIMIT 1',
+      ).get(...scope) as {attempt_id:string;owner_id:string;status:string;manifest_json:string;started_at:string;finished_at:string|null}|undefined;
+      if (!attempt || attempt.attempt_id !== attemptId || !attempt.finished_at || !['partial','blocked','completed'].includes(attempt.status)
+        || run.lifecycle.execution_status !== attempt.status) {
+        throw new QaPersistenceError('invalid_state', 'Only the latest finished QA attempt can recover a saved PASS.');
+      }
+      const manifest = ExecutionHandoffManifestSchema.parse(JSON.parse(attempt.manifest_json));
+      const decision = this.getLatestDecision(project, runId);
+      const reviewed = manifest.selected_scenario_revisions.find(item => item.scenario_id === scenarioId);
+      const current = run.scenarios.find(item => item.scenario_id === scenarioId);
+      if (decision?.decision !== 'approve_and_execute' || decision.decision_id !== manifest.decision.decision_id
+        || run.scenario_set_revision !== manifest.scenario_set_revision || !reviewed || !current
+        || reviewed.revision !== current.revision || reviewed.content_hash !== current.content_hash) {
+        throw new QaPersistenceError('invalid_scenario', 'Recovery requires the original scenario to still be approved and unchanged.');
+      }
+      const row = this.#database.prepare(
+        'SELECT result_json FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND scenario_id=?',
+      ).get(...scope,attemptId,scenarioId) as {result_json:string}|undefined;
+      if (!row) throw new QaPersistenceError('invalid_state', 'No recorded blocked outcome was found for this scenario.');
+      const prior = QaExecutionResultInputSchema.parse(JSON.parse(row.result_json));
+      const auditKey = 'recover-pass:' + hashText(JSON.stringify([scenarioId,input.assertions]));
+      const idempotent = Boolean(this.#database.prepare(
+        'SELECT 1 FROM qa_execution_reconciliations WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND idempotency_key=?',
+      ).get(...scope,attemptId,auditKey));
+      if (idempotent && prior.outcome === 'passed') {
+        return { run_id:runId,execution_id:attemptId,scenario_id:scenarioId,status:'already_recovered' as const,assertion_count:input.assertions.length };
+      }
+      if (!['partial','blocked'].includes(attempt.status) || !['blocked','not_run'].includes(prior.outcome)) {
+        throw new QaPersistenceError('invalid_state', 'Recovery only replaces blocked or not-run outcomes, never a recorded verdict.');
+      }
+      const now = this.#nowIso();
+      const alreadyUsed = new Set(this.#database.prepare(
+        "SELECT result_json FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND scenario_id<>? AND outcome='passed'",
+      ).all(...scope,attemptId,scenarioId).flatMap(raw => {
+        const result = QaExecutionResultInputSchema.parse(JSON.parse((raw as {result_json:string}).result_json));
+        return (result.evidence_refs ?? []).filter(ref => ref.kind === 'evidence').map(ref => ref.reference_id);
+      }));
+      const uniqueIds = new Set<string>();
+      const refs: ExecutionReference[] = [];
+      for (const { assertion_run_id, evidence_id } of input.assertions) {
+        if (uniqueIds.has(evidence_id) || alreadyUsed.has(evidence_id)) throw new QaPersistenceError('invalid_reference','Use distinct assertions not already used for another scenario.');
+        uniqueIds.add(evidence_id);
+        const evidence = this.#database.prepare(
+          "SELECT r.created_at FROM runs r JOIN evidence e ON e.project_id=r.project_id AND e.run_id=r.id WHERE r.project_id=? AND r.memory_environment=? AND r.id=? AND r.session_id=? AND r.status='passed' AND e.id=? AND e.kind='assertion' AND e.outcome='passed'",
+        ).get(project.project_id,project.environment_id,assertion_run_id,attempt.owner_id,evidence_id) as {created_at:string}|undefined;
+        const created = Date.parse(evidence?.created_at ?? '');
+        if (!evidence || !Number.isFinite(created) || created < Date.parse(attempt.started_at) || created > Date.parse(attempt.finished_at)) {
+          throw new QaPersistenceError('invalid_reference','A saved passing assertion from the original session and attempt is required.');
+        }
+        for (const kind of ['run','assertion','evidence'] as const) refs.push({
+          kind,reference_id:kind==='run'?assertion_run_id:evidence_id,project,
+          revision:evidence.created_at+':'+evidence_id,validated_at:now,validated_by:'umb-mcp',
+        });
+      }
+      const result = { run_id:runId,execution_id:attemptId,scenario_id:scenarioId,assertion_count:input.assertions.length };
+      if (!authorizationId) return { ...result,status:'ready_for_confirmation' as const };
+      const auditJson = boundedJson({ action:'recover_pass_from_saved_assertions', scenario_id:scenarioId, authorization_id:authorizationId, previous:prior, assertions:input.assertions },100_000,'QA recovery audit');
+      for (const ref of refs) this.recordValidatedReference(project,runId,ref);
+      const updated = { request_id:prior.request_id,scenario_id:scenarioId,outcome:'passed',evidence_refs:refs,reason:'Recovered from the original saved browser assertions with operator confirmation.' };
+      const json = boundedJson(updated,500_000,'QA recovered result');
+      this.#database.prepare(
+        "UPDATE qa_execution_results SET outcome='passed',result_hash=?,result_json=? WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND scenario_id=?",
+      ).run(hashText(json),json,...scope,attemptId,scenarioId);
+      const terminalCount = (this.#database.prepare(
+        "SELECT count(*) count FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND outcome IN ('passed','failed')",
+      ).get(...scope,attemptId) as {count:number}).count;
+      const status = terminalCount === manifest.decision.selected_scenario_ids.length ? 'completed' : 'partial';
+      const summary = 'Recovered a recorded PASS from original browser evidence without replay.';
+      this.#database.prepare(
+        'INSERT INTO qa_execution_reconciliations(project_id,environment_id,run_id,attempt_id,reconciliation_id,idempotency_key,resolution,details_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+      ).run(...scope,attemptId,this.#newId(),auditKey,status,auditJson,now);
+      this.#database.prepare('UPDATE qa_execution_attempts SET status=?,summary=? WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?').run(status,summary,...scope,attemptId);
+      this.#database.prepare('UPDATE qa_runs SET execution_status=?,summary=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?').run(status,summary,now,...scope);
+      return {...result,status:'recovered' as const};
     }).immediate();
   }
 

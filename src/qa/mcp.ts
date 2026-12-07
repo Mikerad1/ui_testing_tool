@@ -53,13 +53,14 @@ export type QaMcpHostAuthorization = {
   /** Fresh one-use authorization bound to an exact Jira report publication. */
   report_publication_authorization?: QaReportWriteAuthorization;
   xray_creation_authorization?: QaXrayWriteAuthorization;
+  pass_recovery_authorization?: { scope_hash: string; authorization_id: string };
 };
 
 export type QaMcpHostAuthorizationRequest = {
   project: QaProjectIdentity;
   session_id: string;
   run_id: string;
-  action: 'review' | 'evidence_read' | 'context_read' | 'publish_report' | 'create_xray_tests';
+  action: 'review' | 'evidence_read' | 'context_read' | 'publish_report' | 'create_xray_tests' | 'recover_pass';
   review?: {
     decision: 'approve_and_execute' | 'request_changes' | 'reject';
     revision: string;
@@ -73,6 +74,7 @@ export type QaMcpHostAuthorizationRequest = {
   issue_key?: string;
   site?: string;
   operation?: 'publish_qa_report';
+  recovery?: { execution_id: string; scenario_id: string; assertions: readonly { assertion_run_id: string; evidence_id: string }[] };
   xray?: { source_issue_key: string; jira_site: string; site: string; operation: 'create_xray_tests'; scenario_set_revision: string; scenario_ids: readonly string[] };
 };
 
@@ -94,6 +96,7 @@ export function qaMcpAuthorizationScopeHash(request: QaMcpHostAuthorizationReque
     ...(request.issue_key ? { issue_key: request.issue_key } : {}),
     ...(request.site ? { site: request.site } : {}),
     ...(request.operation ? { operation: request.operation } : {}),
+    ...(request.recovery ? { recovery: request.recovery } : {}),
     ...(request.xray ? { xray: { source_issue_key: request.xray.source_issue_key, jira_site: request.xray.jira_site, site: request.xray.site, operation: request.xray.operation, scenario_set_revision: request.xray.scenario_set_revision, scenario_ids: [...request.xray.scenario_ids].sort() } } : {}),
   };
   return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
