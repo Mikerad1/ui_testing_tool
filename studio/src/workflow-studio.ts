@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, EventEmitter, HostListener, Input, OnChanges, Output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, Output, signal, viewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
 import { FlowSharingComponent } from './flow-sharing';
@@ -15,6 +15,20 @@ import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowE
 type NodeCategory = 'action' | 'decision' | 'choice' | 'run_flow' | 'verify';
 type CanvasNode = { id: string; action: string; label?: string; kind: string; title: string; x: number; y: number; selected: boolean };
 
+const pages = [
+  { id: 'flows', label: 'Flows', description: 'Design, validate and publish workflows' },
+  { id: 'recording', label: 'Recording', description: 'Turn a browser demonstration into an editable draft' },
+  { id: 'sharing', label: 'Import / export', description: 'Share reviewed flow bundles with teammates' },
+  { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
+  { id: 'knowledge', label: 'Project knowledge', description: 'Maintain applications, screens and navigation rules' },
+  { id: 'runtime', label: 'Runtime config', description: 'Compare saved settings with the effective runtime' },
+  { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
+  { id: 'coordination', label: 'Coordination', description: 'Manage resource sharing and lease rules' },
+  { id: 'instance', label: 'Shared instance', description: 'Manage the shared listener and project access' },
+] as const;
+type StudioPage = (typeof pages)[number]['id'];
+
+
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
@@ -23,25 +37,42 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
   template: `
     <section class="studio" aria-label="Workflow studio">
       <header class="workbench-head">
-        <div class="heading"><div class="heading-line"><h1>Flows</h1><span class="local-badge"><i></i> LOCAL</span></div><p>{{projectName}} <span>·</span> Visual workflow authoring</p></div>
+        <div class="heading">
+          <div class="heading-line"><h1 #pageHeading id="studio-page-title" tabindex="-1">{{pageDetails().label}}</h1><span class="local-badge"><i></i> LOCAL</span></div>
+          <p>{{projectName}} <span>·</span> {{pageDetails().description}}</p>
+        </div>
         <div class="head-actions">
+          @if (page() === 'flows') {
           <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
           <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
           <button uiButton class="primary-button" type="button" (click)="saveDraft()" [disabled]="busy() || !doc()">Save draft</button>
           <button uiButton class="publish-button" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !snapshot()?.validation?.valid || snapshot()?.stale">Publish</button>
+          } @else if (dirty()) {
+            <a class="draft-link" href="#flows" (click)="navigate('flows', $event)">Flow has unsaved changes</a>
+          }
+          <button uiButton class="quiet-button project-picker" type="button" (click)="chooseProject()">Choose another project</button>
         </div>
       </header>
+      <nav class="page-nav desktop-nav" aria-label="Studio pages">
+        <ng-container *ngTemplateOutlet="pageLinks"></ng-container>
+      </nav>
+      <details #pageMenu class="page-menu" (keydown.escape)="closePageMenu($event, pageMenu, menuSummary)">
+        <summary #menuSummary><span>Navigate</span><b>{{pageDetails().label}}</b><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 7 5 5 5-5"/></svg></summary>
+        <nav class="page-nav mobile-nav" aria-label="Studio pages">
+          <ng-container *ngTemplateOutlet="pageLinks"></ng-container>
+        </nav>
+      </details>
+      <ng-template #pageLinks>
+        @for (item of visiblePages(); track item.id) {
+          <a class="page-link" [href]="'#' + item.id" (click)="navigate(item.id, $event)" [attr.aria-current]="page() === item.id ? 'page' : null">{{item.label}}</a>
+        }
+      </ng-template>
+      <div class="workbench-messages" [hidden]="!error() && !notice()">
+        @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
+        @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
+      </div>
 
-      <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
-      <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
-      <details class="runtime-drawer"><summary>Runtime configuration <span>Effective values · pending apply points</span></summary><umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration></details>
-      <details class="runtime-drawer"><summary>QA &amp; coordination <span>Project-scoped providers · resource rules</span></summary><umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration><umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration></details>
-      @if (instanceMode) { <details class="runtime-drawer"><summary>Shared instance manifest <span>Listener · browser capacity · project access</span></summary><umb-instance-configuration [disabled]="dirty()"></umb-instance-configuration></details> }
-      <details class="knowledge-drawer"><summary>Project knowledge <span>Applications · roles · screens · navigation rules</span></summary><umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)" (currentChoices)="onCurrentChoices($event)"></umb-screen-discovery><umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio></details>
-
-      @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
-      @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
-
+      <section class="studio-page flows-page" [hidden]="page() !== 'flows'" aria-label="Flows">
       <div class="workbench">
         <aside class="flow-rail" aria-label="Project flows">
           <div class="rail-heading"><span>PROJECT FLOWS</span><button class="new-flow" type="button" (click)="newFlow()" aria-label="Create a flow">+</button></div>
@@ -73,10 +104,9 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
               }
             </nav>
           </details>
-          <button type="button" class="switch-project" (click)="switchProject.emit()">Choose another project <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7" /></svg></button>
         </aside>
 
-        <main class="diagram-workspace" aria-label="Workflow diagram workspace">
+        <section class="diagram-workspace" aria-label="Workflow diagram workspace">
           @if (doc(); as current) {
             <div class="diagram-toolbar">
               <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span></div>
@@ -112,7 +142,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
           } @else {
             <div class="no-flow"><span class="no-flow-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 18 18 6M8 6h10v10" /></svg></span><h2>Choose a flow to begin.</h2><p>YAML workflows in this project appear in the left rail. New diagrams save back as canonical YAML drafts.</p><button uiButton class="primary-button" type="button" (click)="newFlow()">Create a flow</button></div>
           }
-        </main>
+        </section>
 
         <aside class="inspector" aria-label="Workflow details">
           @if (doc(); as current) {
@@ -216,7 +246,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
                           @for(option of control.options ?? [];track option.id){<div class="observed-option" [class.disabled-option]="option.disabled||option.locator_review_required"><span class="observed-name"><b>{{option.label}}</b><small>{{choiceOptionStatus(step,control,option)}} · {{option.selected?'currently selected':'not selected'}}{{option.disabled?' · disabled':''}}</small></span><code>{{option.value ?? option.match_target?.value ?? 'no stable matcher'}}</code><button type="button" (click)="addObservedChoiceBranch(step.id,control,option)" [disabled]="!canAddObservedChoiceBranch(step,control,option)">{{choiceBranchForOption(step,control,option)?'Covered':'Add branch'}}</button></div>}
                           <p class="coverage-summary">Coverage: {{choiceCoverage(step,control)}}</p>
                         }
-                      } @else { <p class="quiet-help">No current inventory. Start discovery on the same authorized test tab and scan its current screen. Inventory clears when the tab, origin, or page revision changes.</p> }
+                      } @else { <p class="quiet-help">No current inventory. Open <a class="text-link" href="#discovery" (click)="navigate('discovery', $event)">Screen discovery</a> and scan the current screen on the same authorized test tab. Inventory clears when the tab, origin, or page revision changes.</p> }
                     </section>
                     <div class="choice-branches"><div class="branch-heading"><h3>Choice branches</h3><span>{{choiceBranches(step).length}}</span></div>
                       @for (branch of choiceBranches(step); track branch.id) {
@@ -278,21 +308,51 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 
       @if (validation()?.diagnostics?.length) { <section class="validation-panel" aria-live="polite"><h2>Needs attention <span>{{validation()!.diagnostics.length}}</span></h2><ul>@for (item of validation()!.diagnostics; track item.path + item.code) { <li><code>{{item.path}}</code><span>{{item.message}}</span></li> }</ul></section> }
       @if (snapshot(); as state) { <details class="project-checks"><summary>Project validation <span>{{state.validation.valid ? 'Valid' : 'Needs attention'}}</span></summary><umb-draft-validation-summary [loading]="busy()" [error]="''" [validation]="state.validation" [sourceRevision]="state.source_revision" [draftRevision]="state.draft_revision" [configApply]="state.config_apply" [knowledgeApply]="state.knowledge_apply" [stale]="state.stale"></umb-draft-validation-summary></details> }
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
+        <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
+        <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
+        <umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)" (currentChoices)="onCurrentChoices($event)"></umb-screen-discovery>
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'knowledge'" aria-labelledby="studio-page-title">
+        <umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio>
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
+        <umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration>
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">
+        <umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration>
+      </section>
+      <section class="studio-page feature-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
+        <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
+      </section>
+      @if (instanceMode) {
+      <section class="studio-page feature-page" [hidden]="page() !== 'instance'" aria-labelledby="studio-page-title">
+        <umb-instance-configuration [disabled]="dirty()"></umb-instance-configuration>
+      </section>
+      }
     </section>
   `,
   styles: [`
     :host{display:block;width:min(1600px,100%);color:#edf3f5;font:inherit}*{box-sizing:border-box}button,input,select,textarea{font:inherit}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #f2b185;outline-offset:2px}
     .studio{display:flex;flex-direction:column;gap:12px;padding:0 0 20px}.workbench-head{min-height:83px;display:flex;align-items:center;justify-content:space-between;gap:18px;border-bottom:1px solid #2a3c48;padding:4px 0 14px}.heading-line{display:flex;align-items:center;gap:11px}.heading h1{margin:0;color:#f2f1e9;font-size:27px;font-weight:560;letter-spacing:-.03em}.heading p{margin:5px 0 0;color:#9fb1b5;font-size:11px}.heading p span{color:#f1a576;margin:0 4px}.local-badge{display:inline-flex;align-items:center;gap:6px;color:#a7e5c5;font-size:9px;font-weight:700;letter-spacing:.13em}.local-badge i{width:6px;height:6px;border-radius:50%;background:#74d0a8}.head-actions{display:flex;align-items:center;gap:8px}.save-state{color:#aebdc0;font-size:10px;min-width:95px}.save-state.dirty{color:#f5bd93}.quiet-button,.primary-button,.publish-button,.add-step{border-radius:5px;min-height:34px;padding:0 12px;font-size:11px;font-weight:650;cursor:pointer}.quiet-button{border:1px solid #425660;background:#142430;color:#d7e0df}.quiet-button:hover{background:#1b303b}.primary-button{border:1px solid #f0a172;background:#f0a172;color:#17252c}.primary-button:hover:not(:disabled){background:#ffc092}.publish-button{border:1px solid #3a6554;background:#26483d;color:#d6f2e3}.publish-button:disabled,.quiet-button:disabled,.primary-button:disabled{opacity:.5;cursor:not-allowed}.banner{padding:9px 12px;border-radius:5px;font-size:11px}.error-banner{border:1px solid #7b4f4b;background:#33292c;color:#ffc0b4}.notice-banner{border:1px solid #435e56;background:#20362f;color:#c4ead5}
-    .knowledge-drawer{border-top:1px solid #2b404a;border-bottom:1px solid #2b404a;background:#111f29}.knowledge-drawer>summary{display:flex;align-items:center;gap:13px;padding:11px 13px;color:#dce4df;font-size:11px;font-weight:650;cursor:pointer;list-style:none}.knowledge-drawer>summary::-webkit-details-marker{display:none}.knowledge-drawer>summary::before{content:'+';display:grid;place-items:center;width:17px;height:17px;border:1px solid #50636a;border-radius:3px;color:#f0a172}.knowledge-drawer[open]>summary::before{content:'−'}.knowledge-drawer>summary span{color:#91a7aa;font-size:9px;font-weight:400}.knowledge-drawer umb-knowledge-studio{display:block;padding:0 12px 12px}
-    .runtime-drawer{border-top:1px solid #2b404a;border-bottom:1px solid #2b404a;background:#111f29}.runtime-drawer>summary{display:flex;align-items:center;gap:13px;padding:11px 13px;color:#dce4df;font-size:11px;font-weight:650;cursor:pointer;list-style:none}.runtime-drawer>summary::-webkit-details-marker{display:none}.runtime-drawer>summary::before{content:'+';display:grid;place-items:center;width:17px;height:17px;border:1px solid #50636a;border-radius:3px;color:#f0a172}.runtime-drawer[open]>summary::before{content:'−'}.runtime-drawer>summary span{color:#91a7aa;font-size:9px;font-weight:400}.runtime-drawer umb-runtime-configuration{display:block;padding:0 12px 12px}
-    .workbench{display:grid;grid-template-columns:190px minmax(360px,1fr) 304px;min-height:660px;height:min(76vh,840px);border:1px solid #2d414b;border-radius:7px;background:#12212b;overflow:hidden}.flow-rail{display:flex;flex-direction:column;min-height:0;border-right:1px solid #2c3e48;background:#111f29}.rail-heading{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 15px;color:#91a4aa;font-size:9px;font-weight:750;letter-spacing:.14em}.new-flow{width:25px;height:25px;border:1px solid #465c65;border-radius:4px;background:#192b35;color:#e9a376;font-size:17px;line-height:1;cursor:pointer}.new-flow:hover{border-color:#e9a376;background:#223741}.flow-list{display:grid;align-content:start;gap:2px;padding:0 6px;max-height:38%;overflow:auto}.flow-link{display:flex;align-items:center;gap:9px;width:100%;min-height:51px;padding:7px 8px;border:1px solid transparent;border-radius:5px;text-align:left;color:#c8d3d3;background:transparent;cursor:pointer}.flow-link:hover{background:#192c36}.flow-link.active{border-color:#435960;background:#1b303a;color:#f1f1e9}.flow-icon{width:25px;height:25px;display:grid;place-items:center;flex:none;border-radius:5px;background:#273c44;color:#f0a172;font-size:10px;font-weight:750}.flow-copy{min-width:0;display:grid;gap:3px}.flow-copy b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:650}.flow-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#91a5a9;font-size:9px}.draft-dot{width:6px;height:6px;flex:none;border-radius:50%;background:#f0a172}.rail-empty{padding:10px;color:#a4b4b7;font-size:10px;line-height:1.6}.node-list-details{margin-top:10px;border-top:1px solid #293d47;padding:10px 0 0}.node-list-details summary{display:flex;justify-content:space-between;padding:0 14px;color:#c7d2d2;font-size:10px;font-weight:650;list-style:none;cursor:pointer}.node-list-details summary::-webkit-details-marker{display:none}.node-list-details summary span{color:#91a5a9;font-variant-numeric:tabular-nums}.node-list{display:grid;gap:1px;padding:8px 6px 0;max-height:190px;overflow:auto}.node-list button{display:flex;align-items:center;gap:7px;width:100%;min-height:28px;padding:4px 7px;border:0;border-radius:4px;background:transparent;color:#abbabd;text-align:left;font-size:9px;cursor:pointer}.node-list button:hover,.node-list button.active{background:#20343e;color:#f5f1e8}.node-list button span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.node-list-kind{flex:none;color:#e7a77d;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}.switch-project{margin:auto 13px 13px;padding:8px 0 0;border:0;border-top:1px solid #293d47;background:none;color:#9dafb2;text-align:left;font-size:9px;cursor:pointer}.switch-project:hover{color:#f3a576}.switch-project span{float:right;color:#e6a278}
+    .workbench{display:grid;grid-template-columns:190px minmax(360px,1fr) 304px;min-height:660px;height:min(76vh,840px);border:1px solid #2d414b;border-radius:7px;background:#12212b;overflow:hidden}.flow-rail{display:flex;flex-direction:column;min-height:0;border-right:1px solid #2c3e48;background:#111f29}.rail-heading{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 15px;color:#91a4aa;font-size:9px;font-weight:750;letter-spacing:.14em}.new-flow{width:25px;height:25px;border:1px solid #465c65;border-radius:4px;background:#192b35;color:#e9a376;font-size:17px;line-height:1;cursor:pointer}.new-flow:hover{border-color:#e9a376;background:#223741}.flow-list{display:grid;align-content:start;gap:2px;padding:0 6px;max-height:38%;overflow:auto}.flow-link{display:flex;align-items:center;gap:9px;width:100%;min-height:51px;padding:7px 8px;border:1px solid transparent;border-radius:5px;text-align:left;color:#c8d3d3;background:transparent;cursor:pointer}.flow-link:hover{background:#192c36}.flow-link.active{border-color:#435960;background:#1b303a;color:#f1f1e9}.flow-icon{width:25px;height:25px;display:grid;place-items:center;flex:none;border-radius:5px;background:#273c44;color:#f0a172;font-size:10px;font-weight:750}.flow-copy{min-width:0;display:grid;gap:3px}.flow-copy b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:650}.flow-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#91a5a9;font-size:9px}.draft-dot{width:6px;height:6px;flex:none;border-radius:50%;background:#f0a172}.rail-empty{padding:10px;color:#a4b4b7;font-size:10px;line-height:1.6}.node-list-details{margin-top:10px;border-top:1px solid #293d47;padding:10px 0 0}.node-list-details summary{display:flex;justify-content:space-between;padding:0 14px;color:#c7d2d2;font-size:10px;font-weight:650;list-style:none;cursor:pointer}.node-list-details summary::-webkit-details-marker{display:none}.node-list-details summary span{color:#91a5a9;font-variant-numeric:tabular-nums}.node-list{display:grid;gap:1px;padding:8px 6px 0;max-height:190px;overflow:auto}.node-list button{display:flex;align-items:center;gap:7px;width:100%;min-height:28px;padding:4px 7px;border:0;border-radius:4px;background:transparent;color:#abbabd;text-align:left;font-size:9px;cursor:pointer}.node-list button:hover,.node-list button.active{background:#20343e;color:#f5f1e8}.node-list button span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.node-list-kind{flex:none;color:#e7a77d;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
     .diagram-workspace{display:flex;flex-direction:column;min-width:0;min-height:0;background:#14242e}.diagram-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:53px;padding:8px 13px;border-bottom:1px solid #2e414a;background:#152630}.flow-title{display:grid;gap:3px;min-width:100px}.flow-title strong{font-size:12px;font-weight:650;color:#f2f1e9}.flow-title span{font-size:9px;color:#94a7ab}.add-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px}.add-step{min-height:28px;padding:0 8px;border:1px solid #3b5059;background:#1a2e38;color:#ccd7d6;font-size:9px}.add-step:hover{border-color:#e9a376;color:#ffd0aa}.canvas-scroll{flex:1;min-height:0;overflow:auto;background-color:#162731;background-image:radial-gradient(#3d4e55 .65px,transparent .65px);background-size:19px 19px;scrollbar-color:#40535c #14242e}.canvas{position:relative;min-width:100%;min-height:100%;}.wires{position:absolute;inset:0;overflow:visible;pointer-events:none}.wire{fill:none;stroke:#789096;stroke-width:1.6;opacity:.84}.wires marker path{fill:#91a7ac}.wire-label{fill:#f0b28b;font-family:inherit;font-size:10px;font-weight:650}.node-card{position:absolute;z-index:1;width:232px;min-height:106px;padding:11px 12px 12px;border:1px solid #455b64;border-radius:6px;background:#20343e;color:#edf2ec;text-align:left;box-shadow:0 7px 20px rgba(3,10,16,.22);cursor:grab;touch-action:none;transition:border-color .16s,box-shadow .16s,background .16s}.node-card:hover{border-color:#d0916c;background:#263d47}.node-card.selected{border-color:#f0a172;box-shadow:0 0 0 2px rgba(240,161,114,.14),0 8px 22px rgba(3,10,16,.3)}.node-card:active{cursor:grabbing}.node-card.decision{border-color:#a47a4c;background:#302f2b}.node-card.run_flow{border-color:#537e74;background:#203b38}.node-card.verify{border-color:#5d7890;background:#233645}.node-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px}.node-type{font-size:8px;font-weight:750;letter-spacing:.12em;color:#e6a77d;text-transform:uppercase}.decision .node-type{color:#f1c887}.run_flow .node-type{color:#a9dfc8}.verify .node-type{color:#b6d4e7}.drag-hint{color:#81969b;font-size:13px}.node-card strong{display:block;padding-right:14px;color:#f0f1e9;font-size:11px;font-weight:650}.node-summary{display:block;overflow:hidden;margin-top:6px;color:#aebdc0;font-size:9px;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}.decision-mark{position:absolute;right:11px;bottom:10px;display:grid;place-items:center;width:20px;height:20px;border:1px solid #b68c55;border-radius:3px;transform:rotate(45deg);color:#f0cc8d;font-size:10px}.canvas-empty{position:absolute;left:50%;top:45%;display:grid;gap:8px;transform:translate(-50%,-50%);color:#d4deda;text-align:center;font-size:12px}.canvas-empty span{color:#9fb0b3;font-size:10px}.canvas-foot{height:28px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-top:1px solid #2b404a;color:#91a5a9;font-size:9px}.canvas-foot i{padding:0 4px;color:#e9a376}.no-flow{display:grid;align-content:center;justify-items:center;gap:10px;height:100%;padding:30px;text-align:center}.no-flow-mark{display:grid;place-items:center;width:38px;height:38px;border:1px solid #715d4d;border-radius:9px;color:#efa576;font-size:20px}.no-flow h2{margin:7px 0 0;color:#f2f1e9;font-size:20px;font-weight:550;letter-spacing:-.02em}.no-flow p{max-width:320px;margin:0;color:#aebdc0;font-size:11px;line-height:1.6}
     .inspector{display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid #2c3e48;background:#14232d}.inspector-head{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid #2d414b;color:#9baeb1;font-size:9px;font-weight:750;letter-spacing:.14em}.inspect-id{max-width:155px;overflow:hidden;color:#e2a57c;font-size:9px;letter-spacing:.02em;text-overflow:ellipsis;white-space:nowrap}.inspector-scroll{min-height:0;overflow:auto;padding:13px 14px 18px;scrollbar-color:#435660 #14232d}.flow-settings h2,.step-settings h2{margin:0 0 11px;color:#f0f1e9;font-size:13px;font-weight:650}.flow-settings>label,.step-settings>label,.step-settings label{display:grid;gap:5px;margin:0 0 10px;color:#bfcccd;font-size:9px;font-weight:600}.flow-settings input,.step-settings input,.step-settings select,.step-settings textarea,.flow-settings select{width:100%;min-width:0;min-height:31px;padding:6px 8px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:10px}.flow-settings input:focus,.step-settings input:focus,.step-settings select:focus,.step-settings textarea:focus{border-color:#e7a278}.step-settings textarea{resize:vertical;line-height:1.5}.step-settings label small,.flow-settings label small,.mapping-row small,.output-row small{color:#90a4a9;font-size:8px;font-weight:400}.settings-details{margin:10px 0;border-top:1px solid #30434d;border-bottom:1px solid #30434d}.settings-details summary{display:flex;justify-content:space-between;padding:10px 0;color:#c8d2d1;font-size:9px;font-weight:650;cursor:pointer;list-style:none}.settings-details summary::-webkit-details-marker{display:none}.settings-details summary span{color:#8ea2a6;font-size:8px;font-weight:400}.settings-block{padding:9px 0 11px;border-top:1px solid #273c46}.settings-block h3,.mapping-group h3{margin:0 0 8px;color:#d9e0dc;font-size:9px;font-weight:700}.settings-block h3{display:flex;justify-content:space-between}.mapping-row,.output-row{display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #293d47}.mapping-row label,.output-row label{display:grid;gap:3px;flex:1;min-width:0;color:#e0e5e0;font-size:9px}.output-row select{flex:1;max-width:120px}.remove-small{width:23px;height:23px;border:1px solid #43565f;border-radius:4px;background:#192b35;color:#d5b7a5;font-size:15px;cursor:pointer}.remove-small:hover{border-color:#c37b6e;color:#ffc0b4}.inline-add{display:grid;grid-template-columns:minmax(75px,1fr) auto;gap:5px;margin-top:8px}.inline-add input,.inline-add select{min-width:0;height:28px;padding:4px 6px;border:1px solid #3c515a;border-radius:4px;background:#172a34;color:#e4eae5;font-size:9px}.inline-add button{grid-column:2;grid-row:1;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:9px;padding:0 8px;cursor:pointer}.inline-add select{grid-column:1/-1;grid-row:2}.inline-add:has(select[aria-label="Input requirement"]){grid-template-columns:1fr auto}.variable-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}.variable-chips span{padding:4px 6px;border:1px solid #3c555a;border-radius:4px;color:#c8d9d2;font-size:8px}.variable-chips i{margin-left:4px;color:#8ea7a4;font-style:normal}.quiet-help{margin:7px 0;color:#91a4a8;font-size:9px;line-height:1.55}.step-settings{margin-top:13px;padding-top:12px;border-top:1px solid #30434d}.step-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:11px}.type-pill{padding:4px 6px;border:1px solid #4d6167;border-radius:3px;color:#e8a679;font-size:8px;font-weight:750;letter-spacing:.1em;text-transform:uppercase}.type-pill.decision{border-color:#786644;color:#f0ca8e}.type-pill.run_flow{border-color:#456e60;color:#a7dfc4}.type-pill.verify{border-color:#58748a;color:#b6d4e7}.delete-step{border:0;background:none;color:#bd9283;font-size:9px;cursor:pointer}.delete-step:hover{color:#ffc0b4}.mapping-group{margin:10px 0;padding:9px;border:1px solid #334a52;border-radius:5px;background:#172a33}.mapping-group h3{display:flex;justify-content:space-between}.mapping-group h3 span{color:#87aaa0;font-size:8px;font-weight:450}.field-mapping{display:grid;gap:5px;margin-top:9px;padding-top:8px;border-top:1px solid #293e46}.field-mapping>label{display:grid;gap:3px;margin:0;color:#e0e5e0;font-size:9px}.field-mapping>label small{color:#90a4a9;font-size:8px}.field-mapping select,.field-mapping input{width:100%;height:28px;padding:4px 6px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:9px}.unsupported-note{padding:9px;border:1px solid #725f4e;border-radius:4px;background:#292b2a;color:#e9c291;font-size:9px;line-height:1.5}.select-help{padding:10px 0}.inspector-empty{padding:17px;color:#95a7ab;font-size:10px;line-height:1.6}.validation-panel,.project-checks{border:1px solid #584744;border-radius:5px;background:#1a292f}.validation-panel{padding:12px 14px}.validation-panel h2{display:flex;justify-content:space-between;margin:0 0 8px;color:#f1b7a2;font-size:11px}.validation-panel h2 span{font-size:10px}.validation-panel ul{display:grid;gap:6px;margin:0;padding:0;list-style:none}.validation-panel li{display:flex;gap:12px;color:#c6d1cf;font-size:9px;line-height:1.4}.validation-panel code{flex:0 0 210px;color:#e4a37a;font-size:8px}.project-checks{padding:0 13px;border-color:#30434d;background:#15252e}.project-checks summary{padding:10px 0;color:#b8c7c7;font-size:10px;font-weight:650;cursor:pointer}.project-checks summary span{float:right;color:#a5ddbe;font-weight:500}.project-checks umb-draft-validation-summary{display:block;padding-bottom:12px}.project-checks :host{display:block}
     .node-card.choice{border-color:#6d748a;background:#282f3d}.choice .node-type,.type-pill.choice{color:#c5bbf5}.type-pill.choice{border-color:#655f83}.choice-prompt,.choice-safety{display:grid;gap:5px;margin:8px 0;padding:9px;border:1px solid #64573f;border-radius:4px;background:#282a27;color:#e8d8b6;font-size:9px;line-height:1.5}.choice-prompt span{color:#c3c9c3}.choice-prompt button,.add-branch,.remove-branch{justify-self:start;padding:5px 8px;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:9px;cursor:pointer}.choice-branches{display:grid;gap:7px;margin:9px 0}.branch-heading{display:flex;align-items:center;justify-content:space-between}.branch-heading h3{margin:0;color:#d9e0dc;font-size:9px}.branch-heading span{color:#bcb2ed;font-size:9px}.branch-card{display:grid;gap:6px;padding:8px;border:1px solid #3c475a;border-radius:5px;background:#182631}.branch-card label{display:grid;gap:4px;margin:0;color:#bfcccd;font-size:9px}.branch-card label small{color:#90a4a9;font-size:8px;font-weight:400}.fallback-card{border-color:#716045}.fallback-toggle{display:flex!important;align-items:center;gap:7px}.fallback-toggle input{width:13px!important;height:13px!important;min-height:0!important;accent-color:#e8b08a}.remove-branch{color:#ddb0a4}.remove-branch:disabled{opacity:.5;cursor:not-allowed}
+    .studio-page{min-width:0}.studio-page[hidden],.workbench-messages[hidden]{display:none}.flows-page:not([hidden]){display:flex;flex-direction:column;gap:12px}
+    .workbench-messages{display:grid;gap:6px}.feature-page{padding:6px 0 0}.head-actions{flex-wrap:wrap}.heading h1{scroll-margin-top:16px}.local-badge{flex:none}
+    .page-nav{min-width:0}.desktop-nav{display:none}.page-link{display:flex;align-items:center;min-height:37px;padding:0 10px;border:1px solid transparent;border-radius:5px;color:#bbcacc;text-decoration:none;font-size:12px;font-weight:600;transition:background-color .15s,border-color .15s,color .15s}.page-link:hover{background:#1c3038;color:#eef2e9}.page-link[aria-current="page"]{border-color:#51656a;background:#20363d;color:#ffb989}.page-link:focus-visible,.page-menu summary:focus-visible,.draft-link:focus-visible,.text-link:focus-visible,.heading h1:focus-visible{outline:2px solid #f2b185;outline-offset:2px}.text-link,.draft-link{color:#f2b185;text-underline-offset:.2em}.draft-link{font-size:11px}.project-picker{white-space:nowrap}
+    .page-menu summary{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 12px;border:1px solid #40545d;border-radius:5px;background:#152832;color:#bbcacc;list-style:none;cursor:pointer;font-size:12px}.page-menu summary::-webkit-details-marker{display:none}.page-menu summary b{color:#ffb989;font-weight:650}.page-menu summary svg{width:16px;height:16px;margin-left:auto;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;transition:transform .15s}.page-menu[open] summary svg{transform:rotate(180deg)}.mobile-nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:3px;margin-top:5px;padding:7px;border:1px solid #40545d;border-radius:5px;background:#152832}.mobile-nav .page-link{min-height:44px}
+    @media(min-width:1160px){.studio{display:grid;grid-template-columns:156px minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);grid-template-areas:"nav header" "nav messages" "nav page";column-gap:18px}.workbench-head{grid-area:header}.workbench-messages{grid-area:messages}.studio-page{grid-area:page}.desktop-nav{display:grid;align-content:start;gap:3px;grid-area:nav;align-self:start;position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto;scrollbar-width:thin;padding:7px;border:1px solid #2b404a;border-radius:7px;background:#111f29}.page-menu{display:none}}
     @media(max-width:1180px){.workbench{grid-template-columns:170px minmax(320px,1fr) 280px}.node-card{width:214px}.add-actions{max-width:60%}}
     @media(max-width:900px){.workbench{grid-template-columns:160px minmax(340px,1fr);height:auto;min-height:700px}.inspector{grid-column:1/-1;border-left:0;border-top:1px solid #2c3e48;max-height:560px}.flow-rail{grid-row:1/3}.diagram-workspace{min-height:540px}.workbench-head{align-items:flex-start;flex-direction:column}.head-actions{width:100%;justify-content:flex-end}.save-state{margin-right:auto}}
-    @media(max-width:600px){.studio{gap:8px}.workbench{grid-template-columns:1fr;min-height:0;height:auto}.flow-rail{grid-row:auto;border-right:0;border-bottom:1px solid #2c3e48}.flow-list{display:flex;max-height:106px;overflow:auto}.flow-link{min-width:150px;width:auto}.node-list-details{display:none}.switch-project{margin-top:10px}.diagram-workspace{min-height:560px}.diagram-toolbar{align-items:flex-start;flex-direction:column}.add-actions{max-width:none;justify-content:flex-start}.canvas-foot span:last-child{display:none}.inspector{grid-column:auto;max-height:none}.head-actions{flex-wrap:wrap;gap:5px}.save-state{min-width:80px;font-size:9px}.heading p{font-size:10px}}
-    .env-add{grid-template-columns:1fr 1fr auto}.env-add button{grid-column:1/-1;grid-row:2}.precondition-card{margin:9px 0;padding:8px;border:1px solid #344a54;border-radius:5px;background:#172932}.precondition-card label{display:grid;gap:5px;margin:8px 0;color:#becbcb;font-size:9px}.precondition-head{display:flex;align-items:center;justify-content:space-between;color:#e5a87d;font-size:9px}.add-precondition{margin-top:7px;padding:6px 8px;border:1px solid #465b63;border-radius:4px;background:#1b3039;color:#e8ad82;font-size:9px;cursor:pointer}.capture-option,.stop-option{display:flex;align-items:center;gap:7px;margin:7px 0;color:#c1cecc;font-size:9px}.capture-option input,.stop-option input{width:13px;height:13px;min-height:0;padding:0;accent-color:#e9a376}.stop-option small{color:#8da2a5;font-size:8px}.switch-project svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.drag-hint svg{width:14px;height:14px;fill:currentColor}.no-flow-mark svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.remove-small svg{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round}
+    @media(max-width:600px){.studio{gap:8px}.workbench{grid-template-columns:1fr;min-height:0;height:auto}.flow-rail{grid-row:auto;border-right:0;border-bottom:1px solid #2c3e48}.flow-list{display:flex;max-height:106px;overflow:auto}.flow-link{min-width:150px;width:auto}.node-list-details{display:none}.diagram-workspace{min-height:560px}.diagram-toolbar{align-items:flex-start;flex-direction:column}.add-actions{max-width:none;justify-content:flex-start}.canvas-foot span:last-child{display:none}.inspector{grid-column:auto;max-height:none}.head-actions{flex-wrap:wrap;gap:5px}.save-state{min-width:80px;font-size:9px}.heading p{font-size:10px}}
+    .env-add{grid-template-columns:1fr 1fr auto}.env-add button{grid-column:1/-1;grid-row:2}.precondition-card{margin:9px 0;padding:8px;border:1px solid #344a54;border-radius:5px;background:#172932}.precondition-card label{display:grid;gap:5px;margin:8px 0;color:#becbcb;font-size:9px}.precondition-head{display:flex;align-items:center;justify-content:space-between;color:#e5a87d;font-size:9px}.add-precondition{margin-top:7px;padding:6px 8px;border:1px solid #465b63;border-radius:4px;background:#1b3039;color:#e8ad82;font-size:9px;cursor:pointer}.capture-option,.stop-option{display:flex;align-items:center;gap:7px;margin:7px 0;color:#c1cecc;font-size:9px}.capture-option input,.stop-option input{width:13px;height:13px;min-height:0;padding:0;accent-color:#e9a376}.stop-option small{color:#8da2a5;font-size:8px}.drag-hint svg{width:14px;height:14px;fill:currentColor}.no-flow-mark svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.remove-small svg{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round}
     .run-attention{margin:4px 0 0;border-top:1px solid #293d47;padding:10px 9px 0}.run-attention-heading{display:flex;align-items:center;justify-content:space-between;margin:0 4px 6px;color:#c7d2d2}.run-attention-heading h2{margin:0;font-size:9px;font-weight:700;letter-spacing:.06em}.run-attention-heading span{color:#e9ae87;font-size:9px;font-variant-numeric:tabular-nums}.run-attention-list{display:grid;gap:1px;max-height:145px;overflow:auto}.run-attention-item{display:grid;gap:3px;min-width:0;padding:6px 5px;border:0;border-radius:3px;background:transparent;text-align:left;cursor:pointer}.run-attention-item:hover:not(:disabled){background:#1b3038}.run-attention-item:disabled{opacity:.58;cursor:not-allowed}.run-attention-flow{overflow:hidden;color:#e9c5a9;font-size:9px;font-weight:650;text-overflow:ellipsis;white-space:nowrap}.run-attention-meta{overflow:hidden;color:#b9c7c8;font-size:8px;text-overflow:ellipsis;white-space:nowrap}.run-attention-meta i{padding:0 3px;color:#7f999e;font-style:normal}.run-attention-empty{margin:2px 4px 5px;color:#9aadb0;font-size:9px;line-height:1.45}
     @media(max-width:600px){.run-attention-list{display:flex;max-height:96px;overflow-x:auto}.run-attention-item{min-width:150px;max-width:210px;align-content:center}}
     @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
@@ -324,11 +384,60 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly choiceInventory = signal<CurrentChoiceInventory | null>(null);
   readonly branchCaptureRequest = signal<BranchSuffixRequest | null>(null);
   readonly restoredCheckpoints = signal<Record<string, boolean>>({});
+  readonly page = signal<StudioPage>('flows');
+  private readonly pageHeading = viewChild<ElementRef<HTMLElement>>('pageHeading');
+  private readonly pageMenu = viewChild<ElementRef<HTMLDetailsElement>>('pageMenu');
   private drag: { id: string; offsetX: number; offsetY: number; canvas: HTMLElement } | null = null;
   private flowFiles = signal<WorkflowFile[]>([]);
   constructor(private readonly api: StudioDraftApi) {}
 
-  ngOnChanges(): void { if (this.projectId) void this.load(); }
+  visiblePages() { return pages.filter(item => item.id !== 'instance' || this.instanceMode); }
+  pageDetails() { return pages.find(item => item.id === this.page()) ?? pages[0]; }
+  private openPage(page: StudioPage): void {
+    this.pageMenu()?.nativeElement.removeAttribute('open');
+    if (page !== this.page()) {
+      this.page.set(page);
+      window.history.pushState(null, '', `#${page}`);
+    }
+    this.focusPageHeading();
+  }
+  navigate(page: StudioPage, event: MouseEvent): void {
+    if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    this.openPage(page);
+  }
+  private focusPageHeading(): void { requestAnimationFrame(() => this.pageHeading()?.nativeElement.focus()); }
+  closePageMenu(event: Event, menu: HTMLDetailsElement, summary: HTMLElement): void {
+    if (!menu.open) return;
+    event.preventDefault();
+    menu.open = false;
+    summary.focus();
+  }
+  private readPageFromLocation(): StudioPage {
+    const requested = window.location.hash.slice(1);
+    if (!requested) return 'flows';
+    const next = this.visiblePages().find(item => item.id === requested);
+    if (next) return next.id;
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    return 'flows';
+  }
+  @HostListener('window:popstate')
+  @HostListener('window:hashchange')
+  onPageHistoryChanged(): void {
+    const next = this.readPageFromLocation();
+    if (next === this.page()) return;
+    this.page.set(next);
+    this.pageMenu()?.nativeElement.removeAttribute('open');
+    this.focusPageHeading();
+  }
+  ngOnChanges(): void {
+    this.page.set(this.readPageFromLocation());
+    if (this.projectId) void this.load();
+  }
+  chooseProject(): void {
+    if (this.dirty() && !confirm('Leave this project and discard unsaved flow changes?')) return;
+    this.switchProject.emit();
+  }
   async load(): Promise<void> {
     this.error.set(''); this.notice.set('');
     try { const [data, runs] = await Promise.all([this.api.get(), this.api.getWorkflowRuns().catch(() => [])]); this.blockedRuns.set(runs); this.snapshot.set(data); this.validation.set(data.validation); this.flowFiles.set(readWorkflowFiles(data.files));
@@ -359,7 +468,7 @@ export class WorkflowStudioComponent implements OnChanges {
   checkpointConfirmed(choiceId:string,branchId:string):boolean{return this.restoredCheckpoints()[this.checkpointKey(choiceId,branchId)]===true;}
   setCheckpointConfirmed(choiceId:string,branchId:string,value:boolean):void{const key=this.checkpointKey(choiceId,branchId);this.restoredCheckpoints.set({...this.restoredCheckpoints(),[key]:value});}
   onCurrentChoices(value:CurrentChoiceInventory|null):void{const prior=this.choiceInventory();if(!value||!prior||value.browserSessionId!==prior.browserSessionId||value.tabId!==prior.tabId||value.revision!==prior.revision||value.screen.id!==prior.screen.id)this.restoredCheckpoints.set({});this.choiceInventory.set(value);}
-  requestBranchSuffix(step:any,branch:any,inventory:CurrentChoiceInventory|null):void{if(!inventory||this.dirty()||!this.checkpointConfirmed(step.id,branch.id)||!this.branchSelectedInObservedControl(step,branch)||!inventory.browserSessionId)return;this.branchCaptureRequest.set({requestId:crypto.randomUUID(),parentWorkflowId:this.doc()?.id??'',choiceStepId:step.id,branchId:branch.id,branchLabel:String(branch.label).slice(0,120),browserSessionId:inventory.browserSessionId});window.scrollTo({top:0,behavior:'smooth'});this.notice.set('Branch checkpoint confirmed in the live tab. Review the recorder above and press Start yourself; only suffix gestures will be captured.');}
+  requestBranchSuffix(step:any,branch:any,inventory:CurrentChoiceInventory|null):void{if(!inventory||this.dirty()||!this.checkpointConfirmed(step.id,branch.id)||!this.branchSelectedInObservedControl(step,branch)||!inventory.browserSessionId)return;this.branchCaptureRequest.set({requestId:crypto.randomUUID(),parentWorkflowId:this.doc()?.id??'',choiceStepId:step.id,branchId:branch.id,branchLabel:String(branch.label).slice(0,120),browserSessionId:inventory.browserSessionId});this.openPage('recording');this.notice.set('Branch checkpoint confirmed in the live tab. Start recording when ready; only suffix gestures will be captured.');}
   allVariables(): string[] { const doc = this.doc(); return [...new Set([...Object.keys(doc?.variables ?? {}), ...Object.keys(doc?.inputs ?? {})])].sort(); }
   environmentVariables(): Array<{ name: string; value: any }> { return Object.entries(this.doc()?.variables ?? {}).filter(([, value]: [string, any]) => typeof value?.from_env === 'string').map(([name, value]) => ({ name, value })); }
   preconditions(): any[] { return this.doc()?.preconditions ?? []; }
@@ -414,14 +523,15 @@ export class WorkflowStudioComponent implements OnChanges {
             branch.next=id;
             next.steps.push({id,label:`${branch.label} suffix`,action:'run_flow',workflow_id:event.workflowId,inputs:Object.fromEntries(Object.keys(recorded.doc.inputs??{}).map(name=>[name,{value:''}])),outputs,...(continuation?{next:continuation}:{})});
             this.doc.set(next);this.selectedStepId.set(id);this.dirty.set(true);this.reflowMissingPoints(next);
+            this.openPage('flows');
             this.notice.set('The recorded suffix was saved as a separate unpublished flow and connected only to this branch. Configure any required inputs, save the parent draft, then review validation. Shared steps were not copied or replayed.');
             return;
           }
         }
       }
-      if(recorded)this.openFlow(recorded);this.error.set('The suffix was recorded as a draft but could not be attached to its original branch. Connect it manually after checking the parent flow.');return;
+      if(recorded)this.openFlow(recorded);this.openPage('flows');this.error.set('The suffix was recorded as a draft but could not be attached to its original branch. Connect it manually after checking the parent flow.');return;
     }
-    if(recorded){this.openFlow(recorded);this.notice.set('Recorded YAML draft opened in the flow editor. It remains unpublished and has not been run.');}
+    if(recorded){this.openFlow(recorded);this.notice.set('Recorded YAML draft is selected under Flows. It remains unpublished and has not been run.');}
   }
   onKnowledgeUpdated(snapshot: StudioDraftSnapshot): void {
     const previous = this.selectedPath(); this.snapshot.set(snapshot); this.validation.set(snapshot.validation); this.flowFiles.set(readWorkflowFiles(snapshot.files));

@@ -111,6 +111,11 @@ try{
     await studio.getByRole('heading',{name:'Flows',exact:true}).waitFor();
     await studio.getByRole('button',{name:/Check readiness/}).waitFor();
     await studio.getByRole('button',{name:'Check the page: verify-ready',exact:true}).waitFor();
+    await studio.getByRole('link',{name:'Recording',exact:true}).click();
+    await studio.getByRole('heading',{name:'Recording',level:1}).waitFor();
+    assert.equal(await studio.getByRole('button',{name:'Check the page: verify-ready',exact:true}).isVisible(),false,'other pages do not show the flow editor');
+    await studio.getByRole('link',{name:'Flows',exact:true}).click();
+    await studio.getByRole('button',{name:'Check the page: verify-ready',exact:true}).waitFor();
     assert.deepEqual([...requestOrigins],[studioOrigin],'browser loads Studio without third-party requests');
     const browserSecrets=await page.evaluate(()=>({cookie:document.cookie,localStorage:localStorage.length,sessionStorage:sessionStorage.length}));
     assert.deepEqual(browserSecrets,{cookie:'',localStorage:0,sessionStorage:0},'session credentials are inaccessible to page scripts and browser storage');
