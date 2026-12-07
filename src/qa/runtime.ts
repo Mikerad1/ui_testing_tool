@@ -697,6 +697,13 @@ export class QaProjectRuntime {
     } catch (error) { throw toQaMcpError(error); }
   }
 
+  recoverExecutionPass(projectInput: QaProjectIdentity, input: import('./persistence.js').QaPassRecoveryInput, authorizationId?: string) {
+    try {
+      const project = this.#assertMcpProject(projectInput);
+      return this.#store.qa.recoverExecutionPass(project, input, authorizationId);
+    } catch (error) { throw toQaMcpError(error); }
+  }
+
   async #mcpExecutionRecord(input: McpQaExecutionRecordRequest, context: QaMcpOperationContext): Promise<McpQaExecutionRecordResponse> {
     try {
       const request = McpQaExecutionRecordRequestSchema.parse(input);
