@@ -469,13 +469,13 @@ test('snapshot budget truncation is reported separately from linked pull-request
   assert.equal(linkedList.snapshot_truncated, false);
 });
 
-test('deduplicates multiple work-item links across allowlisted repositories', async () => {
+test('resolves and deduplicates literal and encoded work-item PR links across allowlisted repositories', async () => {
   const secondRepo = { project_id: 'ADO Project', repository: 'second-repo' };
   const repositories = [defaultRepo, secondRepo];
   const links = [
     { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/repo-guid/101' },
-    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/repo-guid/101' },
-    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid/second-guid/7' },
+    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid%2Frepo-guid%2F101' },
+    { rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: 'vstfs:///Git/PullRequestId/project-guid%2fsecond-guid%2f7' },
   ];
   const server = fakeAzureDevOps({
     pullRequests: {
@@ -496,6 +496,17 @@ test('deduplicates multiple work-item links across allowlisted repositories', as
   assert.equal(result.out_of_scope_references, 0);
   assert.equal(result.incomplete_references, 0);
   assert.equal(server.calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false);
+});
+
+test('rejects malformed encoded work-item PR links before any PR request', async () => {
+  const payloads = ['project-guid%252Frepo-guid%252F101', 'project-guid%2Frepo-guid%2F101%2Fextra', 'project-guid%2Frepo%252Fguid%2F101', 'project-guid%2Frepo%ZZ%2F101'];
+  const relations = payloads.map(payload => ({ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/${payload}` }));
+  const { instance, calls } = adapter({ workItems: { 42: { ...defaultWorkItem(42), relations } } });
+  const result = await instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
+
+  assert.equal(result.linked_pull_request_count, 0);
+  assert.equal(result.incomplete_references, payloads.length);
+  assert.equal(calls.length, 1, 'only the work item was fetched');
 });
 
 test('reports absent, malformed, and out-of-scope work-item pull-request relations without fallback', async () => {
