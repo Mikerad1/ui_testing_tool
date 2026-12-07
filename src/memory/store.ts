@@ -29,8 +29,8 @@ export class BackfillRecordReadError extends Error { constructor(){super('Stored
 export type WorkflowRecallContext={goal:string;currentUrl:string;role?:string;environment?:string;limit?:number;trustYamlSeeds?:boolean};
 export type MemoryReadOptions={trustYamlSeeds?:boolean};
 type RecallNode={id:string;stable_key:string;canonical_key:string;display_name:string;attributes_json:string;origin:string;verification_status:string;confidence:number;conflict_status:string;tombstone:number;updated_at:string};
-const WORKFLOW_ACTIONS=new Set(['navigate','click','fill','press','select','type','keyboard','upload','wait','assert','screenshot','decision']);
-const WORKFLOW_ERROR_CODES=new Set(['precondition_failed','missing_variable','timeout','approval_denied','revision_conflict','navigation_denied','target_invalid','assertion_failed','action_failed','interrupted']);
+const WORKFLOW_ACTIONS=new Set(['navigate','click','fill','press','select','type','keyboard','upload','wait','assert','screenshot','decision','choice']);
+const WORKFLOW_ERROR_CODES=new Set(['precondition_failed','missing_variable','timeout','approval_denied','revision_conflict','navigation_denied','target_invalid','assertion_failed','choice_unmatched','choice_stale','choice_disabled','choice_missing','choice_duplicate','action_failed','interrupted']);
 const ASSERTION_CAPTURE_CODES=new Set(['quota_exceeded','capture_failed']);
 const isWorkflowTimestamp=(value:string)=>value.length<=100&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
 const SAFE_PRAGMAS=new Set(['foreign_key_check','integrity_check','quick_check','schema_version','user_version']);
@@ -95,7 +95,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=21;
+export const CURRENT_SCHEMA_VERSION=22;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -396,6 +396,27 @@ export class Store {
         INSERT INTO schema_migrations VALUES(21,datetime('now'));`);
         if(this.#database.prepare('PRAGMA foreign_key_check').all().length)throw Error('Cannot migrate v21: workflow run state foreign-key validation failed');
       })();
+    if(!has(22))this.#database.transaction(()=>{
+      this.#database.exec(`ALTER TABLE workflow_step_attempts RENAME TO workflow_step_attempts_v21;
+        CREATE TABLE workflow_step_attempts(
+          project_id TEXT NOT NULL,run_id TEXT NOT NULL,step_id TEXT NOT NULL CHECK(length(step_id) BETWEEN 1 AND 100),
+          ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 101),attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 3),
+          action TEXT NOT NULL CHECK(action IN ('navigate','click','fill','press','select','type','keyboard','upload','wait','assert','screenshot','decision','choice')),
+          status TEXT NOT NULL CHECK(status IN ('running','passed','failed','interrupted')),
+          started_at TEXT NOT NULL CHECK(length(started_at) BETWEEN 1 AND 100),finished_at TEXT,
+          duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms BETWEEN 0 AND 10000000),
+          error_code TEXT CHECK(error_code IS NULL OR error_code IN ('precondition_failed','missing_variable','timeout','approval_denied','revision_conflict','navigation_denied','target_invalid','assertion_failed','choice_unmatched','choice_stale','choice_disabled','choice_missing','choice_duplicate','action_failed','interrupted')),
+          assertion_passed INTEGER CHECK(assertion_passed IS NULL OR assertion_passed IN (0,1)),
+          observed_count INTEGER CHECK(observed_count IS NULL OR observed_count BETWEEN 0 AND 100000),
+          artifact_ref TEXT CHECK(artifact_ref IS NULL OR length(artifact_ref)<=1000),
+          PRIMARY KEY(project_id,run_id,step_id,attempt),UNIQUE(project_id,run_id,ordinal,attempt),FOREIGN KEY(project_id,run_id) REFERENCES runs(project_id,id)
+        );
+        INSERT INTO workflow_step_attempts SELECT * FROM workflow_step_attempts_v21;
+        DROP TABLE workflow_step_attempts_v21;
+        CREATE INDEX workflow_step_attempts_run_order ON workflow_step_attempts(project_id,run_id,ordinal,attempt);
+        INSERT INTO schema_migrations VALUES(22,datetime('now'));`);
+      if(this.#database.prepare('PRAGMA foreign_key_check').all().length)throw Error('Cannot migrate v22: workflow step attempt foreign-key validation failed');
+    })();
   }
   close(){this.#database.close();}
   #yamlNodeOwnedSql(alias:string):string{return `EXISTS(SELECT 1 FROM yaml_ownership y JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path WHERE y.project_id=${alias}.project_id AND y.environment=${alias}.environment AND y.entity_id=${alias}.id AND y.entity_type=${alias}.type AND y.entity_key=${alias}.canonical_key AND y.tombstone=0 AND y.conflict_status='none' AND y.hash=${alias}.content_hash AND ys.active=1 AND ys.hash=y.hash)`;}

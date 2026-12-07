@@ -20,8 +20,9 @@ export function readWorkflowFiles(files: Array<{ path: string; content: string; 
 
 export function dumpWorkflow(doc: WorkflowDoc): string { return stringify(doc, { indent: 2, lineWidth: 108 }); }
 
-export function nodeKind(step: any): 'action' | 'decision' | 'run_flow' | 'verify' | 'unsupported' {
+export function nodeKind(step: any): 'action' | 'decision' | 'choice' | 'run_flow' | 'verify' | 'unsupported' {
   if (step.action === 'decision') return 'decision';
+  if (step.action === 'choice') return 'choice';
   if (step.action === 'run_flow') return 'run_flow';
   if (step.action === 'assert') return 'verify';
   if (['navigate', 'click', 'fill', 'type', 'press', 'select', 'scroll', 'wait'].includes(step.action)) return 'action';
@@ -31,6 +32,7 @@ export function nodeKind(step: any): 'action' | 'decision' | 'run_flow' | 'verif
 export function nodeTitle(step: any): string {
   if (typeof step.label === 'string' && step.label.trim()) return step.label.trim();
   if (step.action === 'decision') return 'Decision';
+  if (step.action === 'choice') return 'Branch on choice';
   if (step.action === 'run_flow') return 'Run flow';
   if (step.action === 'assert') return 'Verify';
   const labels: Record<string, string> = { navigate: 'Navigate', click: 'Click', fill: 'Fill field', type: 'Type text', press: 'Press key', select: 'Select option', scroll: 'Scroll', wait: 'Wait' };
@@ -38,8 +40,8 @@ export function nodeTitle(step: any): string {
 }
 
 export function changeWorkflowAction(step: Record<string, any>, action: string): void {
-  const defaults: Record<string, Record<string, any>> = { navigate: { path: '/' }, click: { target: { by: 'label', value: 'Button' } }, fill: { target: { by: 'label', value: 'Field' }, value: '' }, type: { target: { by: 'label', value: 'Field' }, value: '' }, press: { target: { by: 'label', value: 'Field' }, key: 'Enter' }, select: { target: { by: 'label', value: 'Field' }, value: '' }, scroll: { direction: 'down' }, wait: { condition: 'visible', target: { by: 'label', value: 'Element' } } };
-  const knownStepFields = ['action', 'path', 'target', 'value', 'key', 'direction', 'amount', 'condition', 'max_attempts', 'expected', 'match', 'capture_as', 'variable', 'operator', 'on_true', 'on_false', 'workflow_id', 'inputs', 'outputs'];
+  const defaults: Record<string, Record<string, any>> = { navigate: { path: '/' }, click: { target: { by: 'label', value: 'Button' } }, fill: { target: { by: 'label', value: 'Field' }, value: '' }, type: { target: { by: 'label', value: 'Field' }, value: '' }, press: { target: { by: 'label', value: 'Field' }, key: 'Enter' }, select: { target: { by: 'label', value: 'Field' }, value: '' }, scroll: { direction: 'down' }, wait: { condition: 'visible', target: { by: 'label', value: 'Element' } }, choice: { target: { by: 'role', role: 'combobox', name: 'Choice control' }, branches: [{ id: 'choice-a', label: 'First option', match: { value: 'first' }, next: 'continue' }, { id: 'choice-b', label: 'Second option', match: { value: 'second' }, next: 'continue' }] } };
+  const knownStepFields = ['action', 'path', 'target', 'value', 'key', 'direction', 'amount', 'condition', 'max_attempts', 'expected', 'match', 'capture_as', 'variable', 'operator', 'on_true', 'on_false', 'branches', 'fallback', 'workflow_id', 'inputs', 'outputs'];
   for (const key of knownStepFields) delete step[key];
   Object.assign(step, { action }, defaults[action] ?? {});
 }
@@ -47,6 +49,8 @@ export function changeWorkflowAction(step: Record<string, any>, action: string):
 export function flowEdges(doc: WorkflowDoc): FlowEdge[] {
   if (doc.control_flow) return doc.steps.flatMap(step => step.action === 'decision'
     ? [{ from: step.id, to: step.on_true, label: 'Yes' }, { from: step.id, to: step.on_false, label: 'No' }]
+    : step.action === 'choice'
+      ? [...step.branches.map((branch: any) => ({ from: step.id, to: branch.next, label: branch.label })), ...(step.fallback ? [{ from: step.id, to: step.fallback.next, label: step.fallback.label }] : [])]
     : step.next ? [{ from: step.id, to: step.next }] : []);
   return doc.steps.slice(0, -1).map((step, index) => ({ from: step.id, to: doc.steps[index + 1]!.id }));
 }
@@ -58,6 +62,18 @@ export function connectGraph(doc: WorkflowDoc, startIfMissing = true): void {
     for (let index = 0; index < steps.length - 1; index++) steps[index]!.next = steps[index + 1]!.id;
   }
   if (startIfMissing && !doc.control_flow.start && doc.steps[0]) doc.control_flow.start = doc.steps[0].id;
+}
+
+/** Replace a recorder's fixed select action with a value-free, read-only choice router. */
+export function replaceFixedSelectWithChoice(doc: WorkflowDoc, stepId: string): boolean {
+  const step=doc.steps.find(item=>item.id===stepId) as any;if(!step||step.action!=='select')return false;
+  connectGraph(doc);const target=structuredClone(step.target);let next=step.next;
+  if(!next){let n=1;do{next=`step_${n++}`;}while(doc.steps.some(item=>item.id===next));doc.steps.push({id:next,label:'Continue after choice',action:'assert',condition:'visible',target} as any);}
+  const branchIds=new Set(doc.steps.flatMap(item=>item.action==='choice'?item.branches.map((branch:any)=>branch.id):[]));let n=1,first='',second='';do{first=`branch_${n++}`;}while(branchIds.has(first));do{second=`branch_${n++}`;}while(branchIds.has(second));
+  step.action='choice';delete step.value;delete step.next;
+  step.branches=[{id:first,label:'First option (edit annotation)',match:{value:'REPLACE_WITH_STABLE_VALUE'},next},{id:second,label:'Second option (edit annotation)',match:{value:'REPLACE_WITH_STABLE_VALUE'},next}];
+  delete step.fallback;step.notes=[step.notes,'Read-only branch point. Restore alternate test states manually; this node never selects an option.'].filter(Boolean).join(' ').slice(0,1000);
+  return true;
 }
 
 export function automaticLayout(doc: WorkflowDoc): Record<string, DiagramPoint> {

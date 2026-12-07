@@ -65,6 +65,8 @@ export const KNOWLEDGE_FORM_COVERAGE = [
   'workflow.steps[].amount', 'workflow.steps[].condition', 'workflow.steps[].expected', 'workflow.steps[].match',
   'workflow.steps[].capture_as', 'workflow.steps[].max_attempts', 'workflow.steps[].variable', 'workflow.steps[].operator',
   'workflow.steps[].on_true', 'workflow.steps[].on_false', 'workflow.steps[].workflow_id',
+  'workflow.steps[].branches[].id', 'workflow.steps[].branches[].label', 'workflow.steps[].branches[].match.value', 'workflow.steps[].branches[].match.target.by', 'workflow.steps[].branches[].match.target.value', 'workflow.steps[].branches[].next',
+  'workflow.steps[].fallback.label', 'workflow.steps[].fallback.next', 'workflow.steps[].fallback.reviewed',
   'workflow.steps[].inputs.*', 'workflow.steps[].outputs.*', 'workflow.on_failure.capture[]',
 ] as const;
 export const KNOWLEDGE_FIXED_OR_GENERATED = [

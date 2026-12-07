@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import type { SnapshotElement } from '../browser/snapshot.js';
 
 export type DiscoveryLocator = { by: 'role' | 'label' | 'placeholder' | 'test_id' | 'text' | 'css'; role?: string; name?: string; value?: string; exact?: boolean };
-export type RawChoice = { label: string; value?: string; selected: boolean; disabled: boolean };
+export type RawChoice = { label: string; value?: string; match_target?: { by: 'test_id'; value: string }; selected: boolean; disabled: boolean };
 export type RawChoiceGroup = { kind: 'select' | 'radio' | 'custom_select' | 'custom_radio'; label: string; locator?: DiscoveryLocator; member_ids?: string[]; options: RawChoice[]; complete: boolean; visible: boolean; enabled: boolean; unique: boolean };
-export type DiscoveryControl = { id: string; label: string; type: string; role: string; locator: DiscoveryLocator; visible: boolean; enabled: boolean; locator_review_required?: boolean; options?: Array<{ id: string; label: string; value?: string; locator: DiscoveryLocator; selected: boolean; disabled: boolean; locator_review_required?: boolean }>; options_complete?: boolean; note?: string };
+export type DiscoveryControl = { id: string; label: string; type: string; role: string; locator: DiscoveryLocator; visible: boolean; enabled: boolean; locator_review_required?: boolean; options?: Array<{ id: string; label: string; value?: string; match_target?: { by: 'test_id'; value: string }; locator: DiscoveryLocator; selected: boolean; disabled: boolean; locator_review_required?: boolean }>; options_complete?: boolean; note?: string };
 export type DiscoveredScreen = { id: string; name: string; route: string; controls: DiscoveryControl[]; partial: boolean; skipped: number; unsupported: number; revision: number };
 
 const secretName = /(?:password|passcode|secret|token|credential|authorization|api.?key|private.?key)/i;
@@ -78,11 +78,11 @@ function safeOptions(group: RawChoiceGroup): { options: DiscoveryControl['option
   for (const option of group.options.slice(0, 80)) {
     const label = cleanText(option.label);
     if (!label) { complete = false; continue; }
-    const value = safeChoiceValue(option.value,label), identity = value ?? label;
+    const value = safeChoiceValue(option.value,label),matchTarget=option.match_target&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(option.match_target.value)&&!secretName.test(option.match_target.value)&&!highEntropy.test(option.match_target.value)?option.match_target:undefined, identity = value ?? matchTarget?.value ?? label;
     const duplicate = (used.get(identity) ?? 0) + 1; used.set(identity, duplicate);
     const id = `option_${digest(`${group.kind}|${identity}|${duplicate}`)}`;
     const ambiguous=(labelCounts.get(label)??0)>1;if(ambiguous)complete=false;
-    options.push({ id, label, ...(value ? { value } : {}), locator: { by: 'role', role: group.kind.includes('radio') ? 'radio' : 'option', name: label, exact: true }, selected: option.selected === true, disabled: option.disabled === true,locator_review_required:ambiguous });
+    options.push({ id, label, ...(value ? { value } : {}), ...(matchTarget?{match_target:matchTarget}:{}),locator: { by: 'role', role: group.kind.includes('radio') ? 'radio' : 'option', name: label, exact: true }, selected: option.selected === true, disabled: option.disabled === true,locator_review_required:ambiguous });
   }
   if (group.options.length > 80) complete = false;
   return { options, complete };
