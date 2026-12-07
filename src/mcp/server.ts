@@ -41,7 +41,7 @@ import {
   McpQaValidateRequestSchema, McpQaValidateResponseSchema,
   McpQaXrayCreateTestsRequestSchema, McpQaXrayCreateTestsResponseSchema,
   McpQaReviewRequestSchema, McpQaReviewResponseSchema,
-  McpQaStartRequestSchema, McpQaStartResponseSchema,
+  McpQaStartRequestSchema, McpQaStartResponseSchema, QaJiraIssueSelectionFields, normalizeQaJiraIssueSelection,
   McpQaStatusRequestSchema, McpQaStatusResponseSchema,
   AzureDevOpsWorkItemIdSchema,
   type QaProjectIdentity,
@@ -383,13 +383,15 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       };
       const qaPageLimit=(project:ServeProject,requested:number|undefined)=>Math.min(requested??10,25,project.config.qa!.limits.max_result_page_size);
       const qaByteLimit=(project:ServeProject)=>()=>project.config.qa!.limits.max_result_page_bytes;
-      const qaStartToolSchema=z.object({issue_key:z.string().min(1).max(25).refine(value=>value===value.trim()&&/^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),'Expected a Jira issue key in PROJECT-123 form'),azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),request_id:z.string().min(1).max(256).optional()}).strict();
+      const qaStartToolSchema=z.object({...QaJiraIssueSelectionFields,azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),request_id:z.string().min(1).max(256).optional()}).strict();
       if(qaProjectsEnabled&&(options.qaWorkflowProvider||qaRuntimes.size>0)&&options.qaProfile!=='legacy'){
-        strictTool('qa_start','Start an asynchronous QA draft for one exact Jira issue key. Projects mapped to Azure DevOps require azure_devops_work_item_id. Repeating a supplied request_id with identical inputs is idempotent.',qaStartToolSchema,async a=>{
+        strictTool('qa_start','Start one asynchronous QA draft using issue_key or issue_keys (1-10 unique keys from one Jira project). Only listed tickets become requirements. Projects mapped to Azure DevOps require azure_devops_work_item_id. Repeating a supplied request_id with identical inputs is idempotent.',qaStartToolSchema,async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
-          const jiraProjectKey=a.issue_key.slice(0,a.issue_key.lastIndexOf('-'));
+          const selection=normalizeQaJiraIssueSelection(a);
+          if(!selection)throw new QaMcpError('invalid_request','Supply either issue_key or issue_keys (1–10 unique keys from one Jira project).');
+          const jiraProjectKey=selection[0]!.slice(0,selection[0]!.lastIndexOf('-'));
           if(requiresAzureDevOpsWorkItemId(project.config.qa,jiraProjectKey)&&a.azure_devops_work_item_id===undefined)qaError('invalid_request',`Jira project ${jiraProjectKey} uses Azure DevOps. Provide azure_devops_work_item_id as a positive 32-bit integer before starting QA.`);
-          const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,issue_key:a.issue_key,...(a.azure_devops_work_item_id===undefined?{}:{azure_devops_work_item_id:a.azure_devops_work_item_id}),...(a.request_id?{request_id:a.request_id}:{})});
+          const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,...(a.issue_keys===undefined?{issue_key:a.issue_key}:{issue_keys:selection}),...(a.azure_devops_work_item_id===undefined?{}:{azure_devops_work_item_id:a.azure_devops_work_item_id}),...(a.request_id?{request_id:a.request_id}:{})});
           return qaResponse(McpQaStartResponseSchema,await port.start(request,qaContext(project)),project);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_status','Read the current QA stage, lifecycle, counts and blockers without advancing or restarting the run.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
@@ -488,7 +490,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
          return runtime;
        };
        if(qaRuntimes.size>0&&options.qaProfile==='legacy'){
-         strictTool('qa_start','Start a durable QA run for exactly one Jira issue key. Projects mapped to Azure DevOps require azure_devops_work_item_id. Reuse the same request fields when retrying.',z.object({issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),requested_at:z.string().datetime({offset:true}),max_scenarios:z.number().int().min(1).max(100).optional(),max_evidence_chunks:z.number().int().min(0).max(500).optional()}).strict(),a=>qaRuntime().start(a,'umb-mcp'));
+         strictTool('qa_start','Start one durable QA run for the selected Jira issues using issue_key or issue_keys. Projects mapped to Azure DevOps require azure_devops_work_item_id. Reuse the same request fields when retrying.',z.object({...QaJiraIssueSelectionFields,azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),environment_id:z.string().min(1).max(128),idempotency_key:z.string().min(1).max(256),requested_at:z.string().datetime({offset:true}),max_scenarios:z.number().int().min(1).max(100).optional(),max_evidence_chunks:z.number().int().min(0).max(500).optional()}).strict(),a=>qaRuntime().start(a,'umb-mcp'));
          strictTool('qa_status','Read bounded lifecycle and progress summary for a project-scoped QA run.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128)}).strict(),a=>qaRuntime().status(a));
          strictTool('qa_result','Read one bounded page of QA scenario summaries and coverage.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(25).optional()}).strict(),a=>qaRuntime().result(a));
          strictTool('qa_scenario_page','Read a bounded page of selected, validated BDD scenarios and its immutable scenario-set revision. Context packs and source text are never returned.',z.object({run_id:z.string().min(1).max(128),environment_id:z.string().min(1).max(128),scenario_ids:z.array(z.string().min(1).max(128)).min(1).max(100),cursor:z.string().min(1).max(256).optional(),page_size:z.number().int().min(1).max(5).optional()}).strict(),a=>qaRuntime().scenarioPage(a));
