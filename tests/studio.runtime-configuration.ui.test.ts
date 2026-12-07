@@ -30,10 +30,13 @@ test('runtime configuration workbench previews changes before applying through t
     browser = await chromium.launch({ headless: true, ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
     const page = await browser.newPage();
     page.setDefaultTimeout(4000);
-    await page.goto(`${origin}/studio/`);
+    await page.goto(`${origin}/studio/#instance`);
     await page.getByLabel('Operator code').fill(operatorCode);
     await page.getByRole('button', { name: 'Open Studio' }).click();
-    await page.locator('.runtime-drawer > summary').filter({ hasText: 'Runtime configuration' }).click();
+    await page.getByRole('heading', { name: 'Flows', level: 1 }).waitFor();
+    assert.equal(new URL(page.url()).hash, '', 'an unavailable instance route falls back to Flows');
+    assert.equal(await page.getByRole('link', { name: 'Shared instance', exact: true }).isVisible(), false);
+    await page.getByRole('link', { name: 'Runtime config' }).click();
     const displayName = page.getByLabel('Display name');
     await displayName.waitFor({ state: 'visible' });
     assert.equal(await displayName.inputValue(), 'Demo app');

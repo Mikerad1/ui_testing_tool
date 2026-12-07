@@ -1,6 +1,6 @@
 # Studio runtime configuration
 
-Studio's **Runtime configuration** panel compares the validated configuration currently used by the selected project with the latest on-disk YAML. It never reads or returns `.env` contents. Environment-variable references are redacted, as are URL credentials and query strings. Pending settings remain visibly pending with the action needed to apply them.
+Open **Runtime config** in the Studio sidebar or **Navigate** menu. The **Runtime configuration** editor compares the validated configuration currently used by the selected project with the latest on-disk YAML. It never reads or returns `.env` contents. Environment-variable references are redacted, as are URL credentials and query strings. Pending settings remain visibly pending with the action needed to apply them.
 
 ## Apply points
 
