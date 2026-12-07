@@ -25,12 +25,15 @@ test('Studio records operator-only safe actions, preserves a full-document link 
   const root=await mkdtemp(path.join(os.tmpdir(),'umb-studio-recording-'));
   const foreign=createServer((_request,response)=>response.writeHead(200,{'content-type':'text/html'}).end('<h1>Authorized alternate fixture</h1>'));
   const foreignPort=await listen(foreign),foreignOrigin=`http://127.0.0.1:${foreignPort}`;
-  let reviewCount=0;const app=createServer((request,response)=>{
+  let reviewCount=0,holdHome:((send:()=>void)=>void)|undefined;const app=createServer((request,response)=>{
+    const servePage=()=>{
     if(request.method==='POST'&&request.url==='/review'){reviewCount++;response.writeHead(200,{'content-type':'text/plain'}).end('reviewed');return;}
     const page=request.url==='/invoice/new'
       ? `<!doctype html><title>Invoice</title><main><h1>New invoice</h1><label for="note">Invoice note</label><input id="note" type="text"><label for="secret">Password</label><input id="secret" type="password"><label for="kind">Invoice type</label><select id="kind" role="listbox" size="2"><option value="credit">Credit invoice</option><option value="debit">Debit invoice</option></select><div id="editor" contenteditable="true" aria-label="Rich notes"></div><button type="button" id="review" onclick="fetch('/review',{method:'POST'})">Review invoice</button><button type="button">MCP action</button><a href="${foreignOrigin}/outside">External site</a></main>`
       : `<!doctype html><title>Home</title><main><h1>Home</h1><a href="/invoice/new">New invoice</a><a target="_blank" href="/invoice/new">Open invoice in new tab</a><button type="button">MCP action</button></main>`;
     response.writeHead(200,{'content-type':'text/html'}).end(page);
+    };
+    if(request.url==='/home'&&holdHome){const wait=holdHome;holdHome=undefined;wait(servePage);}else servePage();
   });
   const appPort=await listen(app),origin=`http://127.0.0.1:${appPort}`,probe=createServer(),mcpPort=await listen(probe);await close(probe);
   const tokenEnv=`UMB_STUDIO_RECORD_TOKEN_${process.pid}_${Date.now()}`,priorToken=process.env[tokenEnv],token=`fixture-token-${Date.now()}`,operatorCode='local-recording-operator';process.env[tokenEnv]=token;
@@ -39,25 +42,72 @@ test('Studio records operator-only safe actions, preserves a full-document link 
   await writeFile(path.join(knowledgeRoot,'application.yaml'),`schema_version: 1\nkind: application\nid: fixture-app\nname: Fixture app\nbase_url: ${origin}/home\n`);
   await writeFile(configPath,`version: 1\nproject:\n  id: record-fixture\n  name: Recording fixture\n  base_url: ${origin}/home\nserver:\n  host: 127.0.0.1\n  port: ${mcpPort}\n  auth:\n    mode: token\n    token_env: ${tokenEnv}\nbrowser:\n  engine: chromium\n  headless: true\n  allowed_origins:\n    - ${foreignOrigin}\nmemory:\n  database: ./.umb/memory.sqlite\nknowledge:\n  path: ./knowledge\n`);
   const config={version:1,project:{id:'record-fixture',name:'Recording fixture',base_url:`${origin}/home`},server:{host:'127.0.0.1',port:mcpPort,auth:{mode:'token',token_env:tokenEnv}},browser:{engine:'chromium',headless:true,viewport:{width:900,height:700},allowed_origins:[foreignOrigin]},memory:{database},knowledge:{path:knowledgeRoot}} as Config;
-  const store=new Store(database,'record-fixture'),learningWriter=testWriter(store),browsers:BrowserController[]=[],project={config,store,learningWriter,projectRoot,configPath,knowledgeRoot,createBrowser:()=>{const browser=new BrowserController(config,projectRoot);browsers.push(browser);return browser;}};
+  let failCreation=false;const pendingHome:{send?:()=>void}={};
+  const store=new Store(database,'record-fixture'),learningWriter=testWriter(store),browsers:BrowserController[]=[],project={config,store,learningWriter,projectRoot,configPath,knowledgeRoot,createBrowser:()=>{if(failCreation){failCreation=false;throw Error('fixture browser construction failure');}const browser=new BrowserController(config,projectRoot);browsers.push(browser);return browser;}};
   let stopServer:(()=>Promise<void>)|undefined,client:Client|undefined,transport:StreamableHTTPClientTransport|undefined,uiBrowser:Awaited<ReturnType<typeof chromium.launch>>|undefined,mcpEndpoint:string|undefined,mcpSessionId:string|undefined;
   try{
     await reconcile(knowledgeRoot,store,learningWriter);
-    stopServer=await serve(config,store,new BrowserController(config,projectRoot),{projects:[project],studioRoot:path.resolve('dist/studio/browser'),studioOperatorCode:operatorCode,studioAllowHeadlessRecordingTests:true,idleTimeoutMs:30000});
+    stopServer=await serve(config,store,new BrowserController(config,projectRoot),{projects:[project],studioRoot:path.resolve('dist/studio/browser'),studioOperatorCode:operatorCode,studioAllowHeadlessRecordingTests:true,maxBrowserContexts:1,idleTimeoutMs:30000});
     const studioOrigin=`http://127.0.0.1:${mcpPort}`,api=`${studioOrigin}/studio/api`;
     uiBrowser=await chromium.launch({headless:true,...(process.env.UMB_CHROMIUM_PATH?{executablePath:process.env.UMB_CHROMIUM_PATH}:{}),args:['--no-sandbox']});const studioPage=await uiBrowser.newPage();studioPage.setDefaultTimeout(7000);
     await studioPage.goto(`${studioOrigin}/studio/`);await studioPage.getByLabel('Operator code').fill(operatorCode);await studioPage.getByRole('button',{name:'Open Studio'}).click();await studioPage.getByRole('heading',{name:/Choose a workspace/}).waitFor();await studioPage.getByRole('button',{name:/Recording fixture/}).click();await studioPage.getByRole('heading',{name:'Flows'}).waitFor();
     const cookieEntry=(await studioPage.context().cookies()).find(item=>item.name==='umb_studio_session');assert(cookieEntry);const cookie=`${cookieEntry.name}=${cookieEntry.value}`;
     const before=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;assert.equal(before.headless,false,'only the private fixture seam makes this local headless Chromium session eligible');assert.equal(before.browser_sessions.length,0);
 
+    const recorder=studioPage.locator('umb-flow-recording'),writeHeaders={origin:studioOrigin,cookie,'content-type':'application/json'};
+    const postBrowser=(action:'start'|'close')=>fetch(`${api}/flow-recording/browser-session/${action}`,{method:'POST',headers:writeHeaders,body:JSON.stringify({project_id:'record-fixture'})});
+    const holdNextHome=()=>new Promise<void>(resolve=>{holdHome=send=>{pendingHome.send=send;resolve();};});
+    failCreation=true;
+    assert.equal((await postBrowser('start')).status,409,'construction failure releases the sole recording-browser slot');
+
+    const homeRequested=holdNextHome();
+    const startClick=recorder.getByRole('button',{name:'Open recording browser'}).click();
+    await Promise.race([homeRequested,startClick.then(()=>homeRequested)]);
+    const concurrentStart=postBrowser('start');
+    pendingHome.send?.();pendingHome.send=undefined;
+    await startClick;
+    await recorder.getByText(/Dedicated recording browser opened/).waitFor();
+    assert.equal((await concurrentStart).status,200,'repeated launches reuse the dedicated browser');
+    assert.equal(browsers.length,1,'concurrent launches created only one controller');
+    let view=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;
+    assert.equal(view.browser_sessions.length,1,'no MCP client is needed');
+    const studioRecorderBrowser=browsers[0];assert(studioRecorderBrowser);assert.equal(new URL(studioRecorderBrowser.page.url()).pathname,'/home');
+    await recorder.getByLabel('Flow name').fill('Studio-only recording');
+    await recorder.getByRole('button',{name:'Start recording',exact:true}).click();await recorder.getByText('Recording',{exact:true}).waitFor();
+    await studioRecorderBrowser.page.getByRole('link',{name:'New invoice'}).click();await studioRecorderBrowser.page.waitForURL('**/invoice/new');
+    await studioRecorderBrowser.page.getByLabel('Invoice note').fill('STUDIO_ONLY_SECRET_SENTINEL');
+    await recorder.getByRole('button',{name:'Pause'}).click();await recorder.getByText('Paused',{exact:true}).waitFor();
+    const closed=await(await postBrowser('close')).json() as any;
+    assert.ok(closed.steps.some((step:any)=>step.kind==='click'&&step.label==='New invoice'));
+    assert.equal(closed.status,'ended','closing while paused makes the captured steps reviewable');
+    assert(!JSON.stringify(closed).includes('STUDIO_ONLY_SECRET_SENTINEL'),'typed text stays private in the independent browser too');
+    assert.equal(studioRecorderBrowser.browser.isConnected(),false);
+
+    const racedHomeRequested=holdNextHome(),staleLaunch=postBrowser('start');
+    await racedHomeRequested;
+    const selectStudioProject=(projectId:string|null)=>fetch(`${api}/project`,{method:'POST',headers:writeHeaders,body:JSON.stringify({project_id:projectId})});
+    const clearProject=selectStudioProject(null);
+    for(let attempt=0;attempt<30;attempt++){
+      const state=await (await fetch(`${api}/session`,{headers:{cookie}})).json() as any;
+      if(state.selected_project_id===null)break;
+      if(attempt===29)assert.fail('Studio did not observe the project change');
+      await tick();
+    }
+    pendingHome.send?.();pendingHome.send=undefined;
+    assert.equal((await staleLaunch).status,409,'in-flight creation cannot publish a browser after project change');
+    assert.equal((await clearProject).status,200);
+    assert.equal(browsers[1]?.browser.isConnected(),false,'the stale launch closed and released capacity');
+    assert.equal((await selectStudioProject('record-fixture')).status,200);
+    await studioPage.reload();await studioPage.getByRole('heading',{name:'Flows'}).waitFor();
+
     mcpEndpoint=`${studioOrigin}/mcp`;
     transport=new StreamableHTTPClientTransport(new URL(mcpEndpoint),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>{const response=await fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}});mcpSessionId=response.headers.get('mcp-session-id')??mcpSessionId;return response;}});
     client=new Client({name:'studio-recording-fixture',version:'1'});await client.connect(transport);
     const projectResult=await client.callTool({name:'project_select',arguments:{project_id:'record-fixture'}}) as any;assert.equal(projectResult.structuredContent.ok,true);
     const navigation=await client.callTool({name:'browser_navigate',arguments:{url:`${origin}/home`,wait_until:'domcontentloaded'}}) as any;assert.equal(navigation.structuredContent.ok,true);
-    const browser=browsers[0];assert(browser);
-    let view=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;assert.equal(view.browser_sessions.length,1);const candidate=view.browser_sessions[0].browser_session_id;
-    const recorder=studioPage.locator('umb-flow-recording');await recorder.getByLabel('Flow name').fill('Create invoice');await recorder.getByRole('button',{name:'Refresh'}).click();await recorder.locator('select[aria-label="Agent browser tab"]').selectOption(candidate);await recorder.getByRole('button',{name:'Start recording'}).click();await recorder.getByText('Recording',{exact:true}).waitFor();
+    const browser=browsers[2];assert(browser);
+    view=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;assert.equal(view.browser_sessions.length,1);const candidate=view.browser_sessions[0].browser_session_id;
+    await recorder.getByLabel('Flow name').fill('Create invoice');await recorder.getByRole('button',{name:'Refresh'}).click();await recorder.locator('select[aria-label="Recording browser tab"]').selectOption(candidate);await recorder.getByRole('button',{name:'Start recording'}).click();await recorder.getByText('Recording',{exact:true}).waitFor();
     const login2=await fetch(`${api}/session`,{method:'POST',headers:{origin:studioOrigin,'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})}),cookie2=(login2.headers.get('set-cookie')??'').split(';',1)[0]!;await fetch(`${api}/project`,{method:'POST',headers:{origin:studioOrigin,cookie:cookie2,'content-type':'application/json'},body:JSON.stringify({project_id:'record-fixture'})});const competing=await(await fetch(`${api}/flow-recording`,{headers:{cookie:cookie2}})).json() as any;
     const competingStart=await fetch(`${api}/flow-recording/start`,{method:'POST',headers:{origin:studioOrigin,cookie:cookie2,'content-type':'application/json'},body:JSON.stringify({project_id:'record-fixture',browser_session_id:competing.browser_sessions[0].browser_session_id,flow_name:'Competing recorder'})});assert.equal(competingStart.status,409,'a second Studio session cannot steal the exact browser recorder');
     view=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;assert.equal(view.status,'active','the first Studio owner remains recording after a competing claim');
@@ -98,6 +148,7 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     const logoutStart=await fetch(`${api}/flow-recording/start`,{method:'POST',headers:{origin:studioOrigin,cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'record-fixture',browser_session_id:view.browser_sessions[0].browser_session_id,flow_name:'Logout cleanup'})});assert.equal(logoutStart.status,200);
     const loggedOut=await fetch(`${api}/logout`,{method:'POST',headers:{origin:studioOrigin,cookie,'content-type':'application/json'},body:'{}'});assert.equal(loggedOut.status,200);for(let attempt=0;attempt<30&&(browser as any).operatorCapture;attempt++)await tick();assert.equal((browser as any).operatorCapture,undefined,'Studio sign-out asynchronously tears down capture without waiting for Studio polling');
   }finally{
+    pendingHome.send?.();
     await uiBrowser?.close().catch(()=>{});
     // Close the MCP transport/session before stopping its HTTP server, then close
     // each database handle before removing the temporary project (notably on Windows).

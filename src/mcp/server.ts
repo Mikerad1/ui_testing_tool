@@ -15,7 +15,7 @@ import { safePath } from '../config/config.js';
 import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
 import type { LearningWriter } from '../memory/learning-writer.js';
-import type { BrowserController } from '../browser/controller.js';
+import { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { reconcile } from '../knowledge/reconcile.js';
@@ -91,10 +91,11 @@ function reply(res: ServerResponse, status: number, message: string) { if (!res.
 
 export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
 
-type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>};
+type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
+type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
 type StudioDiscoveryCapture={projectId:string;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;browserSessionId?:string;currentScreenId?:string;lastRevision:number;screens:Map<string,DiscoveredScreen>;notice?:string};
 type StudioDiscoveryCandidate={mcpSessionId:string;tabId:string};
-type StudioFlowRecording={projectId:string;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;origin:string;flowId:string;flowName:string;startScreen?:string;startRoute:string;steps:RecordedBrowserAction[];overflow:boolean;notice?:string};
+type StudioFlowRecording={projectId:string;status:'active'|'paused'|'ended';browserSessionId?:string;tabId?:string;origin:string;flowId:string;flowName:string;startScreen?:string;startRoute:string;steps:RecordedBrowserAction[];overflow:boolean;notice?:string};
 const STUDIO_SESSION_COOKIE='umb_studio_session';
 const STUDIO_SESSION_TTL_MS=8*60*60*1000;
 const STUDIO_STATIC_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../studio/browser');
@@ -124,7 +125,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   if (!options.stdio && config.server.auth.mode === 'none') console.warn('WARNING: MCP HTTP authentication disabled');
   const sessions = new Map<string, Session>();
   const multiProject=Boolean(options.projects?.length);
-  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),...(options.configPath?{configPath:options.configPath}:{}),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>browser}];
+  const projects:ServeProject[]=options.projects??[{config,store,projectRoot:options.projectRoot??process.cwd(),...(options.configPath?{configPath:options.configPath}:{}),knowledgeRoot:options.knowledgeRoot??path.resolve(config.knowledge.path),...(options.learningWriter?{learningWriter:options.learningWriter}:{}),createBrowser:()=>new BrowserController(config,options.projectRoot??process.cwd())}];
   const projectById=new Map(projects.map(project=>[project.config.project.id,project]));
   const studioRoot=options.studioRoot??STUDIO_STATIC_ROOT;
   let studioAvailable=false;
@@ -135,7 +136,24 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const studioDiscoveryCandidates=new WeakMap<StudioAuthSession,Map<string,StudioDiscoveryCandidate>>();
   const studioFlowRecordings=new WeakMap<StudioAuthSession,StudioFlowRecording>();
   const studioFlowRecordingCandidates=new WeakMap<StudioAuthSession,Map<string,StudioDiscoveryCandidate>>();
-  const expireStudioAuth=(id:string,auth:StudioAuthSession,reason:string)=>{if(studioSessions.get(id)!==auth)return;if(auth.timer)clearTimeout(auth.timer);studioSessions.delete(id);const stop=auth.stopCapture;auth.stopCapture=undefined;void stop?.(reason).catch(()=>{});};
+  const studioRecordingJobs=new Set<Promise<unknown>>();
+  function queueStudioRecording<T>(auth:StudioAuthSession,run:()=>Promise<T>):Promise<T>{
+    const job=(auth.recordingQueue??Promise.resolve()).then(run,run);
+    auth.recordingQueue=job;studioRecordingJobs.add(job);
+    const done=()=>{studioRecordingJobs.delete(job);if(auth.recordingQueue===job)auth.recordingQueue=undefined;};
+    void job.then(done,done);
+    return job;
+  }
+  const studioAuthCurrent=(auth:StudioAuthSession,id:string|undefined,revision:number)=>!closing&&id!==undefined&&studioSessions.get(id)===auth&&auth.expiresAt>Date.now()&&auth.projectRevision===revision;
+  const expireStudioAuth=(id:string,auth:StudioAuthSession,reason:string)=>{
+    if(studioSessions.get(id)!==auth)return;
+    if(auth.timer)clearTimeout(auth.timer);
+    studioSessions.delete(id);
+    void queueStudioRecording(auth,async()=>{
+      await auth.stopCapture?.(reason).catch(()=>{});auth.stopCapture=undefined;
+      await closeStudioRecordingBrowser(auth,reason);
+    }).catch(()=>{});
+  };
   const studioOrigin=studioAvailable?`http://${config.server.host==='::1'?'[::1]':config.server.host}:${config.server.port}`:undefined;
   const studioDraftManagers=new Map<string,StudioDraftManager>();
   if(studioAvailable)for(const project of projects){
@@ -156,6 +174,23 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const maxBrowserContexts=options.maxBrowserContexts??8;
   if(!Number.isInteger(maxBrowserContexts)||maxBrowserContexts<1||maxBrowserContexts>64)throw Error('maxBrowserContexts must be an integer from 1 to 64');
   let activeBrowserContexts=0;
+  function recordingBrowserFor(auth:StudioAuthSession,id:string|undefined){
+    if(id===undefined)return;
+    const dedicated=auth.recordingBrowser;
+    return dedicated?.id===id?dedicated:sessions.get(id);
+  }
+  async function closeStudioRecordingBrowser(auth:StudioAuthSession,reason='The dedicated recording browser was closed. Captured steps are ready for review.'){
+    const browser=auth.recordingBrowser;if(!browser)return;
+    auth.recordingBrowser=undefined;browser.closed=true;
+    try{
+      const recording=studioFlowRecordings.get(auth);
+      if(recording?.browserSessionId===browser.id){
+        await auth.stopCapture?.(reason).catch(()=>{});
+        recording.status='ended';recording.browserSessionId=undefined;recording.tabId=undefined;recording.notice=reason;auth.stopCapture=undefined;
+      }
+      await browser.sessionBrowser.close().catch(()=>{});
+    }finally{activeBrowserContexts--;}
+  }
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 1) throw Error('idleTimeoutMs must be a positive finite number');
   let closing = false, pendingInitializers = 0, initializationDrain: (() => void) | undefined, activePosts=0,postDrain:(()=>void)|undefined,activeToolCalls=0,toolDrain:(()=>void)|undefined;
@@ -612,12 +647,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           let recording=studioFlowRecordings.get(auth);
           if(recording&&recording.projectId!==projectId){studioFlowRecordings.delete(auth);recording=undefined;}
           if(recording?.status==='active'){
-            const active=recording.mcpSessionId?sessions.get(recording.mcpSessionId):undefined,controller=active?.sessionBrowser;
+            const active=recordingBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
             let stopReason='';
-            if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId)stopReason='The agent browser session ended. Captured steps are still available for review.';
+            if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId)stopReason='The browser session ended. Captured steps are still available for review.';
             else if(controller.activeId!==recording.tabId)stopReason='The active browser tab changed. Recording stopped to keep steps tied to the original tab.';
             else if(!allowedDiscoveryPage(project,controller)||new URL(controller.page.url()).origin!==recording.origin)stopReason='The page left the authorized starting origin. Recording stopped without following it.';
-            if(stopReason){if(auth.stopCapture)await auth.stopCapture(stopReason).catch(()=>{});else await controller?.stopOperatorCapture().catch(()=>{});if(recording.status==='active'){recording.status='paused';recording.mcpSessionId=undefined;recording.tabId=undefined;recording.notice=stopReason;}}
+            if(stopReason){if(auth.stopCapture)await auth.stopCapture(stopReason).catch(()=>{});else await controller?.stopOperatorCapture().catch(()=>{});if(recording.status==='active'){recording.status='paused';recording.browserSessionId=undefined;recording.tabId=undefined;recording.notice=stopReason;}}
             else if(controller){
               const captured=await controller.operatorCaptureStatus();
               for(const raw of captured.events){const event=safeRecordedAction(raw,project.config.project.base_url);if(event&&recording.steps.length<100)recording.steps.push(event);else if(event)recording.overflow=true;}
@@ -627,15 +662,16 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           }
           const candidateMap=studioFlowRecordingCandidates.get(auth)??new Map<string,StudioDiscoveryCandidate>();studioFlowRecordingCandidates.set(auth,candidateMap);
           const eligible:Array<{mcpSessionId:string;tabId:string}>=[];
-          for(const active of sessions.values()){
+          const dedicated=auth.recordingBrowser;
+          for(const active of [...(dedicated?[dedicated]:[]),...sessions.values()]){
             const controller=active.sessionBrowser;
-            const selected=active.selectedProject;if(active.closed||active.browserOperations>0||!controller||!selected||selected.config.project.id!==projectId||(selected.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests)||(selected.config.browser.engine??'chromium')!=='chromium'||!allowedDiscoveryPage(project,controller))continue;
+            const selected=active.selectedProject;if(active.closed||active.browserOperations>0||!controller||!selected||selected.config.project.id!==projectId||(active!==dedicated&&selected.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests)||(selected.config.browser.engine??'chromium')!=='chromium'||!allowedDiscoveryPage(project,controller))continue;
             eligible.push({mcpSessionId:active.id,tabId:controller.activeId});
           }
           const activeTabs=new Map(eligible.map(item=>[item.mcpSessionId,item.tabId]));for(const[key,item]of candidateMap)if(activeTabs.get(item.mcpSessionId)!==item.tabId)candidateMap.delete(key);
           const sharedCandidates=studioDiscoveryCandidates.get(auth)??new Map<string,StudioDiscoveryCandidate>();
-          const browserSessions=eligible.map((item,index)=>{let key=[...sharedCandidates].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0]??[...candidateMap].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key)key=randomBytes(18).toString('base64url');candidateMap.set(key,item);return{browser_session_id:key,label:`Visible agent browser ${index+1} · active tab ${item.tabId}`};});
-          return{project_id:projectId,supported:(project.config.browser.engine??'chromium')==='chromium',headless:project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests,browser_sessions:browserSessions,status:recording?.status??'idle',flow_id:recording?.flowId,flow_name:recording?.flowName,start_screen:recording?.startScreen,start_route:recording?.startRoute,steps:recording?.steps??[],overflow:recording?.overflow??false,notice:recording?.notice??(project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests?'Recording needs a visible browser. Set browser.headless to false, restart UMB, then reconnect.':(project.config.browser.engine??'chromium')!=='chromium'?'Guided recording currently requires Chromium.':'')};
+          const browserSessions=eligible.map((item,index)=>{let key=[...sharedCandidates].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0]??[...candidateMap].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key)key=randomBytes(18).toString('base64url');candidateMap.set(key,item);return{browser_session_id:key,label:item.mcpSessionId===dedicated?.id?`Studio recording browser · active tab ${item.tabId}`:`Visible agent browser ${index+1} · active tab ${item.tabId}`};});
+          return{project_id:projectId,supported:(project.config.browser.engine??'chromium')==='chromium',headless:project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests,recording_browser_available:Boolean(dedicated&&!dedicated.sessionBrowser.page.isClosed()),browser_sessions:browserSessions,status:recording?.status??'idle',flow_id:recording?.flowId,flow_name:recording?.flowName,start_screen:recording?.startScreen,start_route:recording?.startRoute,steps:recording?.steps??[],overflow:recording?.overflow??false,notice:recording?.notice??((project.config.browser.engine??'chromium')!=='chromium'?'Guided recording currently requires Chromium.':'')};
         };
         const discoveryView=async(auth:StudioAuthSession)=>{
           const projectId=auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
@@ -678,7 +714,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!requireSameOriginWrite())return;
             let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
             if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.operator_code!=='string'||!sameSecret(body.operator_code,studioOperatorCode!)){studioJson(res,401,{error:'unauthorized'});return;}
-            const id=randomBytes(32).toString('base64url'),session:StudioAuthSession={expiresAt:Date.now()+STUDIO_SESSION_TTL_MS};
+            const id=randomBytes(32).toString('base64url'),session:StudioAuthSession={expiresAt:Date.now()+STUDIO_SESSION_TTL_MS,projectRevision:0};
             if(!multiProject)session.selectedProjectId=projects[0]!.config.project.id;
             studioSessions.set(id,session);session.timer=setTimeout(()=>expireStudioAuth(id,session,'Studio session expired. Recording stopped; review captured steps if you sign in again.'),STUDIO_SESSION_TTL_MS);session.timer.unref();
             res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=${Math.floor(STUDIO_SESSION_TTL_MS/1000)}`);
@@ -695,8 +731,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
             else{studioJson(res,404,{error:'unknown_project'});return;}
             if(previousProject!==session.selectedProjectId){
-              const recording=studioFlowRecordings.get(session);if(recording?.mcpSessionId)await session.stopCapture?.('Studio project changed. Recording stopped; start a new recording for the selected project.').catch(()=>{});session.stopCapture=undefined;
-              studioFlowRecordings.delete(session);studioFlowRecordingCandidates.delete(session);studioDiscoveryCaptures.delete(session);studioDiscoveryCandidates.delete(session);
+              session.projectRevision++;
+              await queueStudioRecording(session,async()=>{
+                await session.stopCapture?.('Studio project changed. Recording stopped; start a new recording for the selected project.').catch(()=>{});session.stopCapture=undefined;
+                await closeStudioRecordingBrowser(session);
+                studioFlowRecordings.delete(session);studioFlowRecordingCandidates.delete(session);studioDiscoveryCaptures.delete(session);studioDiscoveryCandidates.delete(session);
+              });
             }
             studioJson(res,200,state(session));return;
           }
@@ -736,9 +776,62 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             }
             try{studioJson(res,200,await discoveryView(auth));}catch{studioJson(res,500,{error:'discovery_unavailable',message:'Studio could not read the authorized browser session.'});}return;
           }
+          if(req.method==='POST'&&requestPath.startsWith('/studio/api/flow-recording/browser-session/')){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const action=requestPath.slice('/studio/api/flow-recording/browser-session/'.length);
+            if(action!=='start'&&action!=='close'){studioJson(res,404,{error:'not_found'});return;}
+            let body:any;try{body=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>key!=='project_id')||typeof body.project_id!=='string'){studioJson(res,400,{error:'invalid_request'});return;}
+            const authId=studioCookie(req),revision=auth.projectRevision;
+            await queueStudioRecording(auth,async()=>{
+              const current=()=>studioAuthCurrent(auth,authId,revision)&&auth.selectedProjectId===body.project_id;
+              const stale=()=>studioJson(res,409,{error:'project_changed',message:'The Studio session or project changed. Refresh Studio and try again.'});
+              if(!current()){stale();return;}
+              const project=projectById.get(body.project_id);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+              if(action==='close')await closeStudioRecordingBrowser(auth);
+              else{
+                if((project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'chromium_required',message:'Recording requires a Chromium project. Set browser.engine to chromium and restart UMB.'});return;}
+                const existing=auth.recordingBrowser;
+                if(!existing||existing.selectedProject!==project||existing.sessionBrowser.page.isClosed()){
+                  if(existing)await closeStudioRecordingBrowser(auth);
+                  if(!current()){stale();return;}
+                  if(activeBrowserContexts>=maxBrowserContexts){studioJson(res,429,{error:'browser_capacity_exceeded',message:'All browser contexts are in use. Close an unused browser session and try again.'});return;}
+                  activeBrowserContexts++;
+                  let controller:BrowserController|undefined,owned=false;
+                  try{
+                    const created=project.createBrowser();
+                    if(created===sharedBrowser||[...sessions.values()].some(session=>session.sessionBrowser===created))throw Error('Recording requires an isolated browser.');
+                    controller=created;
+                    await controller.start({headless:options.studioAllowHeadlessRecordingTests===true});
+                    if(!current()){stale();return;}
+                    await controller.navigate(project.config.project.base_url,'domcontentloaded',30000);
+                    if(!current()){stale();return;}
+                    if(!allowedDiscoveryPage(project,controller)||controller.page.isClosed()||!controller.browser.isConnected())throw Error('The configured project did not open.');
+                    const launched:StudioRecordingBrowser={id:randomBytes(18).toString('base64url'),selectedProject:project,sessionBrowser:controller,closed:false,browserOperations:0,operatorOwned:true};
+                    auth.recordingBrowser=launched;owned=true;
+                    controller.browser.once('disconnected',()=>void queueStudioRecording(auth,async()=>{
+                      if(auth.recordingBrowser===launched)await closeStudioRecordingBrowser(auth);
+                    }).catch(()=>{}));
+                  }catch{
+                    if(!current()){stale();return;}
+                    studioJson(res,409,{error:'recording_browser_unavailable',message:'Could not open the project in a visible Chromium window. Check that Chromium is installed, the app is running, and UMB is running on a computer with a desktop.'});return;
+                  }finally{
+                    if(!owned){await controller?.close().catch(()=>{});activeBrowserContexts--;}
+                  }
+                }
+              }
+              if(!current()){stale();return;}
+              try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable'});}
+            });return;
+          }
           if(req.method==='GET'&&requestPath==='/studio/api/flow-recording'){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
-            try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
+            const authId=studioCookie(req),revision=auth.projectRevision;
+            await queueStudioRecording(auth,async()=>{
+              if(!studioAuthCurrent(auth,authId,revision)){studioJson(res,409,{error:'project_changed'});return;}
+              try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}
+            });return;
           }
           if(req.method==='POST'&&requestPath.startsWith('/studio/api/flow-recording/')){
             if(!requireSameOriginWrite())return;
@@ -747,45 +840,52 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!['start','pause','resume','stop','undo'].includes(action)){studioJson(res,404,{error:'not_found'});return;}
             let body:any;try{body=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
             if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id','flow_name','start_screen'].includes(key))||action==='start'&&(typeof body.browser_session_id!=='string'||typeof body.flow_name!=='string')||action!=='start'&&(body.browser_session_id!==undefined||body.flow_name!==undefined||body.start_screen!==undefined)){studioJson(res,400,{error:'invalid_request',message:'Choose a visible authorized browser tab and give the recorded flow a name.'});return;}
-            if(!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before recording.'});return;}
-            const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
-            let recording=studioFlowRecordings.get(auth);
-            if(action==='start'){
-              const flowName=safeRecordingText(body.flow_name)?.trim();
-              if(!flowName||flowName.length>120){studioJson(res,400,{error:'invalid_request',message:'Give the flow a name without personal or secret information.'});return;}
-              const candidate=studioFlowRecordingCandidates.get(auth)?.get(body.browser_session_id),active=candidate?sessions.get(candidate.mcpSessionId):undefined,controller=active?.sessionBrowser;
-              if(!candidate||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||!allowedDiscoveryPage(project,controller)){studioJson(res,409,{error:'browser_session_unavailable',message:'That exact authorized tab is no longer active. Refresh and choose the visible Chromium tab you want to record.'});return;}
-              if((project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests)||(project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'visible_chromium_required',message:'Guided recording requires browser.engine chromium and browser.headless false. Update the project settings and restart UMB before connecting to it.'});return;}
-              let startUrl:URL;try{startUrl=new URL(controller.page.url());}catch{studioJson(res,409,{error:'browser_session_unavailable',message:'Open the desired starting screen in the visible browser, then try again.'});return;}
-              if(!allowedDiscoveryPage(project,controller)||startUrl.username||startUrl.password){studioJson(res,403,{error:'origin_not_allowed',message:'Start recording only on the selected project’s authorized origin.'});return;}
-              const startScreen=typeof body.start_screen==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(body.start_screen)?body.start_screen:undefined;
-              if(body.start_screen!==undefined&&!startScreen){studioJson(res,400,{error:'invalid_request',message:'Choose an existing screen ID or leave it blank.'});return;}
-              const slug=flowName.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,50)||'recorded_flow',flowId=`recorded_${slug}_${Date.now().toString(36)}`.slice(0,120),startRoute=safeRecordingRoute(startUrl.href);
-              recording={projectId:auth.selectedProjectId,status:'active',mcpSessionId:active.id,tabId:candidate.tabId,origin:startUrl.origin,flowId,flowName,startScreen,startRoute,steps:[{kind:'navigate',route:startRoute,at:Date.now()}],overflow:false};studioFlowRecordings.set(auth,recording);
-              let invalidationHandled=false;const acceptCapture=(pending:{events:RecordedBrowserAction[];overflow:boolean},notice:string)=>{if(invalidationHandled)return;invalidationHandled=true;for(const raw of pending.events){const event=safeRecordedAction(raw,project.config.project.base_url);if(event&&recording!.steps.length<100)recording!.steps.push(event);else if(event)recording!.overflow=true;}recording!.overflow||=pending.overflow;recording!.status='paused';recording!.mcpSessionId=undefined;recording!.tabId=undefined;recording!.notice=notice;auth.stopCapture=undefined;};
-              auth.stopCapture=async(reason:string)=>{if(invalidationHandled)return;const pending=await controller.stopOperatorCapture();if(recording?.status==='active'||recording?.status==='paused')acceptCapture(pending,reason);};
-              try{await controller.startOperatorCapture(candidate.tabId,options.studioAllowHeadlessRecordingTests===true,pending=>acceptCapture(pending,'The browser tab or origin changed. Recording stopped; review the captured steps.'));}catch(error){auth.stopCapture=undefined;studioFlowRecordings.delete(auth);studioJson(res,409,{error:'recording_unavailable',message:error instanceof Error?error.message:'Could not start operator recording.'});return;}
-              if(auth.selectedProjectId!==recording.projectId||active.closed||active.selectedProject?.config.project.id!==recording.projectId||controller.activeId!==recording.tabId||controller.page.isClosed()||!allowedDiscoveryPage(project,controller)||new URL(controller.page.url()).origin!==recording.origin){const pending=await controller.stopOperatorCapture();acceptCapture(pending,'The selected project or browser tab changed while recording was starting. No recording was started.');auth.stopCapture=undefined;studioFlowRecordings.delete(auth);studioJson(res,409,{error:'recording_context_changed',message:'The project, browser tab, or authorized origin changed while recording was starting. Select the intended visible tab and try again.'});return;}
-            }else{
-              if(!recording||recording.projectId!==auth.selectedProjectId){studioJson(res,409,{error:'recording_not_started',message:'Start a named recording on the selected project first.'});return;}
-              if(action==='undo'){
-                if(recording.status==='active')await flowRecordingView(auth);
-                recording.steps.pop();
-              }else if(action==='pause'||action==='stop'){
-                if(recording.status==='active')await flowRecordingView(auth);
-                const active=recording.mcpSessionId?sessions.get(recording.mcpSessionId):undefined,controller=active?.sessionBrowser;
-                if(action==='pause')await controller?.pauseOperatorCapture().catch(()=>{});
-                else await controller?.stopOperatorCapture().catch(()=>{});
-                recording.status=action==='pause'?'paused':'ended';
-                if(action==='stop'){recording.mcpSessionId=undefined;recording.tabId=undefined;auth.stopCapture=undefined;recording.notice='Recording stopped. Review the steps before saving them as a draft.';}
-              }else if(action==='resume'){
-                const active=recording.mcpSessionId?sessions.get(recording.mcpSessionId):undefined,controller=active?.sessionBrowser;
-                if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==recording.tabId||!allowedDiscoveryPage(project,controller)||new URL(controller.page.url()).origin!==recording.origin){recording.status='paused';recording.mcpSessionId=undefined;recording.tabId=undefined;recording.notice='The original authorized tab is no longer available. Start a new recording to continue.';studioJson(res,409,{error:'browser_session_unavailable',message:recording.notice});return;}
-                try{await controller.resumeOperatorCapture(recording.tabId);}catch(error){studioJson(res,409,{error:'browser_session_unavailable',message:error instanceof Error?error.message:'The original browser tab is no longer available.'});return;}
-                recording.status='active';recording.notice=undefined;
+            const authId=studioCookie(req),revision=auth.projectRevision;
+            await queueStudioRecording(auth,async()=>{
+              if(!studioAuthCurrent(auth,authId,revision)||!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before recording.'});return;}
+              const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+              let recording=studioFlowRecordings.get(auth);
+              if(action==='start'){
+                if(recording?.tabId){studioJson(res,409,{error:'recording_in_progress',message:'Stop the current recording before starting another.'});return;}
+                const flowName=safeRecordingText(body.flow_name)?.trim();
+                if(!flowName||flowName.length>120){studioJson(res,400,{error:'invalid_request',message:'Give the flow a name without personal or secret information.'});return;}
+                const candidate=studioFlowRecordingCandidates.get(auth)?.get(body.browser_session_id),active=recordingBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
+                if(!candidate||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||!allowedDiscoveryPage(project,controller)){studioJson(res,409,{error:'browser_session_unavailable',message:'That exact authorized tab is no longer active. Refresh and choose the visible Chromium tab you want to record.'});return;}
+                if((active!==auth.recordingBrowser&&project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests)||(project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'visible_chromium_required',message:'Guided recording requires browser.engine chromium and browser.headless false. Update the project settings and restart UMB before connecting to it.'});return;}
+                let startUrl:URL;try{startUrl=new URL(controller.page.url());}catch{studioJson(res,409,{error:'browser_session_unavailable',message:'Open the desired starting screen in the visible browser, then try again.'});return;}
+                if(!allowedDiscoveryPage(project,controller)||startUrl.username||startUrl.password){studioJson(res,403,{error:'origin_not_allowed',message:'Start recording only on the selected project’s authorized origin.'});return;}
+                const startScreen=typeof body.start_screen==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(body.start_screen)?body.start_screen:undefined;
+                if(body.start_screen!==undefined&&!startScreen){studioJson(res,400,{error:'invalid_request',message:'Choose an existing screen ID or leave it blank.'});return;}
+                const slug=flowName.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,50)||'recorded_flow',flowId=`recorded_${slug}_${Date.now().toString(36)}`.slice(0,120),startRoute=safeRecordingRoute(startUrl.href);
+                recording={projectId:auth.selectedProjectId,status:'active',browserSessionId:active.id,tabId:candidate.tabId,origin:startUrl.origin,flowId,flowName,startScreen,startRoute,steps:[{kind:'navigate',route:startRoute,at:Date.now()}],overflow:false};studioFlowRecordings.set(auth,recording);
+                let invalidationHandled=false;const acceptCapture=(pending:{events:RecordedBrowserAction[];overflow:boolean},notice:string)=>{if(invalidationHandled)return;invalidationHandled=true;for(const raw of pending.events){const event=safeRecordedAction(raw,project.config.project.base_url);if(event&&recording!.steps.length<100)recording!.steps.push(event);else if(event)recording!.overflow=true;}recording!.overflow||=pending.overflow;recording!.status='paused';if(active!==auth.recordingBrowser)recording!.browserSessionId=undefined;recording!.tabId=undefined;recording!.notice=notice;auth.stopCapture=undefined;};
+                auth.stopCapture=async(reason:string)=>{if(invalidationHandled)return;const pending=await controller.stopOperatorCapture();if(recording?.status==='active'||recording?.status==='paused')acceptCapture(pending,reason);};
+                try{await controller.startOperatorCapture(candidate.tabId,options.studioAllowHeadlessRecordingTests===true,pending=>acceptCapture(pending,'The browser tab or origin changed. Recording stopped; review the captured steps.'));}catch(error){auth.stopCapture=undefined;studioFlowRecordings.delete(auth);studioJson(res,409,{error:'recording_unavailable',message:error instanceof Error?error.message:'Could not start operator recording.'});return;}
+                if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==recording.projectId||active.closed||active.selectedProject?.config.project.id!==recording.projectId||controller.activeId!==recording.tabId||controller.page.isClosed()||!allowedDiscoveryPage(project,controller)||new URL(controller.page.url()).origin!==recording.origin){const pending=await controller.stopOperatorCapture();acceptCapture(pending,'The selected project or browser tab changed while recording was starting. No recording was started.');auth.stopCapture=undefined;studioFlowRecordings.delete(auth);studioJson(res,409,{error:'recording_context_changed',message:'The project, browser tab, or authorized origin changed while recording was starting. Select the intended visible tab and try again.'});return;}
+              }else{
+                if(!recording||recording.projectId!==auth.selectedProjectId){studioJson(res,409,{error:'recording_not_started',message:'Start a named recording on the selected project first.'});return;}
+                if(action==='undo'){
+                  if(recording.status==='active')await flowRecordingView(auth);
+                  recording.steps.pop();
+                }else if(action==='pause'||action==='stop'){
+                  if(recording.status==='active')await flowRecordingView(auth);
+                  const active=recordingBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
+                  if(action==='pause')await controller?.pauseOperatorCapture().catch(()=>{});
+                  else if(controller){
+                    const pending=await controller.stopOperatorCapture().catch(()=>undefined);
+                    if(pending&&recording.tabId){for(const raw of pending.events){const event=safeRecordedAction(raw,project.config.project.base_url);if(event&&recording.steps.length<100)recording.steps.push(event);else if(event)recording.overflow=true;}recording.overflow||=pending.overflow;}
+                  }
+                  recording.status=action==='pause'?'paused':'ended';
+                  if(action==='stop'){recording.browserSessionId=undefined;recording.tabId=undefined;auth.stopCapture=undefined;recording.notice='Recording stopped. Review the steps before saving them as a draft.';}
+                }else if(action==='resume'){
+                  const active=recordingBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
+                  if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==recording.tabId||!allowedDiscoveryPage(project,controller)||new URL(controller.page.url()).origin!==recording.origin){recording.status='paused';recording.browserSessionId=undefined;recording.tabId=undefined;recording.notice='The original authorized tab is no longer available. Start a new recording to continue.';studioJson(res,409,{error:'browser_session_unavailable',message:recording.notice});return;}
+                  try{await controller.resumeOperatorCapture(recording.tabId);}catch(error){studioJson(res,409,{error:'browser_session_unavailable',message:error instanceof Error?error.message:'The original browser tab is no longer available.'});return;}
+                  recording.status='active';recording.notice=undefined;
+                }
               }
-            }
-            try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
+              try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
+            });return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/workflow-runs'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
@@ -1133,7 +1233,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }
     const active = [...sessions.values()];
     await Promise.all(active.map(async s => { try { await closeSession(s); } catch (e) { console.error('MCP session shutdown failed', e); } }));
-    studioSessions.clear();
+    for(const [id,auth] of studioSessions)expireStudioAuth(id,auth,'UMB stopped. The dedicated recording browser was closed.');
+    while(studioRecordingJobs.size)await Promise.allSettled([...studioRecordingJobs]);
     await Promise.all([...qaRuntimes.values()].map(runtime=>runtime.drain()));
     await listenerClosed;
   };
