@@ -47,11 +47,11 @@ type StudioPage = (typeof pages)[number]['id'];
           <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
           <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
           <button uiButton class="primary-button" type="button" (click)="saveDraft()" [disabled]="busy() || !doc()">Save draft</button>
-          <button uiButton class="publish-button" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !snapshot()?.validation?.valid || snapshot()?.stale">Publish</button>
+          <button uiButton class="publish-button" [class.publish-deletions]="!!snapshot()?.workflow_deletions?.length" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !snapshot()?.validation?.valid || snapshot()?.stale">{{snapshot()?.workflow_deletions?.length ? 'Publish with deletions' : 'Publish'}}</button>
           } @else if (dirty()) {
             <a class="draft-link" href="#flows" (click)="navigate('flows', $event)">Flow has unsaved changes</a>
           }
-          <button uiButton class="quiet-button project-picker" type="button" (click)="chooseProject()">Choose another project</button>
+          <button uiButton class="quiet-button project-picker" type="button" (click)="chooseProject()" [disabled]="busy()">Choose another project</button>
         </div>
       </header>
       <nav class="page-nav desktop-nav" aria-label="Studio pages">
@@ -74,17 +74,43 @@ type StudioPage = (typeof pages)[number]['id'];
       </div>
 
       <section class="studio-page flows-page" [hidden]="page() !== 'flows'" aria-label="Flows">
+      @if (snapshot()?.workflow_deletions?.length) {
+        <section class="pending-deletions" aria-labelledby="pending-delete-title">
+          <h2 id="pending-delete-title">Pending workflow deletions</h2>
+          <p>These workflows are still live. They will be removed when you publish.</p>
+          <ul>
+            @for (workflow of snapshot()?.workflow_deletions ?? []; track workflow.path) {
+              <li><span><strong>{{workflow.name}}</strong> <small>{{workflow.id}}</small></span><button uiButton class="quiet-button" type="button" (click)="restoreWorkflow(workflow)" [disabled]="busy() || dirty() || snapshot()?.stale">Undo deletion</button></li>
+            }
+          </ul>
+        </section>
+      }
+      <dialog #deleteDialog class="workflow-delete-dialog" aria-labelledby="delete-workflow-title" aria-describedby="delete-workflow-detail" (close)="deleteTarget.set(null)" (cancel)="busy() && $event.preventDefault()">
+        @if (deleteTarget(); as target) {
+          <h2 id="delete-workflow-title">Delete {{target.name}}?</h2>
+          <p id="delete-workflow-detail">
+            @if (target.published) {
+              The published workflow stays live until you publish the deletion. Undo restores the published copy.
+              @if (target.hasEdits) { Saved or unsaved edits to this workflow will be discarded. }
+            } @else { This removes the draft from Studio. It has never been published. }
+          </p>
+          @if (target.callers.length) {
+            <p class="deletion-blocker">Remove the Run flow step in {{target.callers.join(', ')}} before deleting this workflow.</p>
+          }
+          <footer><button uiButton class="quiet-button" type="button" autofocus [disabled]="busy()" (click)="deleteDialog.close()">Keep workflow</button><button uiButton class="workflow-delete-button" type="button" [disabled]="busy() || !!target.callers.length" (click)="deleteWorkflow(deleteDialog)">{{target.published ? 'Stage deletion' : 'Delete draft'}}</button></footer>
+        }
+      </dialog>
       <div class="workbench">
         <aside class="flow-rail" aria-label="Project flows">
-          <div class="rail-heading"><span>PROJECT FLOWS</span><button class="new-flow" type="button" (click)="newFlow()" aria-label="Create a flow">+</button></div>
+          <div class="rail-heading"><span>PROJECT FLOWS</span><button class="new-flow" type="button" (click)="newFlow()" [disabled]="busy()" aria-label="Create a flow">+</button></div>
           <div class="flow-list">
             @for (flow of flows(); track flow.path) {
-              <button type="button" class="flow-link" [class.active]="flow.path === selectedPath()" (click)="selectFlow(flow.path)" [attr.aria-current]="flow.path === selectedPath() ? 'page' : null">
+              <button type="button" class="flow-link" [class.active]="flow.path === selectedPath()" (click)="selectFlow(flow.path)" [disabled]="busy()" [attr.aria-current]="flow.path === selectedPath() ? 'page' : null">
                 <span class="flow-icon" aria-hidden="true">{{flow.doc.name.slice(0, 1).toUpperCase()}}</span>
                 <span class="flow-copy"><b>{{flow.doc.name}}</b><small>{{flow.doc.id}}</small></span>
                 @if (flow.isDraft) { <i class="draft-dot" aria-label="Draft"></i> }
               </button>
-            } @empty { <p class="rail-empty">No YAML workflows in this project yet.</p> }
+            } @empty { <p class="rail-empty">{{snapshot()?.workflow_deletions?.length ? 'No workflows available to edit.' : 'No YAML workflows in this project yet.'}}</p> }
           </div>
           <section class="run-attention" aria-labelledby="run-attention-title">
             <div class="run-attention-heading"><h2 id="run-attention-title">Needs attention</h2><span>{{blockedRuns().length}}</span></div>
@@ -110,7 +136,7 @@ type StudioPage = (typeof pages)[number]['id'];
         <section class="diagram-workspace" aria-label="Workflow diagram workspace">
           @if (doc(); as current) {
             <div class="diagram-toolbar">
-              <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span></div>
+              <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span><button uiButton type="button" class="workflow-delete-button" [disabled]="busy() || !snapshot() || snapshot()?.stale" (click)="reviewWorkflowDeletion(deleteDialog)">Delete workflow</button></div>
               <div class="add-actions" aria-label="Add workflow node">
                 <button uiButton class="add-step" type="button" (click)="addNode('action')">+ Action</button>
                 <button uiButton class="add-step" type="button" (click)="addNode('decision')">+ Decision</button>
@@ -347,6 +373,8 @@ type StudioPage = (typeof pages)[number]['id'];
     .inspector{display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid #2c3e48;background:#14232d}.inspector-head{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid #2d414b;color:#9baeb1;font-size:9px;font-weight:750;letter-spacing:.14em}.inspect-id{max-width:155px;overflow:hidden;color:#e2a57c;font-size:9px;letter-spacing:.02em;text-overflow:ellipsis;white-space:nowrap}.inspector-scroll{min-height:0;overflow:auto;padding:13px 14px 18px;scrollbar-color:#435660 #14232d}.flow-settings h2,.step-settings h2{margin:0 0 11px;color:#f0f1e9;font-size:13px;font-weight:650}.flow-settings>label,.step-settings>label,.step-settings label{display:grid;gap:5px;margin:0 0 10px;color:#bfcccd;font-size:9px;font-weight:600}.flow-settings input,.step-settings input,.step-settings select,.step-settings textarea,.flow-settings select{width:100%;min-width:0;min-height:31px;padding:6px 8px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:10px}.flow-settings input:focus,.step-settings input:focus,.step-settings select:focus,.step-settings textarea:focus{border-color:#e7a278}.step-settings textarea{resize:vertical;line-height:1.5}.step-settings label small,.flow-settings label small,.mapping-row small,.output-row small{color:#90a4a9;font-size:8px;font-weight:400}.settings-details{margin:10px 0;border-top:1px solid #30434d;border-bottom:1px solid #30434d}.settings-details summary{display:flex;justify-content:space-between;padding:10px 0;color:#c8d2d1;font-size:9px;font-weight:650;cursor:pointer;list-style:none}.settings-details summary::-webkit-details-marker{display:none}.settings-details summary span{color:#8ea2a6;font-size:8px;font-weight:400}.settings-block{padding:9px 0 11px;border-top:1px solid #273c46}.settings-block h3,.mapping-group h3{margin:0 0 8px;color:#d9e0dc;font-size:9px;font-weight:700}.settings-block h3{display:flex;justify-content:space-between}.mapping-row,.output-row{display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #293d47}.mapping-row label,.output-row label{display:grid;gap:3px;flex:1;min-width:0;color:#e0e5e0;font-size:9px}.output-row select{flex:1;max-width:120px}.remove-small{width:23px;height:23px;border:1px solid #43565f;border-radius:4px;background:#192b35;color:#d5b7a5;font-size:15px;cursor:pointer}.remove-small:hover{border-color:#c37b6e;color:#ffc0b4}.inline-add{display:grid;grid-template-columns:minmax(75px,1fr) auto;gap:5px;margin-top:8px}.inline-add input,.inline-add select{min-width:0;height:28px;padding:4px 6px;border:1px solid #3c515a;border-radius:4px;background:#172a34;color:#e4eae5;font-size:9px}.inline-add button{grid-column:2;grid-row:1;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:9px;padding:0 8px;cursor:pointer}.inline-add select{grid-column:1/-1;grid-row:2}.inline-add:has(select[aria-label="Input requirement"]){grid-template-columns:1fr auto}.variable-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}.variable-chips span{padding:4px 6px;border:1px solid #3c555a;border-radius:4px;color:#c8d9d2;font-size:8px}.variable-chips i{margin-left:4px;color:#8ea7a4;font-style:normal}.quiet-help{margin:7px 0;color:#91a4a8;font-size:9px;line-height:1.55}.step-settings{margin-top:13px;padding-top:12px;border-top:1px solid #30434d}.step-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:11px}.type-pill{padding:4px 6px;border:1px solid #4d6167;border-radius:3px;color:#e8a679;font-size:8px;font-weight:750;letter-spacing:.1em;text-transform:uppercase}.type-pill.decision{border-color:#786644;color:#f0ca8e}.type-pill.run_flow{border-color:#456e60;color:#a7dfc4}.type-pill.verify{border-color:#58748a;color:#b6d4e7}.delete-step{border:0;background:none;color:#bd9283;font-size:9px;cursor:pointer}.delete-step:hover{color:#ffc0b4}.mapping-group{margin:10px 0;padding:9px;border:1px solid #334a52;border-radius:5px;background:#172a33}.mapping-group h3{display:flex;justify-content:space-between}.mapping-group h3 span{color:#87aaa0;font-size:8px;font-weight:450}.field-mapping{display:grid;gap:5px;margin-top:9px;padding-top:8px;border-top:1px solid #293e46}.field-mapping>label{display:grid;gap:3px;margin:0;color:#e0e5e0;font-size:9px}.field-mapping>label small{color:#90a4a9;font-size:8px}.field-mapping select,.field-mapping input{width:100%;height:28px;padding:4px 6px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:9px}.unsupported-note{padding:9px;border:1px solid #725f4e;border-radius:4px;background:#292b2a;color:#e9c291;font-size:9px;line-height:1.5}.select-help{padding:10px 0}.inspector-empty{padding:17px;color:#95a7ab;font-size:10px;line-height:1.6}.validation-panel,.project-checks{border:1px solid #584744;border-radius:5px;background:#1a292f}.validation-panel{padding:12px 14px}.validation-panel h2{display:flex;justify-content:space-between;margin:0 0 8px;color:#f1b7a2;font-size:11px}.validation-panel h2 span{font-size:10px}.validation-panel ul{display:grid;gap:6px;margin:0;padding:0;list-style:none}.validation-panel li{display:flex;gap:12px;color:#c6d1cf;font-size:9px;line-height:1.4}.validation-panel code{flex:0 0 210px;color:#e4a37a;font-size:8px}.project-checks{padding:0 13px;border-color:#30434d;background:#15252e}.project-checks summary{padding:10px 0;color:#b8c7c7;font-size:10px;font-weight:650;cursor:pointer}.project-checks summary span{float:right;color:#a5ddbe;font-weight:500}.project-checks umb-draft-validation-summary{display:block;padding-bottom:12px}.project-checks :host{display:block}
     .node-card.choice{border-color:#6d748a;background:#282f3d}.choice .node-type,.type-pill.choice{color:#c5bbf5}.type-pill.choice{border-color:#655f83}.choice-prompt,.choice-safety{display:grid;gap:5px;margin:8px 0;padding:9px;border:1px solid #64573f;border-radius:4px;background:#282a27;color:#e8d8b6;font-size:9px;line-height:1.5}.choice-prompt span{color:#c3c9c3}.choice-prompt button,.add-branch,.remove-branch{justify-self:start;padding:5px 8px;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:9px;cursor:pointer}.choice-branches{display:grid;gap:7px;margin:9px 0}.branch-heading{display:flex;align-items:center;justify-content:space-between}.branch-heading h3{margin:0;color:#d9e0dc;font-size:9px}.branch-heading span{color:#bcb2ed;font-size:9px}.branch-card{display:grid;gap:6px;padding:8px;border:1px solid #3c475a;border-radius:5px;background:#182631}.branch-card label{display:grid;gap:4px;margin:0;color:#bfcccd;font-size:9px}.branch-card label small{color:#90a4a9;font-size:8px;font-weight:400}.fallback-card{border-color:#716045}.fallback-toggle{display:flex!important;align-items:center;gap:7px}.fallback-toggle input{width:13px!important;height:13px!important;min-height:0!important;accent-color:#e8b08a}.remove-branch{color:#ddb0a4}.remove-branch:disabled{opacity:.5;cursor:not-allowed}
     .studio-page{min-width:0}.studio-page[hidden],.workbench-messages[hidden]{display:none}.flows-page:not([hidden]){display:flex;flex-direction:column;gap:12px}
+
+    .pending-deletions{margin:0 0 10px;padding:12px;border:1px solid #76534b;border-radius:8px;background:#2b262c;color:#f4ddd2}.pending-deletions h2,.workflow-delete-dialog h2{margin:0 0 5px;font-size:16px;overflow-wrap:anywhere}.pending-deletions p,.workflow-delete-dialog p{color:#d8c5c1;font-size:13px;margin:4px 0 10px;line-height:1.5}.pending-deletions ul{list-style:none;margin:0;padding:0}.pending-deletions li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0 0;border-top:1px solid #654645;font-size:13px}.pending-deletions li+li{margin-top:8px}.pending-deletions li span{min-width:0;overflow-wrap:anywhere}.pending-deletions small{display:inline-block;margin-inline-start:6px;color:#e1bcae}.head-actions .publish-deletions{color:#ffd3c4;background:#40292b;border-color:#86554f}.workflow-delete-button{cursor:pointer;color:#ffd3c4;background:#40292b;border:1px solid #86554f;border-radius:5px;font:inherit;font-size:11px;min-height:30px;padding:0 8px;white-space:nowrap}.workflow-delete-button:disabled{opacity:.55;cursor:default}.workflow-delete-button:hover:not(:disabled){background:#5f3534}.workflow-delete-dialog{width:min(440px,calc(100% - 32px));box-sizing:border-box;padding:20px;border:1px solid #4b6068;border-radius:12px;background:#192d37;color:#f2f1e9}.workflow-delete-dialog::backdrop{background:#080d13b8}.workflow-delete-dialog footer{display:flex;justify-content:flex-end;gap:9px;margin-top:15px;flex-wrap:wrap}.workflow-delete-dialog .deletion-blocker{color:#ffc0af}.flow-title .workflow-delete-button{align-self:start;margin-top:3px}.workflow-delete-button:focus-visible,.workflow-delete-dialog button:focus-visible{outline:2px solid #f2b185;outline-offset:3px}
     .workbench-messages{display:grid;gap:6px}.feature-page{padding:6px 0 0}.head-actions{flex-wrap:wrap}.heading h1{scroll-margin-top:16px}.local-badge{flex:none}
     .page-nav{min-width:0}.desktop-nav{display:none}.page-link{display:flex;align-items:center;min-height:37px;padding:0 10px;border:1px solid transparent;border-radius:5px;color:#bbcacc;text-decoration:none;font-size:12px;font-weight:600;transition:background-color .15s,border-color .15s,color .15s}.page-link:hover{background:#1c3038;color:#eef2e9}.page-link[aria-current="page"]{border-color:#51656a;background:#20363d;color:#ffb989}.page-link:focus-visible,.page-menu summary:focus-visible,.draft-link:focus-visible,.text-link:focus-visible,.heading h1:focus-visible{outline:2px solid #f2b185;outline-offset:2px}.text-link,.draft-link{color:#f2b185;text-underline-offset:.2em}.draft-link{font-size:11px}.project-picker{white-space:nowrap}
     .page-menu summary{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 12px;border:1px solid #40545d;border-radius:5px;background:#152832;color:#bbcacc;list-style:none;cursor:pointer;font-size:12px}.page-menu summary::-webkit-details-marker{display:none}.page-menu summary b{color:#ffb989;font-weight:650}.page-menu summary svg{width:16px;height:16px;margin-left:auto;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;transition:transform .15s}.page-menu[open] summary svg{transform:rotate(180deg)}.mobile-nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:3px;margin-top:5px;padding:7px;border:1px solid #40545d;border-radius:5px;background:#152832}.mobile-nav .page-link{min-height:44px}
@@ -370,6 +398,7 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly doc = signal<WorkflowDoc | null>(null);
   readonly selectedPath = signal('');
   readonly selectedStepId = signal('');
+  readonly deleteTarget = signal<{ path: string; id: string; name: string; saved: boolean; published: boolean; hasEdits: boolean; callers: string[] } | null>(null);
   readonly dirty = signal(false);
   readonly busy = signal(false);
   readonly error = signal('');
@@ -661,11 +690,56 @@ export class WorkflowStudioComponent implements OnChanges {
   setFlowOutput(name: string, variable: string): void { this.mutate(doc => { if (doc.outputs?.[name] && variable) doc.outputs[name].from_variable = variable; }); }
   removeFlowOutput(name: string): void { this.mutate(doc => { delete doc.outputs?.[name]; }); }
 
+  reviewWorkflowDeletion(dialog: HTMLDialogElement): void {
+    const state = this.snapshot(), workflow = this.doc(), path = this.selectedPath();
+    if (!state || !workflow || !path || state.stale || this.busy()) return;
+    const persisted = this.flows().find(file => file.path === path);
+    const id = persisted?.doc.id ?? workflow.id;
+    const callers = this.flows().filter(file => file.path !== path && file.doc.steps.some(step => step.action === 'run_flow' && step.workflow_id === id)).map(file => file.doc.name);
+    this.deleteTarget.set({ path, id, name: persisted?.doc.name ?? workflow.name, saved: state.files.some(file => file.path === path),
+      published: state.source_paths.includes(path), hasEdits: Boolean(persisted?.isDraft || this.dirty()), callers });
+    setTimeout(() => { if (dialog.isConnected && this.deleteTarget()?.path === path && !dialog.open) dialog.showModal(); });
+  }
+  async deleteWorkflow(dialog: HTMLDialogElement): Promise<void> {
+    const target = this.deleteTarget(), state = this.snapshot();
+    if (!target || !state || state.stale || target.callers.length || this.busy() || target.path !== this.selectedPath()) return;
+    if (!target.saved) {
+      this.flowFiles.update(files => files.filter(file => file.path !== target.path));
+      const next = this.flows()[0];
+      if (next) this.openFlow(next);
+      else { this.selectedPath.set(''); this.doc.set(null); this.selectedStepId.set(''); this.dirty.set(false); }
+      this.notice.set('Unpublished workflow draft removed.');
+      dialog.close(); return;
+    }
+    this.busy.set(true); this.error.set(''); this.notice.set('');
+    try {
+      const result = await this.api.changeWorkflowDeletion({ action: 'delete', path: target.path, workflow_id: target.id, project_id: this.projectId, base_revision: state.source_revision, draft_revision: state.draft_revision });
+      dialog.close();
+      await this.load();
+      this.notice.set(result.staged ? 'Workflow deletion staged. The published workflow is still live.' : 'Unpublished workflow draft removed.');
+    } catch (error) {
+      dialog.close();
+      this.error.set(error instanceof Error ? error.message : 'Could not delete the workflow.');
+    } finally { this.busy.set(false); }
+  }
+  async restoreWorkflow(target: { path: string; id: string }): Promise<void> {
+    const state = this.snapshot();
+    if (!state || state.stale || this.busy() || this.dirty()) return;
+    this.busy.set(true); this.error.set(''); this.notice.set('');
+    try {
+      await this.api.changeWorkflowDeletion({ action: 'restore', path: target.path, workflow_id: target.id, project_id: this.projectId, base_revision: state.source_revision, draft_revision: state.draft_revision });
+      this.selectedPath.set(target.path);
+      await this.load();
+      this.notice.set('Deletion undone. The published workflow is still live.');
+    } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not undo workflow deletion.'); }
+    finally { this.busy.set(false); }
+  }
+
   newFlow(): void {
     const snapshot = this.snapshot(); if (!snapshot) { this.error.set('Load the project before creating a flow.'); return; }
     if (this.dirty() && !confirm('Discard your unsaved diagram changes and create a new flow?')) return;
     let id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}`, suffix = 1;
-    const existing = new Set(this.flows().map(flow => flow.doc.id)); while (existing.has(id)) id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}_${suffix++}`;
+    const existing = new Set([...this.flows().map(flow => flow.doc.id), ...(snapshot.workflow_deletions ?? []).map(flow => flow.id)]); while (existing.has(id)) id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}_${suffix++}`;
     const doc = createWorkflow(id); const filePath = `knowledge/workflows/${id}.yaml`;
     this.flowFiles.set([...this.flowFiles(), { path: filePath, doc, isDraft: true }]); this.selectedPath.set(filePath); this.doc.set(doc); this.selectedStepId.set(doc.steps[0]!.id); this.points.set(readLayout(this.projectId, doc.id, doc)); this.dirty.set(true); this.notice.set('New flow created in the editor. Save draft to validate it.');
   }
@@ -687,6 +761,8 @@ export class WorkflowStudioComponent implements OnChanges {
   }
   async publish(): Promise<void> {
     const state = this.snapshot(); if (!state?.draft_revision || !state.validation.valid || state.stale || this.dirty()) { this.error.set('Save and validate a clean draft before publishing.'); return; }
+    const deletions = state.workflow_deletions ?? [];
+    if (deletions.length && !confirm(`Publish this project draft and permanently remove ${deletions.length === 1 ? deletions[0]!.name : deletions.length + ' workflows'}?`)) return;
     this.busy.set(true); this.error.set(''); this.notice.set('');
     try { const result = await this.api.publish(state.source_revision, state.draft_revision, this.projectId); await this.load(); this.notice.set(result.published ? 'Validated workflows published to the current project.' : 'The workflow draft was not published.'); }
     catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not publish the workflow draft.'); }
