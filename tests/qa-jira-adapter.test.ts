@@ -259,3 +259,18 @@ test('requires both configured Basic-auth credentials and never calls the transp
   await assert.rejects(adapter.getIssueResource('QA-42'), (error: unknown) => error instanceof JiraReadError && error.code === 'credentials_missing');
   assert.equal(calls, 0);
 });
+
+test('QA History reads only status from the exact stored Jira issue', async () => {
+  const adapter = makeAdapter(async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, provider.endpoint);
+    assert.equal(url.pathname, '/rest/api/3/issue/QA-42');
+    assert.equal(url.search, '?fields=status');
+    assert.equal(init?.method, 'GET');
+    assert.equal(init?.redirect, 'manual');
+    return jsonResponse({ key: 'QA-42', fields: { status: { id: '3', name: 'Done' } } });
+  });
+  assert.equal(await adapter.getIssueWorkflowStatus('QA-42'), 'Done');
+  const mismatch = makeAdapter(async () => jsonResponse({ key: 'QA-43', fields: {} }));
+  await assert.rejects(mismatch.getIssueWorkflowStatus('QA-42'), { code: 'invalid_response' });
+});

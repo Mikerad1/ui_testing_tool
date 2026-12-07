@@ -1,3 +1,5 @@
+import { JiraRestAdapter } from '../qa/jira/rest.js';
+import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -196,6 +198,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 1) throw Error('idleTimeoutMs must be a positive finite number');
   let closing = false, pendingInitializers = 0, initializationDrain: (() => void) | undefined, activePosts=0,postDrain:(()=>void)|undefined,activeToolCalls=0,toolDrain:(()=>void)|undefined;
   const studioHolderSalt = randomBytes(32);
+  const studioJiraStatusReads = new WeakSet<StudioAuthSession>();
   let browserQueue: Promise<void> = Promise.resolve();
   const runBrowserGlobal=<T>(fn:()=>Promise<T>):Promise<T>=>{const next=browserQueue.then(fn,fn);browserQueue=next.then(()=>undefined,()=>undefined);return next;};
   const enqueueSession=<T>(session:Session,fn:()=>Promise<T>|T):Promise<T>=>{const next=session.queue.then(fn,fn);session.queue=next.then(()=>undefined,()=>undefined);return next;};
@@ -921,6 +924,58 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               }
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
             });return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/qa/history/jira-status'){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req), revision=auth.projectRevision;
+            let input:unknown;try{input=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            const validated=z.object({project_id:z.string().max(120),run_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
+              offset:z.number().int().min(0).max(3000)}).strict().safeParse(input);
+            if(!validated.success){studioJson(res,400,{error:'invalid_request'});return;}
+            const {project_id,run_id,offset}=validated.data;
+            if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==project_id){studioJson(res,409,{error:'project_changed'});return;}
+            const project=projectById.get(project_id), jira=project?.config.qa?.sources?.providers.find(provider=>provider.id==='jira');
+            if(!project||!jira){studioJson(res,409,{error:'jira_not_configured'});return;}
+            if(studioJiraStatusReads.has(auth)){studioJson(res,409,{error:'jira_read_in_progress'});return;}
+            studioJiraStatusReads.add(auth);
+            try{
+              const identity={project_id,environment_id:project.store.memoryEnvironment};
+              const detail=studioQaHistoryDetail(project.store.qa.getStudioHistoryRun(identity,run_id),jira.endpoint,studioHolderSalt);
+              if(!detail.jira_status_available){studioJson(res,409,{error:'jira_not_configured'});return;}
+              const overrides=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
+              const adapter=new JiraRestAdapter(jira,{fetcher:overrides?.fetch??options.jiraFetch,environment:overrides?.environment,timeout_ms:3500});
+              const result=await readStudioJiraStatuses(detail,offset,key=>studioAuthCurrent(auth,authId,revision)
+                ?adapter.getIssueWorkflowStatus(key):Promise.resolve(null));
+              if(!studioAuthCurrent(auth,authId,revision)){studioJson(res,409,{error:'project_changed'});return;}
+              studioJson(res,200,{project_id,run_id,...result});return;
+            }catch{studioJson(res,500,{error:'jira_status_unavailable'});return;}
+            finally{studioJiraStatusReads.delete(auth);}
+          }
+          if(req.method==='GET'&&(requestPath==='/studio/api/qa/history'||requestPath==='/studio/api/qa/history/run')){
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const project=auth.selectedProjectId?projectById.get(auth.selectedProjectId):undefined;
+            if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            const url=new URL(req.url??'/', 'http://localhost');
+            if(url.searchParams.get('project_id')!==project.config.project.id){studioJson(res,409,{error:'project_changed'});return;}
+            const identity={project_id:project.config.project.id,environment_id:project.store.memoryEnvironment};
+            try{
+              if(requestPath.endsWith('/run')){
+                const runId=url.searchParams.get('run_id')??'';
+                if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId)){studioJson(res,400,{error:'invalid_request'});return;}
+                const jira=project.config.qa?.sources?.providers.find(provider=>provider.id==='jira');
+                studioJson(res,200,{project_id:identity.project_id,run_id:runId,
+                  ...studioQaHistoryDetail(project.store.qa.getStudioHistoryRun(identity,runId),jira?.endpoint,studioHolderSalt)});return;
+              }
+              const key=(url.searchParams.get('q')??'').trim().toUpperCase();
+              const status=url.searchParams.get('status')??'', offset=Number(url.searchParams.get('offset')??'0');
+              if(key.length>128||!['','not_started','executing','completed','partial','blocked','cancelled'].includes(status)
+                ||!Number.isSafeInteger(offset)||offset<0||offset>1_000_000){studioJson(res,400,{error:'invalid_request'});return;}
+              studioJson(res,200,{...identity,...project.store.qa.listStudioHistory(identity,{key,status,offset})});return;
+            }catch(error){
+              const missing=error instanceof Error&&'code' in error&&error.code==='not_found';
+              studioJson(res,missing?404:500,{error:missing?'not_found':'history_unavailable'});return;
+            }
           }
           if(req.method==='GET'&&requestPath==='/studio/api/workflow-runs'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
