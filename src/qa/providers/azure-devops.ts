@@ -989,13 +989,18 @@ export function parseAzureDevOpsPullRequestId(value: string): { repo: RepoScope;
 }
 
 function parseAzureDevOpsPullRequestArtifact(value: string): AzureDevOpsPullRequestArtifactReference | undefined {
-  const match = /^vstfs:\/\/\/Git\/PullRequestId\/([^/]+)\/([^/]+)\/([1-9][0-9]*)$/i.exec(value);
+  // Azure DevOps work-item links can escape the separators in the artifact payload.
+  const prefix = /^vstfs:\/\/\/Git\/PullRequestId\//i.exec(value);
+  if (!prefix) return undefined;
+  const payload = value.slice(prefix[0].length).replace(/%2f/gi, '/');
+  const match = /^([^/]+)\/([^/]+)\/([1-9][0-9]*)$/.exec(payload);
   if (!match) return undefined;
   try {
     const projectId = decodeURIComponent(match[1]!);
     const repositoryId = decodeURIComponent(match[2]!);
     const pullRequestId = Number(match[3]);
-    if (!projectId || !repositoryId || !Number.isSafeInteger(pullRequestId) || pullRequestId < 1) return undefined;
+    if (![projectId, repositoryId].every(id => /^[\w-]+$/.test(id))) return undefined;
+    if (!Number.isSafeInteger(pullRequestId) || pullRequestId < 1) return undefined;
     return { project_id: projectId, repository_id: repositoryId, pull_request_id: pullRequestId };
   } catch {
     return undefined;

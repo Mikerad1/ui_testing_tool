@@ -87,7 +87,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
         return json({
           id: Number(apiRoute[2]),
           fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': options.workItemKeys?.join(', ') ?? 'Implementation for DEMO-1.' },
-          relations: options.noMergedPullRequest ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${options.unmergedPullRequest ? '102' : '101'}` }],
+          relations: options.noMergedPullRequest ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid%2Frepo-guid%2F${options.unmergedPullRequest ? '102' : '101'}` }],
         });
       }
       if (apiRoute[0] === 'git' && apiRoute[1] === 'repositories' && apiRoute[2] === 'repo-guid' && apiRoute[3] === 'pullRequests' && ['101', '102'].includes(apiRoute[4] ?? '')) {
