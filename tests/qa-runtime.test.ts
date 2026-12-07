@@ -50,7 +50,7 @@ function projectConfig(): Config {
   } as Config;
 }
 
-function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean } = {}) {
+function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; workItemKeys?: string[]; github?: boolean } = {}) {
   const calls: string[] = [];
   const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', sourceRefName: 'refs/heads/feature/DEMO-1-checkout', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }], mergeRevision: revisions.squash });
   const unmergedPullRequest = pullRequestFixture({ id: 102, title: 'DEMO-1: pending checkout', description: 'Exact linked change for DEMO-1', status: 'active', sourceRefName: 'refs/heads/feature/DEMO-1-pending', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }] });
@@ -58,15 +58,24 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const url = new URL(raw);
     calls.push(`${init?.method ?? 'GET'} ${url.href}`);
+    if (url.hostname === 'api.github.com' && options.github) {
+      if (url.pathname.startsWith('/search/')) return json({ total_count: 0, items: [] });
+      const pull = { number: 101, title: 'DEMO-1 DEMO-2 DEMO-3 DEMO-4: checkout', body: null, state: 'closed', merged_at: '2026-12-02T10:00:00Z', merge_commit_sha: 'a'.repeat(40), html_url: 'https://github.com/acme/shop/pull/101', base: { sha: 'b'.repeat(40) }, head: { sha: 'c'.repeat(40), ref: 'feature/checkout' } };
+      if (url.pathname === '/repos/acme/shop/pulls') return json([pull]);
+      if (url.pathname === '/repos/acme/shop/pulls/101') return json(pull);
+      if (url.pathname === '/repos/acme/shop/pulls/101/files') return json([]);
+      return json({ message: 'not found' }, 404);
+    }
     if (url.hostname === 'jira.example.test') {
+      const key = url.pathname.match(/\/issue\/(DEMO-[0-9]+)$/)?.[1] ?? 'DEMO-1';
       return json({
-        id: '1001', key: 'DEMO-1', fields: {
+        id: String(Number(key.slice(5)) + 1000), key, fields: {
           summary: 'Checkout confirmation is traceable',
-          description: 'Acceptance Criteria:\n- A valid checkout shows confirmation.\n- An invalid checkout shows an error.',
+          description: options.workItemKeys ? `Acceptance Criteria:\n- A valid checkout shows confirmation for ${key}.` : 'Acceptance Criteria:\n- A valid checkout shows confirmation.\n- An invalid checkout shows an error.',
           customfield_10000: null,
           issuetype: { name: 'Story' }, status: { name: 'Done' },
           created: '2026-12-01T10:00:00.000Z', updated: '2026-12-02T10:00:00.000Z', resolutiondate: null,
-          parent: null, subtasks: [], issuelinks: [],
+          parent: null, subtasks: options.workItemKeys ? [{ id: '1004', key: 'DEMO-4' }] : [], issuelinks: [],
         },
       });
     }
@@ -77,7 +86,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
       if (apiRoute[0] === 'wit' && apiRoute[1] === 'workitems' && apiRoute[2]) {
         return json({
           id: Number(apiRoute[2]),
-          fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': 'Implementation for DEMO-1.' },
+          fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': options.workItemKeys?.join(', ') ?? 'Implementation for DEMO-1.' },
           relations: options.noMergedPullRequest ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${options.unmergedPullRequest ? '102' : '101'}` }],
         });
       }
@@ -155,7 +164,7 @@ function decisionFor(input: { project: QaProjectIdentity; run_id: string; revisi
   };
 }
 
-async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean } = {}) {
+async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; github?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
   const store = new Store(':memory:', 'qa-runtime', 'staging');
   const config = projectConfig();
@@ -164,8 +173,13 @@ async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullR
     config.qa!.limits.reserved_output_tokens = 100;
     config.qa!.limits.max_input_tokens_per_run = 6_000;
   }
+  if (overrides.github) {
+    config.qa!.sources!.allowed_providers = ['jira', 'github'];
+    config.qa!.sources!.providers = [config.qa!.sources!.providers[0]!, { id: 'github', endpoint: 'https://api.github.com' }];
+    config.qa!.sources!.project_repository_mappings = [{ project_id: 'DEMO', repositories: [{ provider: 'github', project_id: 'acme', repository: 'shop' }] }];
+  }
   const scheduler = new ManualScheduler();
-  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest });
+  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, github: overrides.github });
   let generationCalls = 0;
   const generation = {
     async generate(input: { project: QaProjectIdentity; request: any; context: any; context_batches?: any[]; prior_scenarios: Scenario[]; feedback: Array<{ scenario_id: string }> }) {
@@ -232,7 +246,7 @@ test('MCP start validates the Azure DevOps work item before persistence and bind
     const repeated = await f.runtime.workflowPort.start(request, context);
     assert.equal(repeated.run_id, started.run_id);
     assert.equal(repeated.created, false);
-    await assert.rejects(f.runtime.workflowPort.start({ ...request, azure_devops_work_item_id: 54321 }, context), /different Jira issue or Azure DevOps work item/i);
+    await assert.rejects(f.runtime.workflowPort.start({ ...request, azure_devops_work_item_id: 54321 }, context), /different Jira selection or Azure DevOps work item/i);
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });
@@ -456,6 +470,65 @@ test('QA review rejection is persisted and never prepares an execution handoff',
     assert.equal(reviewed.decision.decision, 'reject');
     assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.status, 'rejected');
     assert.equal(prepared, 0, 'a rejected decision never invokes QA-19');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+
+test('one work item scopes collection to the explicitly selected Jira tickets and deduplicates shared PR evidence', async () => {
+  const f = await fixture({ hostGenerated: true, workItemKeys: Array.from({ length: 9 }, (_, index) => `DEMO-${index + 1}`) });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const context = { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    const request = { contract_version: 1 as const, project, issue_keys: ['DEMO-3', 'demo-1', 'DEMO-2'], azure_devops_work_item_id: 12345, request_id: 'selected-three' };
+    const started = await f.runtime.workflowPort.start(request, context);
+    const retry = await f.runtime.workflowPort.start({ ...request, issue_keys: ['DEMO-2', 'DEMO-1', 'DEMO-3'] }, context);
+    assert.equal(retry.run_id, started.run_id);
+    assert.equal(retry.created, false);
+    await assert.rejects(f.runtime.workflowPort.start({ ...request, issue_keys: ['DEMO-1', 'DEMO-2'] }, context), /different Jira selection/);
+    await f.scheduler.runAll();
+    assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.generation_status, 'awaiting_generation');
+    const run = f.store.qa.getRunByIdempotencyKey(project, request.request_id);
+    assert.deepEqual(run?.request.requirement_ids, ['DEMO-1', 'DEMO-2', 'DEMO-3']);
+    assert.deepEqual(f.providers.calls.map(call => new URL(call.slice(4))).filter(url => url.hostname === 'jira.example.test').map(url => url.pathname.split('/').at(-1)), ['DEMO-1', 'DEMO-2', 'DEMO-3']);
+    const collected = f.store.qa.readStageResult(project, started.run_id, 'collection') as any;
+    const serialized = JSON.stringify(collected?.payload);
+    assert.equal(collected?.payload.source_refs.filter((ref: SourceRef) => ref.source_type === 'implementation').length, 1);
+    for (const key of ['DEMO-1', 'DEMO-2', 'DEMO-3']) assert.ok(serialized.includes(key), key);
+    assert.doesNotMatch(serialized, /DEMO-[4-9]/);
+    assert.equal(f.providers.calls.filter(call => /\/wit\/workitems\//i.test(call)).length, 1);
+
+    const missing = await f.runtime.workflowPort.start({ ...request, request_id: 'missing-selected', issue_keys: ['DEMO-1', 'DEMO-42'] }, context);
+    await f.scheduler.runAll();
+    const status = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id: missing.run_id }, context);
+    assert.deepEqual(status.blocker_codes, ['conflicting_evidence']);
+    assert.match(status.summary, /DEMO-42/);
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+
+test('a shared GitHub PR supplies implementation evidence once for the selected Jira tickets', async () => {
+  const f = await fixture({ hostGenerated: true, github: true, workItemKeys: ['DEMO-1', 'DEMO-2', 'DEMO-3', 'DEMO-4'] });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const context = { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    const result = await f.runtime.workflowPort.start({ contract_version: 1, project, issue_keys: ['DEMO-1', 'DEMO-3'], request_id: 'github-shared-pr' }, context);
+    await f.scheduler.runAll();
+    const status = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id: result.run_id }, context);
+    assert.equal(status.lifecycle.generation_status, 'awaiting_generation', JSON.stringify(status));
+    const payload = f.store.qa.readStageResult(project, result.run_id, 'collection')?.payload as any;
+    assert.equal(payload.source_refs.filter((ref: SourceRef) => ref.source_type === 'implementation').length, 1);
+    assert.equal(payload.source_refs.filter((ref: SourceRef) => ref.source_type === 'requirement').length, 2);
+    assert.deepEqual(f.providers.calls.map(call => new URL(call.slice(4))).filter(url => url.hostname === 'jira.example.test').map(url => url.pathname.split('/').at(-1)), ['DEMO-1', 'DEMO-3']);
+    const missing = await f.runtime.workflowPort.start({ contract_version: 1, project, issue_keys: ['DEMO-1', 'DEMO-42'], request_id: 'github-missing-match' }, context);
+    await f.scheduler.runAll();
+    const blocked = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id: missing.run_id }, context);
+    assert.deepEqual(blocked.blocker_codes, ['no_merged_pull_request']);
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });

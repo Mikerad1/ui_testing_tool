@@ -656,6 +656,7 @@ export const QaRunRequestSchema = z.object({
   requested_at: timestampSchema,
   idempotency_key: idempotencyKeySchema,
   azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
+  explicit_jira_selection: z.literal(true).optional(),
   limits: z.object({ max_scenarios: z.number().int().min(1).max(100), max_evidence_chunks: z.number().int().min(0).max(500) }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
@@ -851,14 +852,27 @@ const mcpQaIssueKeySchema = z.string().min(1).max(25).refine(value =>
   value === value.trim() && /^[A-Z][A-Z0-9_]{0,9}-[0-9]+$/i.test(value),
   'Issue key must be a bounded Jira key in PROJECT-123 form',
 );
+export const QaJiraIssueKeySchema = z.string().min(1).max(25).regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/i, 'Expected a Jira issue key in PROJECT-123 form');
+export const QaJiraIssueSelectionFields = {
+  issue_key: QaJiraIssueKeySchema.optional(),
+  issue_keys: z.array(QaJiraIssueKeySchema).min(1).max(10).optional(),
+};
+export function normalizeQaJiraIssueSelection(input: { issue_key?: string; issue_keys?: string[] }): string[] | undefined {
+  if ((input.issue_key === undefined) === (input.issue_keys === undefined)) return undefined;
+  const values = input.issue_keys ?? [input.issue_key!];
+  if (!Array.isArray(values) || values.length < 1 || values.length > 10 || values.some(key => !QaJiraIssueKeySchema.safeParse(key).success)) return undefined;
+  const keys = values.map(key => key.toUpperCase()).sort();
+  if (new Set(keys).size !== keys.length || new Set(keys.map(key => key.slice(0, key.lastIndexOf('-')))).size !== 1) return undefined;
+  return keys;
+}
 
 export const McpQaStartRequestSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
-  issue_key: mcpQaIssueKeySchema,
+  ...QaJiraIssueSelectionFields,
   azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
   request_id: idempotencyKeySchema.optional(),
-}).strict();
+}).strict().refine(input => Boolean(normalizeQaJiraIssueSelection(input)), 'Supply either issue_key or issue_keys (1–10 unique keys from one Jira project).');
 export type McpQaStartRequest = z.infer<typeof McpQaStartRequestSchema>;
 
 export const McpQaStartResponseSchema = z.object({

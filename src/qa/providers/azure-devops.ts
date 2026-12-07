@@ -148,6 +148,12 @@ export type AzureDevOpsWorkItemDiscoveryResult = {
   work_item_description: string;
   linked_pull_request_count: number;
   jira_key_evidence: boolean;
+  /** Selected Jira issues explicitly evidenced by the work item or an eligible linked PR. */
+  matched_jira_keys: string[];
+  /** Selected Jira issues with no matching work-item or eligible linked-PR evidence. */
+  missing_jira_keys: string[];
+  /** Selected issue keys mentioned by each returned Azure DevOps PR. Empty means the linked PR is generic. */
+  jira_keys_by_pull_request: Record<string, string[]>;
   conflicting_jira_keys: string[];
   conflicting_references: number;
   out_of_scope_references: number;
@@ -353,8 +359,14 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
   }
 
   /** Resolve only pull requests explicitly related to the supplied Azure DevOps work item. */
-  async discoverForWorkItem(input: { project: QaProjectIdentity; jira_key: string; work_item_id: number }): Promise<AzureDevOpsWorkItemDiscoveryResult> {
+  async discoverForWorkItem(input: { project: QaProjectIdentity; jira_key: string; jira_keys?: readonly string[]; work_item_id: number }): Promise<AzureDevOpsWorkItemDiscoveryResult> {
     const jiraKey = normalizeJiraKey(input.jira_key);
+    const explicitSelection = input.jira_keys !== undefined;
+    const selectedJiraKeys = [...new Set((input.jira_keys ?? [jiraKey]).map(normalizeJiraKey))].sort();
+    if (selectedJiraKeys.length < 1 || selectedJiraKeys.length > 10
+      || selectedJiraKeys.some(key => key.slice(0, key.lastIndexOf('-')) !== jiraKey.slice(0, jiraKey.lastIndexOf('-')))) {
+      throw new AzureDevOpsAdapterError('invalid_request', 'Select between one and ten Jira issue keys from the same Jira project.');
+    }
     if (!Number.isSafeInteger(input.work_item_id) || input.work_item_id < 1 || input.work_item_id > 2_147_483_647) {
       throw new AzureDevOpsAdapterError('invalid_request', 'Azure DevOps work item ID must be a positive 32-bit integer.');
     }
@@ -410,6 +422,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     const mergedPullRequests: AzureDevOpsPullRequest[] = [];
     const alternatives: AzureDevOpsAlternative[] = [];
     const linkedKeyMentions: string[] = [];
+    const jiraKeysByPullRequest = new Map<string, string[]>();
     const processed = await mapConcurrent(allReferences, 3, async reference => {
       let detail: Record<string, unknown>;
       try {
@@ -441,8 +454,20 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
 
       const record = makeRecord(detail, allowed[0]!, pullRequestId);
       record.matched_by.add('explicit_pr_link');
-      this.addKeyReasons(record, jiraKey);
-      linkedKeyMentions.push(...jiraKeyMentions([record.title, record.description, record.source_ref, record.target_ref, ...record.commit_messages]));
+      for (const key of selectedJiraKeys) this.addKeyReasons(record, key);
+      const prJiraMentions = jiraKeyMentions([record.title, record.description, record.source_ref, record.target_ref, ...record.commit_messages]);
+      const matchedPrJiraKeys = prJiraMentions.filter(key => selectedJiraKeys.includes(key));
+      const prKey = formatAzureDevOpsPullRequestId(record.repo, record.id);
+      // Keep this mapping safe for callers that need to attribute implementation evidence
+      // to individual Jira tickets. Never infer that an unrelated Jira key is selected.
+      jiraKeysByPullRequest.set(prKey, matchedPrJiraKeys);
+      if (explicitSelection && prJiraMentions.length > 0 && matchedPrJiraKeys.length === 0) {
+        // This linked PR belongs to an unselected ticket. It was still resolved and
+        // checked against repository scope and the requested work item above, but is
+        // deliberately excluded from the selected QA run.
+        return { kind: 'unselected' as const };
+      }
+      linkedKeyMentions.push(...prJiraMentions);
       const status = await this.classify(record);
       if (!status.merged) {
         return {
@@ -472,6 +497,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       if (result.kind === 'out_of_scope') { outOfScopeReferences += 1; continue; }
       if (result.kind === 'incomplete') { incompleteReferences += 1; continue; }
       if (result.kind === 'conflict') { conflictingReferences += 1; continue; }
+      if (result.kind === 'unselected') continue;
       if (result.kind === 'alternative') { alternatives.push(result.alternative); continue; }
       mergedPullRequests.push(result.snapshot);
       if (result.snapshot.completeness.changes_truncated || result.snapshot.completeness.comments_truncated || result.snapshot.completeness.content_truncated) snapshotTruncated = true;
@@ -484,13 +510,20 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
 
     const workItemKeys = jiraKeyMentions([workItemTitle, workItemDescription]);
     const allKeyMentions = [...workItemKeys, ...linkedKeyMentions];
-    const conflicts = [...new Set(allKeyMentions.filter(key => key !== jiraKey))].sort();
+    const matchedJiraKeys = selectedJiraKeys.filter(key => allKeyMentions.includes(key));
+    const missingJiraKeys = selectedJiraKeys.filter(key => !matchedJiraKeys.includes(key));
+    const conflicts = explicitSelection ? [] : [...new Set(allKeyMentions.filter(key => key !== jiraKey))].sort();
+    const eligiblePullRequestKeys = new Set([...mergedPullRequests, ...alternatives].map(item => item.pull_request_id));
+    const eligibleJiraKeysByPullRequest = Object.fromEntries([...jiraKeysByPullRequest].filter(([key]) => eligiblePullRequestKeys.has(key)));
     return {
       work_item_id: input.work_item_id,
       work_item_title: truncateText(workItemTitle, 500),
       work_item_description: truncateText(workItemDescription, this.limits.max_description_chars),
       linked_pull_request_count: allReferences.length,
-      jira_key_evidence: allKeyMentions.includes(jiraKey),
+      jira_key_evidence: missingJiraKeys.length === 0,
+      matched_jira_keys: matchedJiraKeys,
+      missing_jira_keys: missingJiraKeys,
+      jira_keys_by_pull_request: eligibleJiraKeysByPullRequest,
       conflicting_jira_keys: conflicts,
       conflicting_references: conflictingReferences,
       out_of_scope_references: outOfScopeReferences,

@@ -113,6 +113,20 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     assert.equal(adoStarted.created,true);
     const adoConflict=await client.callTool({name:'qa_start',arguments:{issue_key:'DEMO-1',azure_devops_work_item_id:54321,request_id:'demo-ado-start'}}) as any;
     assert.equal(errCode(adoConflict),'conflict');
+    const selectedArgs={issue_keys:['DEMO-3','demo-1','DEMO-2'],azure_devops_work_item_id:12345,request_id:'demo-ado-selection'};
+    const selected=data(await client.callTool({name:'qa_start',arguments:selectedArgs}) as any);
+    assert.equal(selected.created,true);
+    const sameSelection=data(await client.callTool({name:'qa_start',arguments:{...selectedArgs,issue_keys:['DEMO-1','DEMO-2','DEMO-3']}}) as any);
+    assert.equal(sameSelection.run_id,selected.run_id);
+    assert.equal(sameSelection.created,false);
+    const differentSelection=await client.callTool({name:'qa_start',arguments:{...selectedArgs,issue_keys:['DEMO-1','DEMO-2']}}) as any;
+    assert.equal(errCode(differentSelection),'conflict');
+    const beforeInvalid=ports.get('qa-alpha')!.calls.start;
+    for (const extra of [{issue_key:'DEMO-1'}, {issue_keys:['demo-1','DEMO-1']}, {issue_keys:['DEMO-1','OTHER-2']}, {issue_keys:[]}]) {
+      const invalid=await client.callTool({name:'qa_start',arguments:{...selectedArgs,...extra}}) as any;
+      assert.equal(errCode(invalid),'invalid_request');
+    }
+    assert.equal(ports.get('qa-alpha')!.calls.start,beforeInvalid,'ambiguous and invalid selections never start a run');
     const started=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'request-18'}}) as any);
     assert.equal(started.created,true);assert.equal(started.lifecycle.status,'generating');
     const repeated=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'request-18'}}) as any);
@@ -230,7 +244,7 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     const rejectedExec=await client.callTool({name:'qa_execution_start',arguments:{run_id:rejectRun.run_id,revision:'set:1',request_id:'rejected-execution'}}) as any;
     assert.equal(errCode(rejectedExec),'invalid_state');
 
-    assert.equal(portA.calls.start,7);assert.equal(portA.calls.review>=5,true);assert.equal(portA.calls.executionStart>=3,true);
+    assert.equal(portA.calls.start,10);assert.equal(portA.calls.review>=5,true);assert.equal(portA.calls.executionStart>=3,true);
     assert.equal(JSON.stringify({started,summary,approval,claimed,record}).includes(secret),false,'HTTP bearer credentials never enter QA tool data');
     assert.equal(browserActionCount,0,'QA generation and handoff do not call the browser');
   }finally{

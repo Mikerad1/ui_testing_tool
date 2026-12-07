@@ -133,6 +133,9 @@ qa:
 
 Then start the run with both source identifiers, such as `qa_start({ issue_key: "SHOP-123", azure_devops_work_item_id: 4567, request_id: "shop-123-review" })`. The work item must be associated with `SHOP-123` by an exact Jira-key mention in its own fields or linked PR metadata.
 
+To scope one QA run to multiple selected tickets, replace `issue_key` with `issue_keys: ["SHOP-123", "SHOP-124"]`. Select 1–10 unique keys from one Jira project; omit the work item ID for a GitHub-only mapping. Other Jira tickets linked to that work item or mentioned in the PR are not added to the run, and an unverified selected ticket blocks the run rather than being silently dropped.
+
+
 No model endpoint is required. The calling agent generates scenarios after retrieving consented context pages. The legacy `qa.model` key is accepted with a deprecation warning but is not called.
 
 `umb doctor` validates config and project paths, checks token availability and loopback binding, validates knowledge, checks an existing database read-only (it does not migrate it), probes the port, and tries to launch the selected browser headlessly. It does not navigate to the configured web app. A fresh database may be reported as not initialized until a write-capable UMB startup creates it.

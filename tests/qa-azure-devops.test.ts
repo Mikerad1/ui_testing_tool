@@ -364,6 +364,91 @@ test('discovers only work-item-linked pull requests and avoids scanning unrelate
   assert.equal(calls.some(call => /\/pullrequests$/i.test(call.url.pathname)), false, 'no repository-wide pull-request list request is issued');
 });
 
+test('discovers only the selected Jira subset from a work item with many Jira mentions', async () => {
+  const selectedKeys = ['DEMO-1', 'DEMO-2', 'DEMO-3'];
+  const unselectedKeys = ['DEMO-4', 'DEMO-5', 'DEMO-6', 'DEMO-7', 'DEMO-8', 'DEMO-9'];
+  const prs = [
+    pullRequestFixture({ id: 101, title: 'DEMO-1: create the shared flow', description: 'DEMO-1 implementation details', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1' }] }),
+    pullRequestFixture({ id: 102, title: 'Shared UI behavior', description: 'DEMO-2 controls', commits: [{ commitId: revisions.source, comment: 'Also supports DEMO-3' }] }),
+    ...unselectedKeys.map((key, index) => pullRequestFixture({
+      id: 103 + index,
+      title: `Implementation for ${key}`,
+      sourceRefName: `refs/heads/feature/${key}`,
+      commits: [{ commitId: revisions.source, comment: `Implement ${key}` }],
+    })),
+    pullRequestFixture({ id: 109, title: 'Shared work-item cleanup', sourceRefName: 'refs/heads/feature/shared-cleanup', commits: [] }),
+  ];
+  const links = prs.map(pr => ({
+    rel: 'ArtifactLink',
+    attributes: { name: 'Pull Request' },
+    url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${pr.pullRequestId}`,
+  }));
+  // Azure DevOps can return repeated artifact relations; count and reads should be deduplicated.
+  links.push({ ...links[0]! });
+  const allMentionedKeys = [...selectedKeys, ...unselectedKeys];
+  const server = fakeAzureDevOps({
+    pullRequests: { 'sample-repo': prs },
+    workItems: { 42: {
+      ...defaultWorkItem(42),
+      fields: {
+        'System.Title': `QA flow covering ${allMentionedKeys.join(', ')}`,
+        'System.Description': `The work item references ${allMentionedKeys.join(', ')}; only the explicitly selected tickets belong to this run.`,
+      },
+      relations: links,
+    } },
+  });
+  const instance = new AzureDevOpsPullRequestAdapter({ config: configured(), env: { ADO_READ_TOKEN: token }, fetch: server.fetchImpl });
+
+  const result = await instance.discoverForWorkItem({ project, jira_key: selectedKeys[0]!, jira_keys: selectedKeys, work_item_id: 42 });
+
+  assert.equal(result.linked_pull_request_count, 9);
+  assert.equal(result.merged_pull_requests.length, 3, 'selected-ticket PRs and generic work-item PRs are retained');
+  assert.deepEqual(result.merged_pull_requests.map(pr => pr.pull_request_id).sort(), [101, 102, 109].map(id => formatAzureDevOpsPullRequestId(defaultRepo, id)).sort());
+  // IDs 101 and 102 cover all three selected Jira tickets; 103–108 are Jira-only PRs for unselected tickets.
+  assert.deepEqual(result.matched_jira_keys, selectedKeys);
+  assert.deepEqual(result.missing_jira_keys, []);
+  assert.equal(result.jira_key_evidence, true);
+  assert.deepEqual(result.conflicting_jira_keys, [], 'mentions of unselected Jira tickets are not conflicts in explicit-selection mode');
+  assert.equal(result.out_of_scope_references, 0);
+  assert.equal(result.conflicting_references, 0);
+  assert.equal(result.incomplete_references, 0);
+  assert.deepEqual(result.jira_keys_by_pull_request[formatAzureDevOpsPullRequestId(defaultRepo, 101)], ['DEMO-1']);
+  assert.deepEqual(result.jira_keys_by_pull_request[formatAzureDevOpsPullRequestId(defaultRepo, 102)], ['DEMO-2', 'DEMO-3']);
+  assert.deepEqual(result.jira_keys_by_pull_request[formatAzureDevOpsPullRequestId(defaultRepo, 109)], [], 'generic linked PRs remain available as implementation context');
+  assert.equal(server.calls.filter(call => call.url.pathname.includes('/pullRequests/')).length, 9, 'each unique linked PR is resolved once, including excluded PRs for scope and relation validation');
+});
+
+test('reports missing selected Jira keys while ignoring other keys and preserving allowlist checks', async () => {
+  const selectedKeys = ['DEMO-1', 'DEMO-2', 'DEMO-3'];
+  const links = [101, 900].map(id => ({
+    rel: 'ArtifactLink',
+    attributes: { name: 'Pull Request' },
+    url: id === 900
+      ? 'vstfs:///Git/PullRequestId/other-project-guid/other-guid/900'
+      : `vstfs:///Git/PullRequestId/project-guid/repo-guid/${id}`,
+  }));
+  const outsidePr = pullRequestFixture({ id: 900, title: 'DEMO-2: outside repository scope' });
+  const server = fakeAzureDevOps({
+    pullRequests: { 'sample-repo': [pullRequestFixture({ id: 101, title: 'DEMO-1: selected ticket only' })], 'other-repo': [outsidePr] },
+    repositoryIds: { 'other-guid': { project_id: 'other-project-guid', project_name: 'Other Project', repository: 'other-repo' } },
+    workItems: { 42: {
+      ...defaultWorkItem(42),
+      fields: { 'System.Title': 'QA request for DEMO-1, DEMO-4, and DEMO-9', 'System.Description': 'Additional context for DEMO-4, but no other selected tickets.' },
+      relations: links,
+    } },
+  });
+  const instance = new AzureDevOpsPullRequestAdapter({ config: configured(), env: { ADO_READ_TOKEN: token }, fetch: server.fetchImpl });
+
+  const result = await instance.discoverForWorkItem({ project, jira_key: selectedKeys[0]!, jira_keys: selectedKeys, work_item_id: 42 });
+
+  assert.deepEqual(result.matched_jira_keys, ['DEMO-1']);
+  assert.deepEqual(result.missing_jira_keys, ['DEMO-2', 'DEMO-3']);
+  assert.equal(result.jira_key_evidence, false, 'evidence is true only when every selected issue is evidenced');
+  assert.deepEqual(result.conflicting_jira_keys, [], 'unselected mentions remain non-conflicting even when selected evidence is incomplete');
+  assert.equal(result.out_of_scope_references, 1, 'out-of-scope linked PRs are counted even if they mention a selected Jira key');
+  assert.deepEqual(result.merged_pull_requests.map(pr => pr.pull_request_id), [formatAzureDevOpsPullRequestId(defaultRepo, 101)]);
+});
+
 test('snapshot budget truncation is reported separately from linked pull-request list truncation', async () => {
   const snapshotLimited = adapter({}, { max_changes_per_pull_request: 1, max_comment_chars: 5, max_content_bytes_per_file: 2 });
   const snapshot = await snapshotLimited.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
