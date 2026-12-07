@@ -256,23 +256,25 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     const evidence = assertionReport.evidence.find(item => item.id === assertionRef.evidence_id);
     assert(evidence && evidence.kind === 'assertion');
     const projectIdentity = { project_id: config.project.id, environment_id: QA_ENVIRONMENT };
-    const revision = `${assertionReport.run.created_at}:${assertionRef.evidence_id}`;
-    const evidenceRefs = (projectId = config.project.id) => (['run', 'assertion', 'evidence'] as const).map(kind => ({
-      kind,
-      reference_id: kind === 'run' ? assertionRef.run_id : assertionRef.evidence_id,
-      project: { project_id: projectId, environment_id: QA_ENVIRONMENT },
-      revision,
-      validated_at: new Date().toISOString(),
-      validated_by: 'umb-mcp',
-    }));
+    const evidenceRefs = assertion.structuredContent.data.qa_evidence_refs;
+    assert.deepEqual(evidenceRefs.map((ref: any) => [ref.kind, ref.reference_id]), [
+      ['run', assertionRef.run_id], ['assertion', assertionRef.evidence_id], ['evidence', assertionRef.evidence_id],
+    ]);
+    assert(evidenceRefs.every((ref: any) => ref.revision === `${assertionReport.run.created_at}:${assertionRef.evidence_id}`));
     const recordArgs = { run_id: runId, execution_id: claim.structuredContent.data.execution_id, scenario_id: revisedScenario.scenario_id, outcome: 'passed', request_id: 'default-composition-record' };
     const missingEvidence = await call('qa_execution_record', recordArgs);
     assert.equal(missingEvidence.isError, true, 'PASS cannot be recorded without a live UMB assertion');
-    const wrongProject = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs('another-project') });
+    const wrongProject = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs.map((ref: any) => ({ ...ref, project: { ...projectIdentity, project_id: 'another-project' } })) });
     assert.equal(wrongProject.structuredContent.error.code, 'environment_mismatch');
-    const recorded = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs() });
+    const wrongRevision = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs.map((ref: any) => ({ ...ref, revision: 'guessed-revision' })) });
+    assert.equal(wrongRevision.structuredContent.error.code, 'invalid_reference');
+    const failedAssertion = await call('test_assert', { condition: 'text', target: { by: 'text', value: 'Checkout complete' }, expected: 'Wrong text', match: 'exact', timeout_ms: 250 });
+    assert.equal(failedAssertion.structuredContent.data.status, 'FAIL');
+    const failedAsPass = await call('qa_execution_record', { ...recordArgs, evidence_refs: failedAssertion.structuredContent.data.qa_evidence_refs });
+    assert.equal(failedAsPass.structuredContent.error.code, 'invalid_reference', 'a failed assertion must not be accepted as a pass');
+    const recorded = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs });
     assert.equal(recorded.structuredContent.data.outcome, 'passed');
-    const recordedRetry = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs() });
+    const recordedRetry = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs });
     assert.equal(recordedRetry.structuredContent.data.created, false);
 
     const report = await call('qa_report', { run_id: runId, limit: 1 });
@@ -334,7 +336,10 @@ test('default stdio composition uses host-generated scenarios and completes brow
   const app = createServer((_request, response) => response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>Checkout fixture</title><h1>Checkout complete</h1>'));
   const appPort = await listen(app);
   const fixture = path.join(repo, 'tests/fixtures/qa-default-composition-stdio-server.ts');
-  const transport = new StdioClientTransport({ command: process.execPath, args: ['--import', 'tsx/esm', fixture, root, String(appPort)], cwd: repo, stderr: 'pipe' });
+  const browserCache = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const transport = new StdioClientTransport({ command: process.execPath, args: ['--import', 'tsx/esm', fixture, root, String(appPort)], cwd: repo, stderr: 'pipe',
+    ...(browserCache ? { env: { PLAYWRIGHT_BROWSERS_PATH: browserCache } } : {}),
+  });
   const client = new Client({ name: 'qa-default-composition-stdio', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
   const elicitationMessages: string[] = [];
   let explicitlyApproveExecution = false;
@@ -413,16 +418,8 @@ test('default stdio composition uses host-generated scenarios and completes brow
     const testReport = await call('test_report', { run_id: assertionRef.run_id });
     const assertionEvidence = testReport.structuredContent.data.evidence.find((item: any) => item.id === assertionRef.evidence_id);
     assert.equal(assertionEvidence.kind, 'assertion');
-    const revision = `${testReport.structuredContent.data.run.created_at}:${assertionRef.evidence_id}`;
-    const project = approved.structuredContent.data.project;
-    const evidence_refs = (['run', 'assertion', 'evidence'] as const).map(kind => ({
-      kind,
-      reference_id: kind === 'run' ? assertionRef.run_id : assertionRef.evidence_id,
-      project,
-      revision,
-      validated_at: new Date().toISOString(),
-      validated_by: 'umb-mcp',
-    }));
+    const evidence_refs = assertion.structuredContent.data.qa_evidence_refs;
+    assert.equal(evidence_refs.length, 3);
     const recorded = await call('qa_execution_record', {
       run_id: runId,
       execution_id: claim.structuredContent.data.execution_id,
