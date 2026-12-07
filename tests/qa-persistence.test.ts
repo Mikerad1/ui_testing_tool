@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { readStudioJiraStatuses, studioQaHistoryDetail } from '../src/studio/qa-history.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -125,8 +126,8 @@ function resultFor(scenarioId: string, requestId: string, reference?: ExecutionR
   };
 }
 
-async function prepareApprovedRun(store: Store, suffix: string) {
-  const start = store.qa.startRun(request('start-' + suffix));
+async function prepareApprovedRun(store: Store, suffix: string, input = request('start-' + suffix), beforeReview?: (runId: string, scenario: Scenario) => void) {
+  const start = store.qa.startRun(input);
   const runId = start.run_id;
   const owner = 'generation-' + suffix;
   store.qa.claimGeneration(project, runId, owner);
@@ -141,6 +142,7 @@ async function prepareApprovedRun(store: Store, suffix: string) {
     coverage: structuredClone(coverageFixture),
     summary: 'Scenarios are ready for review.',
   });
+  beforeReview?.(runId, scenarios[0]!);
   const decision = decisionFor(runId, scenarios, suffix);
   store.qa.recordDecision(project, runId, decision);
   const reference = structuredClone(referenceFixture) as ExecutionReference;
@@ -523,4 +525,67 @@ test('retention purges eligible QA records without deleting active runs or exist
     store?.close();
     await rm(f.directory, { recursive: true, force: true });
   }
+});
+
+test('Studio QA History preserves partial attempts, multiple stories and recorded Xray links within one project environment', async () => {
+  const store = new Store(':memory:', project.project_id);
+  try {
+    const issueKeys = ['QA-101', 'QA-102'];
+    const input = request('start-studio-history');
+    const { runId, manifest, decision } = await prepareApprovedRun(store, 'studio-history', {
+      ...input, requirement_ids: issueKeys,
+      source_refs: [...input.source_refs,
+        { source_type: 'implementation', source_id: 'github-pr:fixture', revision: 'abcdef', locator: 'https://github.com/example/web/pull/42' },
+        { source_type: 'implementation', source_id: 'ado:fixture', revision: 'abcdef', locator: 'https://dev.azure.com/example/team/_git/api/pullrequest/24' },
+        { source_type: 'implementation', source_id: 'github-pr:unsafe', revision: 'abcdef', locator: 'http://example.invalid/repo/pull/8' },
+      ],
+    }, (id, scenario) => {
+      const selection = 'b'.repeat(64);
+      assert.equal(store.qa.beginXrayImport(project, id, 'set:7', selection), true);
+      store.qa.finishXrayImport(project, id, 'set:7', selection, 'completed', {
+        response_status: 'duplicates_found', test_issues: [{ scenario_id: scenario.scenario_id, existing_issue_keys: ['QA-103'] }],
+      });
+    });
+    store.qa.startRun({ ...input, idempotency_key: 'never-executed' });
+    const previous = store.qa.claimExecution(project, runId, manifest, 'private-first-session');
+    store.qa.recoverInterrupted(project);
+    store.qa.reconcileInterruptedExecution(project, runId, previous.attempt_id, 'retry-history', 'retry', 'Fixture retry');
+    const latest = store.qa.claimExecution(project, runId, { ...manifest, idempotency_key: 'next-attempt-history' }, 'private-second-session');
+    const scenarioId = decision.selected_scenario_ids[0]!;
+    store.qa.recordExecutionResult(project, runId, latest.attempt_id, 'private-second-session', {
+      request_id: 'blocked-history', scenario_id: scenarioId, outcome: 'blocked', reason: 'Fixture blocked',
+    });
+    store.qa.finishExecution(project, runId, latest.attempt_id, 'private-second-session', 'partial', 'Fixture partial');
+    const query = { key: 'QA-102', status: 'partial', offset: 0 };
+    const page = store.qa.listStudioHistory(project, query);
+    assert.equal(page.has_more, false);
+    assert.deepEqual(page.runs.map(row => [row.run_id, row.issue_keys, row.execution_status]), [[runId, issueKeys, 'partial']]);
+    assert.deepEqual(store.qa.listStudioHistory(project, { ...query, status: 'completed' }).runs, []);
+    assert.deepEqual(store.qa.listStudioHistory({ ...project, environment_id: 'other' }, query).runs, []);
+    assertQaError(() => store.qa.listStudioHistory({ ...project, project_id: 'other' }, query), 'environment_mismatch');
+    assertQaError(() => store.qa.getStudioHistoryRun({ ...project, environment_id: 'other' }, runId), 'not_found');
+    const read = () => studioQaHistoryDetail(store.qa.getStudioHistoryRun(project, runId), 'https://jira.example.invalid', Buffer.from('test-salt'));
+    const detail = read();
+    assert.deepEqual(studioQaHistoryDetail({ ...store.qa.getStudioHistoryRun(project, runId), xray_imports: [] }, undefined, Buffer.alloc(2)).xray, []);
+    assert.deepEqual(detail.stories.map(story => story.url), issueKeys.map(key => 'https://jira.example.invalid/browse/' + key));
+    assert.deepEqual(detail.pull_requests.map(pr => pr.url), ['https://github.com/example/web/pull/42', 'https://dev.azure.com/example/team/_git/api/pullrequest/24']);
+    assert.equal(detail.xray[0]?.status, 'duplicates_found');
+    assert.deepEqual(detail.xray[0]?.tests, [{ key: 'QA-103', url: 'https://jira.example.invalid/browse/QA-103', scenario_id: scenarioId }]);
+    assert.deepEqual(detail.attempts.map(attempt => attempt.status), ['partial', 'reconciled_retry']);
+    assert.equal(detail.attempts[0]?.scenarios[0]?.outcome, 'blocked');
+    assert.equal(detail.attempts[1]?.scenarios[0]?.outcome, 'not_run');
+    assert.notEqual(detail.attempts[0]?.session_ref, detail.attempts[1]?.session_ref);
+    assert.doesNotMatch(JSON.stringify(detail), /private-(first|second)-session/);
+    const checked: string[] = [];
+    const result = await readStudioJiraStatuses(detail, 0, async key => {
+      checked.push(key);
+      if (key === 'QA-102') throw Error('Fixture unavailable');
+      return 'Done';
+    });
+    assert.deepEqual(checked, ['QA-101', 'QA-102', 'QA-103']);
+    assert.deepEqual(result, { statuses: [
+      { key: 'QA-101', status: 'Done' }, { key: 'QA-102', status: null }, { key: 'QA-103', status: 'Done' },
+    ], has_more: false });
+
+  } finally { store.close(); }
 });

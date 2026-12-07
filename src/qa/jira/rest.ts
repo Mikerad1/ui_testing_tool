@@ -397,6 +397,16 @@ export class JiraRestAdapter implements JiraPort {
     if (!Number.isSafeInteger(this.maxResponseBytes) || this.maxResponseBytes < 1 || this.maxResponseBytes > 10_485_760) throw new TypeError('Jira response limit must be between 1 and 10485760 bytes.');
   }
 
+  /** Read only workflow metadata; never load descriptions, comments or attachments. */
+  async getIssueWorkflowStatus(issueKey: string): Promise<string | null> {
+    issueKeyForRead(issueKey);
+    const data = await this.getJson(apiUrl(this.endpoint, `issue/${encodeURIComponent(issueKey)}`, { fields: 'status' }));
+    if (!isRecord(data) || data.key !== issueKey || !isRecord(data.fields)) {
+      throw new JiraReadError('invalid_response', 'Jira returned an issue response that did not match the requested issue key.');
+    }
+    return objectSummary(data.fields.status)?.name?.slice(0, 128) ?? null;
+  }
+
   async getIssueResource(issueKey: string): Promise<JiraIssueResource> {
     issueKeyForRead(issueKey);
     const fieldIds = this.provider.acceptance_criteria_field_ids ?? [];

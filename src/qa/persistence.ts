@@ -440,6 +440,65 @@ export class QaPersistence {
     if (changed !== 1) throw new QaPersistenceError('invalid_state', 'Xray import outcome is no longer writable');
   }
 
+  listStudioHistory(projectInput: unknown, query: { key: string; status: string; offset: number }) {
+    const project = this.#assertProject(projectInput);
+    const rows = this.#database.prepare(`
+      SELECT run_id, execution_status, created_at, updated_at,
+             json_extract(request_json, '$.requirement_ids') AS keys_json
+      FROM qa_runs AS q
+      WHERE project_id=@project AND environment_id=@environment
+        AND EXISTS (SELECT 1 FROM qa_execution_attempts AS a WHERE a.project_id=q.project_id
+          AND a.environment_id=q.environment_id AND a.run_id=q.run_id)
+        AND (@status='' OR execution_status=@status)
+        AND (@key='' OR instr(upper(run_id), @key)>0 OR EXISTS (
+          SELECT 1 FROM json_each(q.request_json, '$.requirement_ids') WHERE instr(upper(value), @key)>0))
+      ORDER BY created_at DESC, run_id DESC LIMIT 26 OFFSET @offset
+    `).all({ project: project.project_id, environment: project.environment_id, ...query }) as Array<{
+      run_id: string; execution_status: QaExecutionStatus; created_at: string; updated_at: string; keys_json: string;
+    }>;
+    return { runs: rows.slice(0, 25).map(({ keys_json, ...row }) => ({ ...row, issue_keys: JSON.parse(keys_json) as string[] })),
+      has_more: rows.length > 25 };
+  }
+
+  getStudioHistoryRun(projectInput: unknown, runId: string) {
+    const project = this.#assertProject(projectInput);
+    const scope = [project.project_id, project.environment_id, runId];
+    return this.#database.transaction(() => {
+      const { run, execution_attempts } = this.getReportSnapshot(project, runId);
+      if (!execution_attempts.length) throw new QaPersistenceError('not_found', 'No execution history for this run.');
+      const sourceRows = this.#database.prepare(`SELECT source_ref_json FROM qa_run_sources
+        WHERE project_id=? AND environment_id=? AND run_id=? AND source_type='implementation'
+        ORDER BY recorded_at DESC, source_id LIMIT 250`).all(...scope) as { source_ref_json: string }[];
+      const owners = this.#database.prepare(`SELECT attempt_id, owner_id FROM qa_execution_attempts
+        WHERE project_id=? AND environment_id=? AND run_id=?`).all(...scope) as { attempt_id: string; owner_id: string }[];
+      const ownerByAttempt = new Map(owners.map(row => [row.attempt_id, row.owner_id]));
+      const scenarioTitle = this.#database.prepare(`SELECT json_extract(scenario_json, '$.title') AS title FROM qa_scenarios
+        WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_id=? AND revision=?`);
+      const imports = this.#database.prepare(`SELECT status, result_json, updated_at FROM qa_xray_imports
+        WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY updated_at DESC, selection_hash LIMIT 25`
+      ).all(...scope) as Array<{ status: string; result_json: string | null; updated_at: string }>;
+      return {
+        issue_keys: run.request.requirement_ids,
+        work_item_id: run.request.azure_devops_work_item_id,
+        sources: [...run.request.source_refs, ...sourceRows.map(row => SourceRefSchema.parse(JSON.parse(row.source_ref_json)))],
+        xray_imports: imports,
+        attempts: execution_attempts.map(attempt => {
+          const results = new Map(attempt.results.map(result => [result.scenario_id, result.outcome]));
+          return {
+            attempt_id: attempt.attempt_id, attempt_number: attempt.attempt_number, status: attempt.status,
+            started_at: attempt.started_at, finished_at: attempt.finished_at,
+            owner_id: ownerByAttempt.get(attempt.attempt_id),
+            scenarios: attempt.selected_scenario_revisions.map(scenario => ({
+              scenario_id: scenario.scenario_id,
+              title: (scenarioTitle.get(...scope, scenario.scenario_id, scenario.revision) as { title: string } | undefined)?.title ?? scenario.scenario_id,
+              outcome: results.get(scenario.scenario_id) ?? 'not_run',
+            })),
+          };
+        }).reverse(),
+      };
+    })();
+  }
+
   /** Read one consistent, project-scoped report snapshot without exposing ContextPack evidence. */
   getReportSnapshot(projectInput: unknown, runId: string): QaReportRunSnapshot {
     const project = this.#assertProject(projectInput);

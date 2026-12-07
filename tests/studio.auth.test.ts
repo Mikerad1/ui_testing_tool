@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Store } from '../src/memory/store.js';
 import { serve } from '../src/mcp/server.js';
 import { loadConfig, type Config } from '../src/config/config.js';
 import { chromium } from 'playwright';
@@ -33,7 +34,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     const configPath=path.join(projectRoot,'umb.config.yaml');
     await writeFile(configPath,`version: 1\nproject:\n  id: ${id}\n  name: Project ${id}\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth:\n    mode: none\nmemory:\n  database: ./memory.sqlite\nknowledge:\n  path: ./knowledge\n`);
     const loaded=await loadConfig(configPath,{loadEnv:false});loaded.config.server.port=port;
-    return {config:loaded.config as Config,store:{} as any,projectRoot,configPath,knowledgeRoot,createBrowser:()=>({} as any)};
+    return {config:loaded.config as Config,store:new Store(':memory:',id),projectRoot,configPath,knowledgeRoot,createBrowser:()=>({} as any)};
   };
   let stop:(()=>Promise<void>)|undefined;
   try{
@@ -44,6 +45,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     stop=await serve(one.config,{} as any,{} as any,{projects:[one,two],studioRoot,studioOperatorCode:operatorCode});
     const studio=`${origin}/studio/`,index=await fetch(studio);assert.equal(index.status,200);assert.match(index.headers.get('content-security-policy')??'',/base-uri 'self'/);
     assert.equal(await index.clone().text().then(body=>body.includes(operatorCode)),false,'operator code is never included in client HTML');
+    assert.equal((await fetch(`${studio}api/qa/history?project_id=one`)).status,401);
     assert.equal((await fetch(`${studio}api/session`)).status,401,'UI APIs are not public when MCP has no token');
     assert.equal((await fetch(`${studio}api/session`,{method:'POST',headers:{origin:'http://evil.invalid','content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'cross-origin login is rejected');
     assert.equal((await fetch(`${studio}api/session`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'a write with missing Origin is rejected');
@@ -55,6 +57,19 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     assert.equal((await fetch(`${studio}api/project`,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({project_id:'one'})})).status,401,'a correct same-origin mutation without a session is rejected');
     assert.equal((await fetch(`${studio}api/project`,{method:'POST',headers:{origin:'http://evil.invalid','content-type':'application/json',cookie},body:JSON.stringify({project_id:'one'})})).status,403,'cross-origin project switching is rejected');
     const selected=await fetch(`${studio}api/project`,{method:'POST',headers:{origin,'content-type':'application/json',cookie},body:JSON.stringify({project_id:'two'})});assert.equal(selected.status,200);state=await selected.json() as any;assert.equal(state.selected_project_id,'two');
+    assert.equal((await fetch(`${studio}api/qa/history?project_id=one`,{headers:{cookie}})).status,409);
+    const jiraCheck = (target: string, writeOrigin = origin) => fetch(`${studio}api/qa/history/jira-status`, {
+      method:'POST', headers:{origin:writeOrigin,'content-type':'application/json',cookie},
+      body:JSON.stringify({project_id:target,run_id:'fixture-run',offset:0}),
+    });
+    assert.equal((await jiraCheck('two','http://evil.invalid')).status,403);
+    assert.equal((await jiraCheck('one')).status,409);
+    assert.equal((await jiraCheck('two')).status,409,'no configured Jira provider means no live request');
+
+    const currentHistory=await fetch(`${studio}api/qa/history?project_id=two`,{headers:{cookie}});
+    assert.equal(currentHistory.status,200);
+    assert.deepEqual((await currentHistory.json() as {runs:unknown[]}).runs,[]);
+    assert.equal((await fetch(`${studio}api/qa/history/run?project_id=two&run_id=missing`,{headers:{cookie}})).status,404);
     const deselected=await fetch(`${studio}api/project`,{method:'POST',headers:{origin,'content-type':'application/json',cookie},body:JSON.stringify({project_id:null})});assert.equal(deselected.status,200);assert.equal((await deselected.json() as any).selected_project_id,null);
     let browser:Awaited<ReturnType<typeof chromium.launch>>|undefined;
     try{browser=await chromium.launch({headless:true,...(process.env.UMB_CHROMIUM_PATH?{executablePath:process.env.UMB_CHROMIUM_PATH}:{})});}
@@ -69,6 +84,12 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.getByRole('heading',{name:'Flows'}).waitFor();
         const nav=page.getByRole('navigation',{name:'Studio pages'});
         assert.equal(await page.locator('.desktop-nav').isVisible(),true,'desktop uses the Studio sidebar');
+        await nav.getByRole('link',{name:'QA history',exact:true}).click();
+        await page.getByRole('heading',{name:'QA history',exact:true}).waitFor();
+        await page.getByText('No matching QA runs.',{exact:false}).waitFor();
+        await page.getByLabel('Jira key or run ID').fill('QA-101');
+        await page.getByRole('button',{name:'Search',exact:true}).click();
+        await page.getByText('No matching QA runs.',{exact:false}).waitFor();
         await page.setViewportSize({width:390,height:844});
         const menu=page.locator('.page-menu');
         await menu.locator('summary').press('Enter');

@@ -1,3 +1,4 @@
+import { QaHistoryComponent } from './qa-history';
 import { ChangeDetectionStrategy, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, Output, signal, viewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
@@ -23,6 +24,7 @@ const pages = [
   { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
   { id: 'knowledge', label: 'Project knowledge', description: 'Maintain applications, screens and navigation rules' },
   { id: 'runtime', label: 'Runtime config', description: 'Compare saved settings with the effective runtime' },
+  { id: 'qa-history', label: 'QA history', description: 'Review tested Jira stories, pull requests and Xray links' },
   { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
   { id: 'coordination', label: 'Coordination', description: 'Manage resource sharing and lease rules' },
   { id: 'instance', label: 'Shared instance', description: 'Manage the shared listener and project access' },
@@ -33,7 +35,7 @@ type StudioPage = (typeof pages)[number]['id'];
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, QaHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -354,6 +356,11 @@ type StudioPage = (typeof pages)[number]['id'];
       <section class="studio-page feature-page" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">
         <umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration>
       </section>
+      @if (page() === 'qa-history') {
+        <section class="studio-page feature-page" aria-labelledby="studio-page-title">
+          <umb-qa-history [projectId]="projectId"></umb-qa-history>
+        </section>
+      }
       <section class="studio-page feature-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
         <umb-coordination-leases [projectId]="projectId" [active]="page() === 'coordination'"></umb-coordination-leases>
         <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
