@@ -4,6 +4,7 @@ export const QA_FORM_COVERAGE = [
   'qa.sources.providers[].credential_env', 'qa.sources.providers[].acceptance_criteria_field_ids[]',
   'qa.sources.project_repository_mappings[].project_id', 'qa.sources.project_repository_mappings[].repositories[].provider',
   'qa.sources.project_repository_mappings[].repositories[].project_id', 'qa.sources.project_repository_mappings[].repositories[].repository',
+  'qa.github_projects.owner', 'qa.github_projects.owner_type', 'qa.github_projects.number', 'qa.github_projects.repositories[]',
   'qa.limits.max_active_runs', 'qa.limits.per_run_deadline_ms', 'qa.limits.max_result_page_size', 'qa.limits.max_result_page_bytes',
   'qa.limits.max_context_tokens', 'qa.limits.reserved_output_tokens', 'qa.limits.max_input_tokens_per_run', 'qa.retention_days',
   'qa.model.endpoint', 'qa.model.credential_env', 'qa.model.external_data_policy.allow_source_data',

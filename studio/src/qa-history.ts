@@ -8,6 +8,7 @@ type Detail = {
   project_id: string;
   run_id: string;
   jira_status_available: boolean;
+  github_board_url?: string;
   stories: Link[];
   work_item_id?: number;
   pull_requests: { url: string; label: string; status: string }[];
@@ -24,7 +25,7 @@ type Detail = {
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <form class="filters" (submit)="search($event, ticket.value, status.value)">
-      <label>Jira key or run ID <input #ticket type="search" maxlength="128" placeholder="e.g. QA-123" /></label>
+      <label>Issue key or run ID <input #ticket type="search" maxlength="128" placeholder="e.g. QA-123 or owner/repo#42" /></label>
       <label>Execution status
         <select #status>
           <option value="">All statuses</option><option value="completed">Completed</option><option value="partial">Partial</option>
@@ -35,7 +36,7 @@ type Detail = {
       <button uiButton type="submit">Search</button>
       <button uiButton type="button" class="refresh" (click)="refresh()">Refresh</button>
     </form>
-    <p class="hint">Runs in this project and environment. Run results are saved locally. Jira workflow status is checked only when you ask.</p>
+    <p class="hint">Runs in this project and environment. Run results are saved locally. Jira statuses refresh only when you ask.</p>
     @if (error()) { <p class="error" role="alert">{{error()}}</p> }
     @if (loading()) { <p role="status">Loading QA history…</p> }
     @if (!loading() && !error() && !rows().length) { <p class="empty">No matching QA runs. Try a different search or clear the status filter.</p> }
@@ -63,12 +64,13 @@ type Detail = {
                     </div>
                   }
                   <div class="links">
-                    <section><h2>Jira stories</h2>
+                    <section><h2>{{run.github_board_url ? 'GitHub issue' : 'Jira stories'}}</h2>
+                      @if (run.github_board_url) { <p><a [href]="run.github_board_url" target="_blank" rel="noopener noreferrer">Open project board</a></p> }
                       @for (story of run.stories; track story.key) {
                         <div>
                           @if (story.url) { <a [href]="story.url" target="_blank" rel="noopener noreferrer">{{story.key}}</a> }
                           @else { <span>{{story.key}}</span> }
-                          <small>{{jiraLabel(story.key)}}</small>
+                          @if (!run.github_board_url) { <small>{{jiraLabel(story.key)}}</small> }
                         </div>
                       }
                       @if (run.work_item_id) { <p>Azure DevOps work item {{run.work_item_id}}</p> }
@@ -79,6 +81,9 @@ type Detail = {
                         <div><a [href]="pr.url" target="_blank" rel="noopener noreferrer">{{pr.label}}</a> <small>Merged at collection</small></div>
                       } @empty { <p class="hint">No pull request link recorded</p> }
                     </section>
+                    @if (run.github_board_url) {
+                      <section><h2>Xray</h2><p class="hint">Not used for GitHub Projects runs.</p></section>
+                    } @else {
                     <section><h2>Xray Tests</h2>
                       @for (batch of run.xray; track $index) {
                         <p><strong>{{label(batch.status)}}</strong> <small>{{batch.updated_at | date:'short'}}</small></p>
@@ -92,6 +97,7 @@ type Detail = {
                       } @empty { <p class="hint">No Xray Test creation recorded</p> }
                       <p class="hint">Xray Test Execution status not recorded by UMB</p>
                     </section>
+                    }
                   </div>
                   @for (attempt of run.attempts; track attempt.attempt_id) {
                     <section class="attempt">

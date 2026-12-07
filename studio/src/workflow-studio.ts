@@ -24,7 +24,7 @@ const pages = [
   { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
   { id: 'knowledge', label: 'Project knowledge', description: 'Maintain applications, screens and navigation rules' },
   { id: 'runtime', label: 'Runtime config', description: 'Compare saved settings with the effective runtime' },
-  { id: 'qa-history', label: 'QA history', description: 'Review tested Jira stories, pull requests and Xray links' },
+  { id: 'qa-history', label: 'QA history', description: 'Review tested issues, pull requests and available Xray links' },
   { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
   { id: 'coordination', label: 'Coordination', description: 'Manage resource sharing and lease rules' },
   { id: 'instance', label: 'Shared instance', description: 'Manage the shared listener and project access' },

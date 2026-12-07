@@ -1,12 +1,35 @@
 # QA Engine runtime integration
 
-QA tools are registered when at least one served project has `qa.enabled: true`. Both `umb serve` (HTTP) and `umb mcp --stdio` use the QA-18 workflow profile by default. In a multi-project instance, each selected project gets its own Jira/PR adapters, UMB retrieval, QA persistence, report root, and environment identity. A project with QA disabled does not get a runtime; selecting it returns `qa_disabled` from QA tools.
+QA tools are registered when at least one served project has `qa.enabled: true`. Both `umb serve` (HTTP) and `umb mcp --stdio` use the QA-18 workflow profile by default. In a multi-project instance, each selected project gets its own issue/PR adapters, UMB retrieval, QA persistence, report root, and environment identity. A project with QA disabled does not get a runtime; selecting it returns `qa_disabled` from QA tools.
 
 The older `QaProjectRuntime` argument shape remains available to programmatic hosts by setting `qaProfile: 'legacy'` on `serve()`. The CLI does not select that profile. Tests that exercise the compatibility API opt into it explicitly.
 
-## Configuration
+## GitHub Projects (without Jira)
 
-Enabled QA requires explicitly selected Jira issue sources and an explicit provider/repository allowlist. One or both of Azure DevOps and GitHub can supply a merged pull request. For Jira projects mapped to Azure DevOps, `qa_start` also requires the positive 32-bit `azure_devops_work_item_id`; that work item's linked pull request relations are the only Azure DevOps discovery source. UMB validates each reference against the configured organization, project, and repository allowlist and never scans repository history. The work item or linked PR metadata must evidence every selected Jira key. An explicit `issue_keys` selection ignores mentions of other tickets; legacy `issue_key` starts still reject conflicting associations. Missing or incomplete evidence fails closed. Changed-code evidence is normalized and bounded before it is added to the context pack. For legacy single-key starts, Jira links are followed only for same-project Jira issues through the configured Jira origin. Local UMB knowledge retrieval always remains available as the base context source.
+Configure the exact modern Projects board and the repositories UMB is allowed to read. A UMB project can have one GitHub board, and can also keep its existing Jira mappings if needed.
+
+```yaml
+qa:
+  enabled: true
+  sources:
+    allowed_providers: [github]
+    providers:
+      - {id: github, endpoint: https://api.github.com, credential_env: UMB_GITHUB_TOKEN}
+  github_projects:
+    owner: example-org
+    owner_type: organization
+    number: 7
+    repositories: [example-org/storefront]
+  execution:
+    environments:
+      - {id: staging, base_url: https://staging.example.test, classification: staging, safe_test_data: true}
+```
+
+Use `owner_type: user` for a personal board. Pass `github_issue: {repository: 'example-org/storefront', number: 42}` to `qa_start`, not a Jira key or Azure DevOps work item ID. Only repository issues explicitly chosen by the operator are supported. They must have a non-archived card on the configured board. UMB uses the issue’s acceptance criteria and the verified merge commits of linked PRs; it does not scan the board for work, run any browser action before review, or write to GitHub. Jira/Xray publishing is not available for a GitHub issue run. See [GitHub Projects API setup](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects) for Projects read permissions.
+
+## Jira configuration
+
+Enabled QA requires an explicit issue selection and a provider/repository allowlist. The configuration below is for Jira. One or both of Azure DevOps and GitHub can supply a merged pull request. For Jira projects mapped to Azure DevOps, `qa_start` also requires the positive 32-bit `azure_devops_work_item_id`; that work item's linked pull request relations are the only Azure DevOps discovery source. UMB validates each reference against the configured organization, project, and repository allowlist and never scans repository history. The work item or linked PR metadata must evidence every selected Jira key. An explicit `issue_keys` selection ignores mentions of other tickets; legacy `issue_key` starts still reject conflicting associations. Missing or incomplete evidence fails closed. Changed-code evidence is normalized and bounded before it is added to the context pack. For legacy single-key starts, Jira links are followed only for same-project Jira issues through the configured Jira origin. Local UMB knowledge retrieval always remains available as the base context source.
 
 ```yaml
 qa:

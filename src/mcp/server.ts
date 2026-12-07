@@ -43,7 +43,7 @@ import {
   McpQaValidateRequestSchema, McpQaValidateResponseSchema,
   McpQaXrayCreateTestsRequestSchema, McpQaXrayCreateTestsResponseSchema,
   McpQaReviewRequestSchema, McpQaReviewResponseSchema,
-  McpQaStartRequestSchema, McpQaStartResponseSchema, QaJiraIssueSelectionFields, normalizeQaJiraIssueSelection,
+  GithubProjectIssueSchema, McpQaStartRequestSchema, McpQaStartResponseSchema, QaJiraIssueSelectionFields, normalizeQaJiraIssueSelection,
   McpQaStatusRequestSchema, McpQaStatusResponseSchema,
   AzureDevOpsWorkItemIdSchema,
   type QaProjectIdentity,
@@ -67,6 +67,7 @@ function projectListing(project: ServeProject) {
     project_id: project.config.project.id,
     name: project.config.project.name,
     qa_source_requirements: qaSourceRequirements(project.config.qa),
+    ...(project.config.qa?.enabled && project.config.qa.github_projects ? { qa_github_projects: project.config.qa.github_projects } : {}),
   };
 }
 type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; idleDeadline?: number; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; browserOperations:number; queue:Promise<void>; cleanup?:Promise<void> };
@@ -393,10 +394,15 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       };
       const qaPageLimit=(project:ServeProject,requested:number|undefined)=>Math.min(requested??10,25,project.config.qa!.limits.max_result_page_size);
       const qaByteLimit=(project:ServeProject)=>()=>project.config.qa!.limits.max_result_page_bytes;
-      const qaStartToolSchema=z.object({...QaJiraIssueSelectionFields,azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),request_id:z.string().min(1).max(256).optional()}).strict();
+      const qaStartToolSchema=z.object({...QaJiraIssueSelectionFields,github_issue:GithubProjectIssueSchema.optional(),azure_devops_work_item_id:AzureDevOpsWorkItemIdSchema.optional(),request_id:z.string().min(1).max(256).optional()}).strict();
       if(qaProjectsEnabled&&(options.qaWorkflowProvider||qaRuntimes.size>0)&&options.qaProfile!=='legacy'){
-        strictTool('qa_start','Start one asynchronous QA draft using issue_key or issue_keys (1-10 unique keys from one Jira project). Only listed tickets become requirements. Projects mapped to Azure DevOps require azure_devops_work_item_id. Repeating a supplied request_id with identical inputs is idempotent.',qaStartToolSchema,async a=>{
+        strictTool('qa_start','Start one asynchronous QA draft using github_issue (repository and number on the configured GitHub Projects board) or issue_key/issue_keys (1-10 unique keys from one Jira project). Only listed tickets become requirements. Projects mapped to Azure DevOps require azure_devops_work_item_id. Repeating a supplied request_id with identical inputs is idempotent.',qaStartToolSchema,async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
+          if(a.github_issue){
+            const request=McpQaStartRequestSchema.safeParse({contract_version:1,project:identity,...a});
+            if(!request.success)throw new QaMcpError('invalid_request','Supply github_issue without Jira keys or an Azure DevOps work item.');
+            return qaResponse(McpQaStartResponseSchema,await port.start(request.data,qaContext(project)),project);
+          }
           const selection=normalizeQaJiraIssueSelection(a);
           if(!selection)throw new QaMcpError('invalid_request','Supply either issue_key or issue_keys (1–10 unique keys from one Jira project).');
           const jiraProjectKey=selection[0]!.slice(0,selection[0]!.lastIndexOf('-'));
@@ -511,7 +517,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
       }
        if(multiProject || qaProjectsEnabled){
-         tool('project_list','List hosted projects and their Jira-project QA source requirements',{},()=>projects.map(projectListing));
+         tool('project_list','List hosted projects and their Jira and GitHub Projects QA source configuration',{},()=>projects.map(projectListing));
        }
        if(multiProject){
          tool('project_select','Select a project and create an isolated browser context for this MCP session',{project_id:z.string().min(1).max(120)},a=>selectProject(a.project_id));

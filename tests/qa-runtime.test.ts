@@ -534,3 +534,58 @@ test('a shared GitHub PR supplies implementation evidence once for the selected 
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+test('GitHub Projects starts host QA without Jira, reads only the exact board issue and linked merged PR, and rejects changed scope', async () => {
+  const fixture = await mkdtemp(path.join(os.tmpdir(), 'umb-github-project-qa-'));
+  const store = new Store(':memory:', 'qa-runtime', 'staging');
+  const scheduler = new ManualScheduler();
+  const config = projectConfig();
+  config.qa = qaConfigSchema.parse({
+    enabled: true,
+    sources: { allowed_providers: ['github'], providers: [{ id: 'github', endpoint: 'https://api.github.com', credential_env: 'BOARD_TOKEN' }] },
+    github_projects: { owner: 'Acme', owner_type: 'organization', number: 7, repositories: ['Acme/Shop'] },
+    execution: config.qa?.execution,
+  });
+  const calls: string[] = [];
+  const existing = fakeFetch({ github: true });
+  const runtime = new QaProjectRuntime({ config, store, projectRoot: fixture, host_generated: true }, {
+    environment: { BOARD_TOKEN: 'fake-fixture-token' },
+    scheduler,
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      calls.push(url.href);
+      assert.equal(url.hostname, 'api.github.com');
+      if (url.pathname !== '/graphql') return existing.fetcher(input, init);
+      assert.equal(init?.method, 'POST');
+      assert.equal(init?.redirect, 'error');
+      const { variables } = JSON.parse(String(init?.body));
+      assert.deepEqual(variables, { owner: 'acme', repo: 'shop', issue: 42, boardsAfter: null, prsAfter: null });
+      const pageInfo = { hasNextPage: false, endCursor: null };
+      return json({ data: { repository: { nameWithOwner: 'Acme/Shop', issue: {
+        number: 42, title: 'Checkout', body: '## Acceptance Criteria\n- A valid checkout shows a confirmation.', state: 'CLOSED',
+        projectItems: { pageInfo, nodes: [{ isArchived: false, project: { number: 7, owner: { __typename: 'Organization', login: 'Acme' } } }] },
+        closedByPullRequestsReferences: { pageInfo, nodes: [{ number: 101, merged: true, mergeCommit: { oid: 'a'.repeat(40) }, repository: { nameWithOwner: 'Acme/Shop' } }] },
+      } } } });
+    },
+  });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const context = { session_id: 'fixture-session', max_response_bytes: 65536, max_page_size: 20 };
+    const request = { contract_version: 1 as const, project, github_issue: { repository: 'ACME/shop', number: 42 }, request_id: 'github-projects' };
+    await assert.rejects(runtime.workflowPort.start({ ...request, issue_key: 'DEMO-1' }, context));
+    await assert.rejects(runtime.workflowPort.start({ ...request, github_issue: { ...request.github_issue, repository: 'other/shop' } }, context), /allowlist/);
+    assert.equal(calls.length, 0);
+    const started = await runtime.workflowPort.start(request, context);
+    assert.equal((await runtime.workflowPort.start(request, context)).run_id, started.run_id);
+    await assert.rejects(runtime.workflowPort.start({ ...request, github_issue: { ...request.github_issue, number: 43 } }, context), /different source/);
+    await scheduler.runAll();
+    const status = await runtime.workflowPort.status({ contract_version: 1, project, run_id: started.run_id }, context);
+    assert.equal(status.lifecycle.generation_status, 'awaiting_generation', JSON.stringify(status));
+    const stored = store.qa.getRun(project, started.run_id);
+    assert.equal(stored.request.github_project_issue?.board_number, 7);
+    assert.deepEqual(stored.request.requirement_ids, ['github:acme:shop:42']);
+    assert.ok(calls.some(url => url.endsWith('/repos/acme/shop/pulls/101')));
+    assert.equal(calls.filter(url => url.endsWith('/graphql')).length, 1);
+    assert(!calls.some(url => url.includes('/search/')));
+  } finally { await runtime.drain(); store.close(); await rm(fixture, { recursive: true, force: true }); }
+});

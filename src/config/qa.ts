@@ -81,6 +81,17 @@ const providerConfig = z.discriminatedUnion('id', [
   }).strict(),
 ]);
 
+export const githubRepositoryName = z.string().max(95).regex(/^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9_][a-z0-9._-]{0,93}$/i)
+  .refine(value => !value.split('/')[1]?.toLowerCase().endsWith('.git'), 'Use owner/repository, without .git');
+export const githubProjectsConfigSchema = z.object({
+  owner: z.string().regex(/^[a-z0-9][a-z0-9-]{0,38}$/i),
+  owner_type: z.enum(['organization', 'user']),
+  number: z.number().int().min(1).max(2_147_483_647),
+  repositories: z.array(githubRepositoryName).min(1).max(25)
+    .refine(items => new Set(items.map(item => item.toLowerCase())).size === items.length, 'Repository names must be unique'),
+}).strict();
+export type GitHubProjectsConfig = z.infer<typeof githubProjectsConfigSchema>;
+
 const repositoryProviderId = z.enum(['azure_devops', 'github']);
 const repositoryMapping = z.object({
   provider: repositoryProviderId,
@@ -109,8 +120,9 @@ const qaSchema = z.object({
   sources: z.object({
     allowed_providers: z.array(providerId).min(1).max(3),
     providers: z.array(providerConfig).min(1).max(3),
-    project_repository_mappings: z.array(projectRepositoryMapping).min(1).max(100),
+    project_repository_mappings: z.array(projectRepositoryMapping).max(100).default([]),
   }).strict().optional(),
+  github_projects: githubProjectsConfigSchema.optional(),
   limits: z.object({
     max_active_runs: z.number().int().min(1).max(64).default(4),
     per_run_deadline_ms: z.number().int().min(1000).max(900000).default(120000),
@@ -140,8 +152,8 @@ const qaSchema = z.object({
   if (qa.enabled && !sources) {
     ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Enabled QA requires explicit provider and project/repository allowlists' });
   }
-  if (qa.enabled && sources && !sources.allowed_providers.includes('jira')) {
-    ctx.addIssue({ code: 'custom', path: ['sources', 'allowed_providers'], message: 'Ticket-driven QA requires the Jira provider to be allowlisted' });
+  if (qa.enabled && sources && !sources.allowed_providers.includes('jira') && !qa.github_projects) {
+    ctx.addIssue({ code: 'custom', path: ['sources', 'allowed_providers'], message: 'Configure Jira or GitHub Projects for ticket-driven QA' });
   }
   if (sources) {
     const allowed = new Set(sources.allowed_providers);
@@ -185,6 +197,18 @@ const qaSchema = z.object({
         repositories.add(repositoryKey);
       }
     }
+  }
+  if (qa.github_projects) {
+    const provider = sources?.providers.find(item => item.id === 'github');
+    if (!provider?.credential_env || !sources?.allowed_providers.includes('github') || parseEndpoint(provider.endpoint)?.href !== 'https://api.github.com/') {
+      ctx.addIssue({ code: 'custom', path: ['github_projects'], message: 'GitHub Projects requires an allowlisted https://api.github.com provider with credential_env' });
+    }
+  }
+  if (qa.enabled && sources?.allowed_providers.includes('jira') && !sources.project_repository_mappings.length && !qa.github_projects) {
+    ctx.addIssue({ code: 'custom', path: ['sources', 'project_repository_mappings'], message: 'Jira QA needs at least one repository mapping' });
+  }
+  if (qa.xray?.enabled && !sources?.allowed_providers.includes('jira')) {
+    ctx.addIssue({ code: 'custom', path: ['xray'], message: 'Xray can only be enabled with a Jira provider' });
   }
   if (qa.model) {
     const modelEndpoint = parseEndpoint(qa.model.endpoint);

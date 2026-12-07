@@ -647,6 +647,17 @@ export const QaRunLifecycleSchema = z.object({
 });
 export type QaRunLifecycle = z.infer<typeof QaRunLifecycleSchema>;
 
+export const GithubProjectIssueSchema = z.object({
+  repository: z.string().max(95).regex(/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_][a-z0-9._-]{0,93}$/i),
+  number: z.number().int().min(1).max(999_999_999),
+}).strict();
+export const GithubProjectRunSourceSchema = GithubProjectIssueSchema.extend({
+  board_owner: z.string().regex(/^[a-z0-9][a-z0-9-]{0,38}$/i),
+  board_owner_type: z.enum(['organization', 'user']),
+  board_number: z.number().int().min(1).max(2_147_483_647),
+});
+export type GithubProjectRunSource = z.infer<typeof GithubProjectRunSourceSchema>;
+
 export const QaRunRequestSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
@@ -657,6 +668,7 @@ export const QaRunRequestSchema = z.object({
   idempotency_key: idempotencyKeySchema,
   azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
   explicit_jira_selection: z.literal(true).optional(),
+  github_project_issue: GithubProjectRunSourceSchema.optional(),
   limits: z.object({ max_scenarios: z.number().int().min(1).max(100), max_evidence_chunks: z.number().int().min(0).max(500) }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
@@ -870,9 +882,12 @@ export const McpQaStartRequestSchema = z.object({
   contract_version: z.literal(QA_CONTRACT_VERSION),
   project: QaProjectIdentitySchema,
   ...QaJiraIssueSelectionFields,
+  github_issue: GithubProjectIssueSchema.optional(),
   azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
   request_id: idempotencyKeySchema.optional(),
-}).strict().refine(input => Boolean(normalizeQaJiraIssueSelection(input)), 'Supply either issue_key or issue_keys (1–10 unique keys from one Jira project).');
+}).strict().refine(input => input.github_issue
+  ? input.issue_key === undefined && input.issue_keys === undefined && input.azure_devops_work_item_id === undefined
+  : Boolean(normalizeQaJiraIssueSelection(input)), 'Supply github_issue or one Jira selection, not both.');
 export type McpQaStartRequest = z.infer<typeof McpQaStartRequestSchema>;
 
 export const McpQaStartResponseSchema = z.object({

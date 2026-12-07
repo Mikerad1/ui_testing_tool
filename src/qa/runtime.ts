@@ -1,3 +1,5 @@
+import { GitHubProjectsReader, GitHubProjectsReadError, githubProjectRequirementId } from './providers/github-projects.js';
+import type { GithubProjectRunSource } from './contracts/index.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, link, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -268,13 +270,12 @@ export class QaProjectRuntime {
     this.scheduler = overrides.scheduler ?? new BackgroundQaScheduler(Math.min(input.config.qa.limits.max_active_runs, 8));
     const environment = overrides.environment ?? process.env;
     const jiraProvider = input.config.qa.sources?.providers.find(provider => provider.id === 'jira');
-    if (!jiraProvider || jiraProvider.id !== 'jira') throw new QaRuntimeError('invalid_input', 'Enabled QA requires a configured Jira provider.');
-    const jira = new JiraRestAdapter(jiraProvider, { fetcher: overrides.fetch, environment });
+    const jira = jiraProvider ? new JiraRestAdapter(jiraProvider, { fetcher: overrides.fetch, environment }) : undefined;
     const ado = input.config.qa.sources?.allowed_providers.includes('azure_devops')
       ? new AzureDevOpsPullRequestAdapter({ config: input.config, env: environment, fetch: overrides.fetch })
       : undefined;
     const githubConfig = input.config.qa.sources?.providers.find(provider => provider.id === 'github');
-    const github = input.config.qa.sources?.allowed_providers.includes('github') && githubConfig?.id === 'github'
+    const github = input.config.qa.sources?.project_repository_mappings.length && input.config.qa.sources.allowed_providers.includes('github') && githubConfig?.id === 'github'
       ? new GitHubPullRequestProvider({
         endpoint: githubConfig.endpoint,
         project_repository_mappings: input.config.qa.sources.project_repository_mappings,
@@ -283,13 +284,30 @@ export class QaProjectRuntime {
         fetcher: overrides.fetch,
       })
       : undefined;
-    const collector = overrides.collector ?? new JiraConfiguredPullRequestCollector({ config: input.config, jira, ado, github });
-    const jiraOrigin = normalizeOrigin(jiraProvider.endpoint);
+    const board = input.config.qa.github_projects;
+    const boardToken = githubConfig?.credential_env ? environment[githubConfig.credential_env] : undefined;
+    const boardReader = board ? new GitHubProjectsReader(board, boardToken, overrides.fetch) : undefined;
+    const boardPrs = board ? new GitHubPullRequestProvider({
+      endpoint: 'https://api.github.com',
+      project_repository_mappings: [{ project_id: 'GITHUB-PROJECTS', repositories: board.repositories.map(repository => ({
+        provider: 'github', project_id: repository.split('/')[0]!, repository: repository.split('/')[1]!,
+      })) }],
+      project: { project_id: input.config.project.id, environment_id: input.store.memoryEnvironment },
+      ...(boardToken && !/[\r\n]/.test(boardToken) ? { token: boardToken } : {}),
+      fetcher: overrides.fetch,
+    }) : undefined;
+    const jiraCollector = jira ? new JiraConfiguredPullRequestCollector({ config: input.config, jira, ado, github: github || undefined }) : undefined;
+    const collector = overrides.collector ?? { collect: (request: Parameters<TicketCollectionPort['collect']>[0]) => {
+      if (request.request.github_project_issue && boardReader && boardPrs) return collectGitHubProjectIssue(request, boardReader, boardPrs);
+      if (!request.request.github_project_issue && jiraCollector) return jiraCollector.collect(request);
+      return Promise.resolve(failedCollection('missing_source', 'The selected QA ticket provider is not configured.'));
+    } };
+    const jiraOrigin = jiraProvider ? normalizeOrigin(jiraProvider.endpoint) : undefined;
     const localKnowledge = new LocalUmbKnowledgeRetrievalAdapter(input.store as unknown as LocalUmbKnowledgeReader, { include_unverified_yaml: input.config.memory.trust_yaml_seeds === true });
     const linked = new LinkedContextRetrievalAdapter(localKnowledge, new LinkedContextRetriever({
       jira: {
         async readIssue(request) {
-          if (!jiraOrigin || normalizeOrigin(request.origin) !== jiraOrigin || !ISSUE_KEY.test(request.locator)
+          if (!jira || !jiraOrigin || normalizeOrigin(request.origin) !== jiraOrigin || !ISSUE_KEY.test(request.locator)
             || request.locator.slice(0, request.locator.lastIndexOf('-')).toLowerCase() !== request.project_key.toLowerCase()) {
             return { ok: false as const, code: 'not_found' as const };
           }
@@ -345,7 +363,7 @@ export class QaProjectRuntime {
       },
       known_secrets: [environment.JIRA_EMAIL, ...(input.config.qa.sources?.providers ?? []).map(provider => provider.credential_env ? environment[provider.credential_env] : undefined)].filter((secret): secret is string => Boolean(secret)),
     });
-    this.#reportPublisher = new JiraQaReportPublisher({
+    if (jiraProvider) this.#reportPublisher = new JiraQaReportPublisher({
       provider: jiraProvider,
       authorization: { consume: async request => {
         const authorization = this.#publicationAuthorizations.get(request.authorization_id);
@@ -362,7 +380,7 @@ export class QaProjectRuntime {
       now: this.#clock,
     });
     const xrayConfig = input.config.qa.xray;
-    if (xrayConfig?.enabled) this.#xrayPublisher = new XrayCloudPublisher({
+    if (xrayConfig?.enabled && jiraProvider) this.#xrayPublisher = new XrayCloudPublisher({
       endpoint: xrayConfig.endpoint,
       jira_endpoint: jiraProvider.endpoint,
       ...(environment.JIRA_EMAIL ? { jira_email: environment.JIRA_EMAIL } : {}),
@@ -391,11 +409,39 @@ export class QaProjectRuntime {
       const request = McpQaStartRequestSchema.parse(input);
       const project = this.#assertMcpProject(request.project);
       const requestId = request.request_id ?? randomUUID();
+      if (request.github_issue) {
+        const board = this.#config.qa?.github_projects, repository = request.github_issue.repository.toLowerCase();
+        if (!board || !board.repositories.some(repo => repo.toLowerCase() === repository)) {
+          throw new QaMcpError('invalid_request', 'Select an issue repository from the configured GitHub Projects allowlist.');
+        }
+        const source: GithubProjectRunSource = {
+          repository, number: request.github_issue.number, board_owner: board.owner.toLowerCase(),
+          board_number: board.number, board_owner_type: board.owner_type,
+        };
+        const prior = this.#store.qa.getRunByIdempotencyKey(project, requestId);
+        if (prior) {
+          const previous = prior.request.github_project_issue;
+          if (!previous || Object.keys(source).some(key => source[key as keyof GithubProjectRunSource] !== previous[key as keyof GithubProjectRunSource])) {
+            throw new QaMcpError('conflict', 'QA start request ID was already used with a different source or project board.');
+          }
+          const snapshot = this.#orchestrator.resumeRecovered(project, prior.run_id);
+          return McpQaStartResponseSchema.parse({ contract_version: 1, project, run_id: prior.run_id, lifecycle: snapshot.lifecycle, created: false, summary: snapshot.summary.slice(0, 500) });
+        }
+        const accepted = this.#orchestrator.start(QaRunRequestSchema.parse({
+          contract_version: 1, project, requirement_ids: [githubProjectRequirementId(source)],
+          github_project_issue: source, source_refs: [], requested_by: 'umb-mcp',
+          requested_at: this.#clock().toISOString(), idempotency_key: requestId,
+          limits: { max_scenarios: 50, max_evidence_chunks: 100 },
+        }));
+        const snapshot = this.#orchestrator.status(project, accepted.run_id);
+        return McpQaStartResponseSchema.parse({ contract_version: 1, project, run_id: accepted.run_id, lifecycle: accepted.lifecycle, created: accepted.created, summary: snapshot.summary.slice(0, 500) });
+      }
+      if (!this.#config.qa?.sources?.allowed_providers.includes('jira')) throw new QaMcpError('invalid_request', 'This QA project uses GitHub Projects. Supply github_issue.');
       const issueKeys = normalizeQaJiraIssueSelection(request)!;
       requireAzureDevOpsWorkItemId(this.#config, issueKeys[0]!, request.azure_devops_work_item_id);
       const prior = this.#store.qa.getRunByIdempotencyKey(project, requestId);
       if (prior) {
-        if (JSON.stringify(prior.request.requirement_ids) !== JSON.stringify(issueKeys)
+        if (prior.request.github_project_issue || JSON.stringify(prior.request.requirement_ids) !== JSON.stringify(issueKeys)
           || Boolean(prior.request.explicit_jira_selection) !== (request.issue_keys !== undefined)
           || prior.request.azure_devops_work_item_id !== request.azure_devops_work_item_id) {
           throw new QaMcpError('conflict', 'QA start request ID was already used with a different Jira selection or Azure DevOps work item.');
@@ -752,7 +798,7 @@ export class QaProjectRuntime {
       const jiraSite = new URL(jiraProvider.endpoint).origin;
       const xraySite = new URL(xrayConfig.endpoint).origin;
       const report = this.#store.qa.getReportSnapshot(project, request.run_id);
-      const exactSourceIssue = report.run.request.requirement_ids.length === 1 ? report.run.request.requirement_ids[0] : undefined;
+      const exactSourceIssue = !report.run.request.github_project_issue && report.run.request.requirement_ids.length === 1 ? report.run.request.requirement_ids[0] : undefined;
       if (!exactSourceIssue || request.source_issue_key.toUpperCase() !== exactSourceIssue.toUpperCase()) throw new QaMcpError('invalid_request', 'Xray Test creation requires a run started for one Jira issue and the exact matching source issue.');
       if (report.run.lifecycle.generation_status !== 'awaiting_review' || report.run.scenario_set_revision !== request.scenario_set_revision) throw new QaMcpError('stale_revision', 'Xray creation requires the current validated scenario revision.');
       const scenarios = report.run.scenarios;
@@ -854,7 +900,7 @@ export class QaProjectRuntime {
     const project = this.#assertMcpProject(projectInput);
     if (!this.#reportPublisher) throw new QaMcpError('provider_unavailable', 'Jira QA report publication is not configured.');
     const report = this.#store.qa.getReportSnapshot(project, runId);
-    const exactIssue = report.run.request.requirement_ids.length === 1 ? report.run.request.requirement_ids[0] : undefined;
+    const exactIssue = !report.run.request.github_project_issue && report.run.request.requirement_ids.length === 1 ? report.run.request.requirement_ids[0] : undefined;
     if (!exactIssue || input.issue_key !== exactIssue) throw new QaMcpError('invalid_request', 'Jira report publication requires a run started for one Jira issue and the exact matching destination.');
     let authorization: QaReportWriteAuthorization | undefined;
     if (input.write === true) {
@@ -1183,6 +1229,43 @@ export class QaProjectRuntime {
     } catch {
       throw new QaRuntimeError('invalid_input', 'QA page cursor is invalid or belongs to another run.');
     }
+  }
+}
+
+export async function collectGitHubProjectIssue(
+  input: Parameters<TicketCollectionPort['collect']>[0],
+  board: GitHubProjectsReader,
+  github: Pick<GitHubPullRequestProvider, 'getPullRequestEvidence'>,
+): ReturnType<TicketCollectionPort['collect']> {
+  const source = input.request.github_project_issue;
+  if (!source || input.request.requirement_ids.length !== 1 || input.request.requirement_ids[0] !== githubProjectRequirementId(source)) {
+    return failedCollection('missing_source', 'The run does not identify one exact GitHub project issue.');
+  }
+  try {
+    const item = await board.read(source);
+    if (!item.body.trim()) return failedCollection('missing_source', 'Add testable acceptance criteria to the selected GitHub issue.');
+    if (!item.pullRequests.length) return failedCollection('no_merged_pull_request', 'Link a merged GitHub pull request to the issue in GitHub’s Development section.');
+    const implementations: SourceRef[] = [];
+    const changedFiles: ChangedCodeFileInput[] = [];
+    for (const pr of item.pullRequests) {
+      const result = await github.getPullRequestEvidence({ project: input.project, ...pr });
+      if (!result.ok || !result.value.source_ref) return failedCollection('incomplete_evidence', 'Could not verify an exact linked pull request and merge revision.');
+      implementations.push(result.value.source_ref);
+      changedFiles.push(...githubChangedFiles(result.value, result.value.source_ref));
+    }
+    const analyzed = analyzeChangedCode(changedFiles, {
+      limits: { max_files: 100, max_hunks: 500, max_chunk_chars: 5000, max_total_chars: 100_000, max_signals: 1000 },
+    });
+    const changedCode = JSON.parse(JSON.stringify(analyzed)) as QaChangedCodeAnalysis;
+    return { ok: true, value: {
+      requirement_sources: [{ source_id: item.sourceRef.source_id, revision: item.sourceRef.revision, kind: 'description', text: item.body }],
+      source_refs: [item.sourceRef, ...implementations],
+      changed_symbols: changedCode.signals.slice(0, 100).map(signal => `${signal.category}:${signal.summary}`),
+      changed_code_analysis: changedCode,
+    } };
+  } catch (error) {
+    if (error instanceof GitHubProjectsReadError) return failedCollection(error.code, error.message);
+    return failedCollection('provider_failure', 'GitHub Projects requirement collection could not be completed.');
   }
 }
 
