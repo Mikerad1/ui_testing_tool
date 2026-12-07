@@ -67,7 +67,27 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
         await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
-        await page.locator('.runtime-drawer').filter({has:page.getByText('Runtime configuration',{exact:false})}).locator(':scope > summary').click();
+        const nav=page.getByRole('navigation',{name:'Studio pages'});
+        assert.equal(await page.locator('.desktop-nav').isVisible(),true,'desktop uses the Studio sidebar');
+        await page.setViewportSize({width:390,height:844});
+        const menu=page.locator('.page-menu');
+        await menu.locator('summary').press('Enter');
+        await nav.getByRole('link',{name:'Recording',exact:true}).click();
+        await page.getByRole('heading',{name:'Recording',level:1}).waitFor();
+        assert.equal(await page.locator('.flows-page').isVisible(),false,'the editor does not stack under Recording');
+        assert.equal(await menu.evaluate(el=>el.open),false,'navigation closes the drawer');
+        await menu.locator('summary').press('Enter');
+        await menu.locator('summary').press('Escape');
+        assert.equal(await menu.evaluate(el=>el.open),false,'Escape closes the drawer');
+        await page.setViewportSize({width:1280,height:900});
+        await nav.getByRole('link',{name:'Runtime config'}).click();
+        await page.getByRole('heading',{name:'Runtime config',level:1}).waitFor();
+        assert.equal(new URL(page.url()).hash,'#runtime','Studio pages have deep links');
+        await page.goBack();
+        await page.getByRole('heading',{name:'Recording',level:1}).waitFor();
+        await page.goForward();
+        await page.reload();
+        await page.getByRole('heading',{name:'Runtime config',level:1}).waitFor();
         const consoleErrors=page.locator('.runtime-panel').getByLabel('Console errors');
         await consoleErrors.waitFor();
         await consoleErrors.uncheck();
@@ -78,6 +98,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         try { await page.getByText('Reviewed settings were saved. Live and next-run values are active; restart-only values remain pending.').waitFor({ timeout: 8000 }); }
         catch { throw new Error(`Runtime config apply did not complete: ${await page.locator('.runtime-panel').innerText()}`); }
         assert.equal(await consoleErrors.isChecked(),false,'the Angular workbench displays the newly effective value after a reviewed no-restart apply');
+        await nav.getByRole('link',{name:'Flows',exact:true}).click();
         await page.getByRole('button',{name:/Create invoice/}).click();
         await page.locator('.node-card[aria-label*="capture-invoice-number"]').click();
         await page.getByLabel('Capture result as').waitFor();
@@ -91,11 +112,13 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         const stopAfterFailure=page.getByRole('checkbox',{name:/Stop after failure/});
         assert.equal(await stopAfterFailure.isChecked(),true,'failure handling remains bounded to stop, with optional evidence capture');
         assert.equal(await stopAfterFailure.isDisabled(),true,'the required stop behavior cannot be changed into automatic recovery');
-        await page.locator('.knowledge-drawer > summary').click();
+        await nav.getByRole('link',{name:'Project knowledge',exact:true}).click();
         const knowledge=page.locator('umb-knowledge-studio');
         await knowledge.getByText('Save the current flow to draft before editing project knowledge. This protects both sets of changes.').waitFor();
         assert.equal(await knowledge.getByLabel('Add record').isDisabled(),true,'knowledge edits are paused while the open flow has unsaved changes');
-        await page.locator('.knowledge-drawer > summary').click();
+        await page.getByRole('link',{name:'Flow has unsaved changes'}).click();
+        await page.getByRole('heading',{name:'Flows',level:1}).waitFor();
+        assert.equal(await page.getByLabel('Timeout (ms)').inputValue(),'5000','the unsaved flow survives page navigation');
         await page.getByRole('button',{name:'Save draft'}).click();
         await page.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
         await page.getByRole('button',{name:/Record payment/}).click();
@@ -121,7 +144,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.locator('.node-card[aria-label*="invoice-choice"]').click();
         assert.equal(await page.getByLabel('Yes, go to').inputValue(), 'step_1');
         assert.equal(await page.getByLabel('No, go to').inputValue(), 'create-invoice');
-        await page.locator('.knowledge-drawer > summary').click();
+        await nav.getByRole('link',{name:'Project knowledge',exact:true}).click();
         await knowledge.getByRole('heading',{name:'Project knowledge'}).waitFor();
         await knowledge.getByRole('button',{name:/Home\s+home/}).click();
         assert.equal(await knowledge.getByLabel('Record ID').inputValue(),'home');
@@ -180,7 +203,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         const browserCredentials=await page.evaluate(()=>({cookie:document.cookie,localStorage:Object.keys(localStorage),sessionStorage:sessionStorage.length,url:location.href}));
         assert.equal(browserCredentials.cookie,'','Studio session credentials remain HttpOnly');
         assert.deepEqual(browserCredentials.localStorage.sort(),['umb-studio-flow-layout:one:create-invoice','umb-studio-flow-layout:one:record-payment'],'only non-executable canvas positions may be stored in the browser');
-        assert.equal(browserCredentials.sessionStorage,0);assert.equal(browserCredentials.url,studio);assert.equal(browserCredentials.url.includes(operatorCode),false,'operator code is not placed in the URL');
+        assert.equal(browserCredentials.sessionStorage,0);assert.equal(browserCredentials.url,`${studio}#knowledge`);assert.equal(browserCredentials.url.includes(operatorCode),false,'operator code is not placed in the URL');
         assert.deepEqual([...requests],[origin],'Studio loads no third-party requests');assert.deepEqual(errors,[],'Studio UI runs without browser exceptions');
       }
     }finally{await browser?.close();}

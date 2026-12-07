@@ -46,7 +46,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByRole('button', { name: 'Open Studio' }).click();
     await page.getByRole('button', { name: /Alpha/ }).click();
 
-    await page.getByText('QA & coordination', { exact: false }).click();
+    await page.getByRole('link', { name: 'Coordination', exact: true }).click();
     await page.getByRole('button', { name: '+ Resource' }).click();
     await page.getByLabel('Resource ID').fill('invoice');
     await page.locator('umb-coordination-configuration summary').filter({ hasText: 'Screen resource rules' }).click();
@@ -59,6 +59,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.match(coordination, /resource: invoice/);
     assert.match(coordination, /home:/);
 
+    await page.getByRole('link', { name: 'QA policy', exact: true }).click();
     await page.getByLabel('Jira', { exact: true }).check();
     await page.getByLabel('Credential environment-variable name').first().fill('STUDIO_UI_JIRA_TOKEN');
     await page.getByRole('button', { name: '+ Jira project mapping' }).click();
@@ -82,7 +83,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(JSON.stringify(qaResponse).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(qaResponse).includes('STUDIO_UI_JIRA_TOKEN'), true, 'the environment-variable name is an authored reference, not its resolved value');
 
-    await page.locator('summary').filter({ hasText: 'Shared instance manifest' }).click();
+    await page.getByRole('link', { name: 'Shared instance', exact: true }).click();
     const betaCheckbox = page.locator('.instance-panel .project input').nth(1);
     await betaCheckbox.uncheck();
     await page.getByRole('button', { name: 'Review shared impact' }).click();
