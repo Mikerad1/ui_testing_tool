@@ -6,6 +6,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { parseConfigYaml } from '../src/config/config.js';
 import { serve } from '../src/mcp/server.js';
 
@@ -16,9 +18,13 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
   const studioRoot = path.resolve('dist/studio/browser'), operatorCode = 'advanced-ui-code';
   const port = await freePort(), origin = `http://127.0.0.1:${port}`, manifestPath = path.join(root, 'umb.instance.yaml');
   const priorQaSecret = process.env.STUDIO_UI_JIRA_TOKEN; process.env.STUDIO_UI_JIRA_TOKEN = 'test-secret-never-returned';
+  const clients: Client[] = [];
+  const transports: StreamableHTTPClientTransport[] = [];
+  let unblockBrowser: (() => void) | undefined;
+  let enteredBrowser: (() => void) | undefined;
   const projects: any[] = []; let stop: (() => Promise<void>) | undefined, browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   const mockStore = (projectId: string, screenId: string) => ({
-    projectId, memoryEnvironment: 'test', listBlockedWorkflowRuns: () => [], currentYamlWorkflow: () => undefined,
+    projectId, memoryEnvironment: 'test', listBlockedWorkflowRuns: () => [], currentYamlWorkflow: (id: string) => ({ attributes_json: JSON.stringify({ schema_version: 1, kind: 'workflow', id, name: 'Fixture flow', steps: [{ id: 'open', action: 'navigate', path: '/not-mapped' }] }) }),
     db: { prepare: (sql: string) => ({ all: () => sql.includes("type='screen'") ? [{ canonical_key: `screen:${screenId}`, attributes_json: JSON.stringify({ actions: [{ id: 'save' }] }) }] : [] }) },
   });
   try {
@@ -30,7 +36,14 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
       await writeFile(path.join(projectRoot, 'umb-coordination.yaml'), 'version: 1\nresources: []\nscreens: {}\nactions: {}\nworkflows: {}\nscopes: {}\n');
       await writeFile(path.join(knowledgeRoot, 'app.yaml'), `schema_version: 1\nkind: application\nid: ${id}-app\nname: ${name} application\nbase_url: http://127.0.0.1:3000\nstart_screen: ${screenId}\n`);
       await writeFile(path.join(knowledgeRoot, 'screen.yaml'), `schema_version: 1\nkind: screen\nid: ${screenId}\nname: ${name} home\nroute: /\nelements:\n  - id: save-button\n    locator: { by: test_id, value: save }\nactions:\n  - id: save\n    element: save-button\n`);
-      projects.push({ config: parseConfigYaml(configYaml), store: mockStore(id, screenId), projectRoot, configPath, knowledgeRoot, createBrowser: () => ({ start: async () => {}, close: async () => {} }) });
+      projects.push({ config: parseConfigYaml(configYaml), store: mockStore(id, screenId), projectRoot, configPath, knowledgeRoot, createBrowser: () => ({
+        page: { url: () => 'http://127.0.0.1:3000/' }, start: async () => {}, close: async () => {},
+        suppressOperatorCapture: async <T>(fn: () => Promise<T>) => await fn(),
+        status: async () => {
+          if (enteredBrowser) await new Promise<void>(resolve => { unblockBrowser = resolve; enteredBrowser?.(); });
+          return { url: 'http://127.0.0.1:3000/' };
+        },
+      }) });
     }
     await writeFile(manifestPath, `version: 1\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth: { mode: none, token_env: UMB_TOKEN }\nmax_browser_contexts: 4\nprojects:\n  - ./alpha/umb.config.yaml\n  - ./beta/umb.config.yaml\n`);
     stop = await serve(projects[0]!.config, projects[0]!.store, {} as any, {
@@ -47,6 +60,75 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByRole('button', { name: /Alpha/ }).click();
 
     await page.getByRole('link', { name: 'Coordination', exact: true }).click();
+    const panel = page.getByRole('region', { name: 'Active leases' });
+    await panel.getByText('No active leases.', { exact: false }).waitFor();
+    const connectAgent = async (clientName: string, projectId: string) => {
+      const client = new Client({ name: clientName, version: '1.0.0' });
+      const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`));
+      clients.push(client); transports.push(transport);
+      await client.connect(transport);
+      const selected = await client.callTool({ name: 'project_select', arguments: { project_id: projectId } });
+      assert.equal(selected.isError, undefined, JSON.stringify(selected));
+      return client;
+    };
+    const alpha = await connectAgent('Fixture QA agent', 'alpha'), beta = await connectAgent('Private beta agent', 'beta');
+    const runTool = async (client: Client, name: string, args: Record<string, unknown> = {}) =>
+      (await client.callTool({ name, arguments: args })).structuredContent as any;
+    const lease = (await runTool(alpha, 'coordination_acquire', { workflow_id: 'invoice-tests' })).data;
+    const betaLease = (await runTool(beta, 'coordination_acquire', { workflow_id: 'private-tests' })).data;
+    assert.ok(lease.lease_id); assert.ok(betaLease.lease_id);
+    const api = `${origin}/studio/api/coordination/leases`;
+    assert.equal((await fetch(api)).status, 401);
+    const exact = { project_id: 'alpha', lease_id: lease.lease_id, confirmed: true };
+    assert.equal((await fetch(`${api}/end`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(exact) })).status, 401);
+    const cookies = await page.context().cookies();
+    const cookie = cookies.map(item => `${item.name}=${item.value}`).join('; ');
+    const forged = await fetch(`${api}/end`, { method: 'POST', headers: { Origin: 'https://other.example.test', 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(exact) });
+    assert.equal(forged.status, 403);
+    const endAsOperator = async (input: Record<string, unknown>) => page.evaluate(async body => {
+      const r = await fetch('/studio/api/coordination/leases/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: r.status, body: await r.json() };
+    }, input);
+    assert.equal((await endAsOperator({ ...exact, confirmed: false })).status, 400);
+    assert.equal((await endAsOperator({ ...exact, lease_id: betaLease.lease_id })).status, 409, 'operator cannot end a lease outside the selected project');
+    await panel.getByRole('button', { name: 'Refresh leases' }).click();
+    await panel.getByText('Fixture QA agent', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'lease details fit without horizontal scrolling on mobile');
+    await panel.getByRole('button', { name: 'End lease', exact: true }).click();
+    await page.getByRole('dialog', { name: 'End this lease?' }).waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.getByRole('dialog', { name: 'End this lease?' }).count(), 0);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    assert.equal(await panel.getByText('Private beta agent').count(), 0);
+    const view = await page.evaluate(async () => (await fetch('/studio/api/coordination/leases')).json());
+    assert.equal(JSON.stringify(view).includes(transports[0]!.sessionId!), false, 'Studio does not return the MCP session credential');
+    assert.equal(view.leases[0].holder_label, 'Fixture QA agent');
+    assert.ok(view.leases[0].idle_deadline);
+    const entered = new Promise<void>(resolve => { enteredBrowser = resolve; });
+    const inFlight = runTool(alpha, 'browser_status');
+    await entered;
+    try {
+      const busyEnd = await endAsOperator(exact);
+      assert.equal(busyEnd.status, 409);
+      assert.equal(busyEnd.body.error, 'lease_busy');
+    } finally { unblockBrowser?.(); enteredBrowser = undefined; }
+    assert.equal((await inFlight).ok, true);
+
+    await panel.getByRole('button', { name: 'End lease', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'End this lease?' });
+    await dialog.getByRole('button', { name: 'Keep lease' }).click();
+    await panel.getByText('Fixture QA agent', { exact: true }).waitFor();
+    await panel.getByRole('button', { name: 'End lease', exact: true }).click();
+    await dialog.getByRole('button', { name: 'End this lease', exact: true }).click();
+    await panel.getByText('No active leases.', { exact: false }).waitFor();
+    assert.equal((await runTool(alpha, 'browser_status')).error.code, 'coordination_lease_ended', 'the old holder cannot silently reacquire or keep using the browser');
+    const replacement = await runTool(alpha, 'coordination_acquire', { workflow_id: 'invoice-tests' });
+    assert.notEqual(replacement.data.lease_id, lease.lease_id, 'explicit acquisition gets a new lease');
+    assert.equal((await endAsOperator(exact)).body.error, 'stale_lease');
+    assert.equal((await runTool(alpha, 'coordination_list')).data.active_leases[0].lease_id, replacement.data.lease_id);
+    assert.equal((await runTool(beta, 'coordination_list')).data.active_leases[0].lease_id, betaLease.lease_id, 'another project is untouched');
+
     await page.getByRole('button', { name: '+ Resource' }).click();
     await page.getByLabel('Resource ID').fill('invoice');
     await page.locator('umb-coordination-configuration summary').filter({ hasText: 'Screen resource rules' }).click();
@@ -96,5 +178,5 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(await page.evaluate(async () => (await fetch('/studio/api/session', { credentials: 'same-origin' })).status), 200, 'the current local Studio listener remains active; manifest edits do not reset sessions');
     assert.deepEqual(externalRequests, [], 'the forms only used local Studio APIs; no provider/model endpoint was contacted');
     await page.close();
-  } finally { await browser?.close(); await stop?.(); await rm(root, { recursive: true, force: true }); if (priorQaSecret === undefined) delete process.env.STUDIO_UI_JIRA_TOKEN; else process.env.STUDIO_UI_JIRA_TOKEN = priorQaSecret; }
+  } finally { unblockBrowser?.(); await Promise.all(clients.map(client => client.close())); await browser?.close(); await stop?.(); await rm(root, { recursive: true, force: true }); if (priorQaSecret === undefined) delete process.env.STUDIO_UI_JIRA_TOKEN; else process.env.STUDIO_UI_JIRA_TOKEN = priorQaSecret; }
 });

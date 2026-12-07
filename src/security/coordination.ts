@@ -306,6 +306,7 @@ export class CoordinationRules {
 
 export class CoordinationManager {
   readonly #leases = new Map<string, CoordinationLease>();
+  readonly #operatorEnded = new Map<string, Set<string>>();
   readonly #rules = new Map<string, CoordinationRules | undefined>();
   constructor(entries: Array<{ projectId: string; rules?: CoordinationRules }>, readonly allowScopedLeases = true) { for (const entry of entries) this.#rules.set(entry.projectId, entry.rules); }
   rules(projectId: string) { return this.#rules.get(projectId); }
@@ -340,9 +341,12 @@ export class CoordinationManager {
     }
     if (current) this.#leases.delete(current.id);
     const lease: CoordinationLease = { ...plan, id: randomUUID(), projectId, sessionId, acquiredAt: new Date().toISOString() };
-    this.#leases.set(lease.id, lease); return lease;
+    this.#leases.set(lease.id, lease);
+    this.#operatorEnded.get(sessionId)?.delete(projectId);
+    return lease;
   }
   ensureProjectLease(projectId: string, sessionId: string): CoordinationLease {
+    if (this.#operatorEnded.get(sessionId)?.has(projectId)) throw new Error('coordination_lease_ended: Studio ended this lease. Wait for the operator before acquiring another lease.');
     return this.current(projectId, sessionId) ?? this.acquire(projectId, sessionId, this.projectPlan());
   }
   release(projectId: string, sessionId: string, leaseId: string) {
@@ -350,7 +354,20 @@ export class CoordinationManager {
     if (!lease || lease.projectId !== projectId || lease.sessionId !== sessionId) throw new Error('coordination_stale_lease: lease is missing, expired, or belongs to another session');
     this.#leases.delete(leaseId); return lease;
   }
-  releaseSession(sessionId: string) { for (const [id, lease] of this.#leases) if (lease.sessionId === sessionId) this.#leases.delete(id); }
+  /** Studio-only: release exactly the reviewed lease, and disallow silent reacquisition. */
+  endByOperator(projectId: string, leaseId: string) {
+    const lease = this.#leases.get(leaseId);
+    if (!lease || lease.projectId !== projectId) return false;
+    this.#leases.delete(lease.id);
+    const projects = this.#operatorEnded.get(lease.sessionId) ?? new Set<string>();
+    projects.add(projectId);
+    this.#operatorEnded.set(lease.sessionId, projects);
+    return true;
+  }
+  releaseSession(sessionId: string) {
+    for (const [id, lease] of this.#leases) if (lease.sessionId === sessionId) this.#leases.delete(id);
+    this.#operatorEnded.delete(sessionId);
+  }
   requireWorkflow(projectId: string, sessionId: string, workflowId: string): CoordinationLease {
     let lease = this.current(projectId, sessionId);
     if (!lease) lease = this.ensureProjectLease(projectId, sessionId);

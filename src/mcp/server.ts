@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
@@ -67,7 +67,7 @@ function projectListing(project: ServeProject) {
     qa_source_requirements: qaSourceRequirements(project.config.qa),
   };
 }
-type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; browserOperations:number; queue:Promise<void>; cleanup?:Promise<void> };
+type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; idleDeadline?: number; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; browserOperations:number; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
 const MAX_STUDIO_DRAFT_BODY = 8 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
@@ -194,6 +194,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 1) throw Error('idleTimeoutMs must be a positive finite number');
   let closing = false, pendingInitializers = 0, initializationDrain: (() => void) | undefined, activePosts=0,postDrain:(()=>void)|undefined,activeToolCalls=0,toolDrain:(()=>void)|undefined;
+  const studioHolderSalt = randomBytes(32);
   let browserQueue: Promise<void> = Promise.resolve();
   const runBrowserGlobal=<T>(fn:()=>Promise<T>):Promise<T>=>{const next=browserQueue.then(fn,fn);browserQueue=next.then(()=>undefined,()=>undefined);return next;};
   const enqueueSession=<T>(session:Session,fn:()=>Promise<T>|T):Promise<T>=>{const next=session.queue.then(fn,fn);session.queue=next.then(()=>undefined,()=>undefined);return next;};
@@ -206,6 +207,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   };
   const armIdle = (session: Session) => {
     if (session.timer) clearTimeout(session.timer);
+    session.idleDeadline = Date.now() + idleTimeoutMs;
     session.timer = setTimeout(() => { void closeSession(session); }, idleTimeoutMs);
     session.timer.unref();
   };
@@ -269,7 +271,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const message = error instanceof Error ? error.message : String(error);
           const qaError = error instanceof QaMcpError ? error : undefined;
           const runtimeError = error instanceof QaRuntimeError ? error : undefined;
-          const code = qaOperation && !qaError && !runtimeError ? 'internal_error' : qaError?.code ?? runtimeError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /stale_element_id/i.test(message) ? 'stale_element_id' : /stale_snapshot_cursor/i.test(message) ? 'stale_snapshot_cursor' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
+          const code = qaOperation && !qaError && !runtimeError ? 'internal_error' : qaError?.code ?? runtimeError?.code ?? (error instanceof CoordinationConflictError?'coordination_conflict':/coordination_stale_lease/i.test(message)?'coordination_stale_lease':/coordination_lease_ended/i.test(message)?'coordination_lease_ended':/coordination_mapping_required/i.test(message)?'coordination_mapping_required':/coordination_conflict/i.test(message)?'coordination_conflict':/project_selection_required/i.test(message)?'project_selection_required':/capacity_exceeded/i.test(message)?'capacity_exceeded':/application is not ready|application is not reachable/i.test(message)?'application_not_ready':/revision_conflict/i.test(message)?'revision_conflict':/approval_denied/i.test(message)?'approval_denied':/persistent learning writes are disabled/i.test(message)?'learning_writes_disabled':/revision conflict/i.test(message) ? 'revision_conflict' : /stale_element_id/i.test(message) ? 'stale_element_id' : /stale_snapshot_cursor/i.test(message) ? 'stale_snapshot_cursor' : /expired snapshot reference|stale ref/i.test(message) ? 'stale_ref' : /ambiguous|matches: 0|no match/i.test(message) ? 'ambiguous_or_missing_target' : /origin not allowed|navigation.*denied/i.test(message) ? 'navigation_denied' : /timeout|timed out/i.test(message) ? 'timeout' : /invalid|must be|requires/i.test(message) ? 'invalid_input' : 'internal');
           const safeMessage = qaError?.message ?? (qaOperation && !runtimeError ? 'QA operation failed.' : message);
           const errorContent = qaError
             ? McpQaErrorSchema.parse({ code, message: safeMessage, ...(qaError.retryable === undefined ? {} : { retryable: qaError.retryable }) })
@@ -894,6 +896,36 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
             if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             studioJson(res,200,{runs:project.store.listBlockedWorkflowRuns(12)});return;
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/coordination/leases'){
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const projectId=auth.selectedProjectId;
+            if(!projectId||!projectById.has(projectId)){studioJson(res,409,{error:'project_selection_required'});return;}
+            const leases=coordination.active(projectId).map(lease=>{
+              const holder=sessions.get(lease.sessionId);
+              const clientName=holder?.server.server.getClientVersion()?.name?.slice(0,96).replace(/[^\p{L}\p{N}_. /-]/gu,'').trim();
+              const holderRef=createHmac('sha256',studioHolderSalt).update(lease.sessionId).digest('hex').slice(0,8);
+              return {lease_id:lease.id,kind:lease.kind,selector:lease.selector,resources:lease.claims,project_wide:lease.projectWide,acquired_at:lease.acquiredAt,
+                holder_label:clientName||'MCP client',holder_ref:holderRef,busy:!holder||holder.closed||holder.browserOperations>0,
+                idle_deadline:holder?.idleDeadline===undefined?null:new Date(holder.idleDeadline).toISOString()};
+            });
+            studioJson(res,200,{project_id:projectId,leases});return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/coordination/leases/end'){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const projectId=auth.selectedProjectId;
+            let input:unknown;try{input=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request',message:'Invalid end-lease request.'});return;}
+            const selected=z.object({project_id:z.string().min(1).max(120),lease_id:z.string().uuid(),confirmed:z.literal(true)}).strict().safeParse(input);
+            if(!selected.success){studioJson(res,400,{error:'invalid_request',message:'Confirm the exact lease before ending it.'});return;}
+            if(studioSession()!==auth){studioJson(res,401,{error:'unauthorized'});return;}
+            if(!projectId||auth.selectedProjectId!==projectId||selected.data.project_id!==projectId||!projectById.has(projectId)){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Open Coordination and try again.'});return;}
+            const lease=coordination.active(projectId).find(row=>row.id===selected.data.lease_id);
+            if(!lease){studioJson(res,409,{error:'stale_lease',message:'This lease is already gone or has been replaced. No lease was ended.'});return;}
+            const holder=sessions.get(lease.sessionId);
+            if(!holder||holder.closed||holder.browserOperations>0){studioJson(res,409,{error:'lease_busy',message:'This lease holder is finishing a browser action or closing. Try again when it is idle.'});return;}
+            coordination.endByOperator(projectId,lease.id);
+            studioJson(res,200,{project_id:projectId,lease_id:lease.id,ended:true});return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/coordination'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
