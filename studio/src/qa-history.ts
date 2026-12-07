@@ -137,6 +137,7 @@ type Detail = {
     .badge:is([data-status=partial],[data-status=blocked]){color:#ffd399}
     .details{background:#182c36;border:1px solid #354b52;border-top:0;padding:12px;overflow-wrap:anywhere}
     .live{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+    .links small{margin-inline-start:6px}.links a{margin-inline-end:0}.links section>div{line-height:1.55}
     .links{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
     h2{font-size:14px;margin:0 0 6px;color:#f2f1e9}.attempt{border-top:1px solid #354b52;margin-top:12px;padding-top:12px}
     .attempt h2{display:flex;gap:8px;align-items:center}
