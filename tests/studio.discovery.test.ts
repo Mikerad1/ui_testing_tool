@@ -143,14 +143,14 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     const allowRecordingStatus = new Promise<void>(resolve => { releaseRecordingStatus = resolve; });
     await studioPage.route('**/studio/api/flow-recording', async route => { await allowRecordingStatus; await route.continue(); }, { times: 1 });
     const recordingStatus = studioPage.waitForResponse(response => response.url() === `${api}/flow-recording` && response.ok());
-    const recorder=studioPage.locator('umb-flow-recording'),candidateSelect=recorder.getByLabel('Agent browser tab'),startRecording=recorder.getByRole('button',{name:'Start recording'});
+    const recorder=studioPage.locator('umb-flow-recording'),candidateSelect=recorder.getByLabel('Recording browser tab'),startRecording=recorder.getByRole('button',{name:'Start recording'});
     try {
       await creditBranch.getByRole('button',{name:'Record this branch suffix on the same tab'}).click();
       await recorder.getByText(/Branch suffix mode/).waitFor();
       assert.equal(await startRecording.isDisabled(),true,'capture waits for the exact eligible tab to arrive');
     } finally { releaseRecordingStatus(); }
     await recordingStatus;
-    await studioPage.waitForFunction(expected => document.querySelector<HTMLSelectElement>('umb-flow-recording select[aria-label="Agent browser tab"]')?.value === expected,currentCandidate,{timeout:7000});
+    await studioPage.waitForFunction(expected => document.querySelector<HTMLSelectElement>('umb-flow-recording select[aria-label="Recording browser tab"]')?.value === expected,currentCandidate,{timeout:7000});
     assert.equal(await candidateSelect.inputValue(),currentCandidate,'suffix recording is pinned to the same discovered tab');
     assert.equal(await candidateSelect.isDisabled(),true,'the confirmed branch tab cannot be changed in the recorder');
     await startRecording.click();await recorder.getByText('Recording',{exact:true}).waitFor();
