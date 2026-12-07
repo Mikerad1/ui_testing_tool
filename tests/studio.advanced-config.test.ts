@@ -74,6 +74,7 @@ const fullQa = {
       { provider: 'github', project_id: 'mikerad1', repository: 'ui_testing_tool' },
     ] }],
   },
+  github_projects: { owner: 'example-org', owner_type: 'organization', number: 7, repositories: ['example-org/storefront'] },
   limits: { max_active_runs: 3, per_run_deadline_ms: 120000, max_result_page_size: 12, max_result_page_bytes: 32768, max_context_tokens: 16000, reserved_output_tokens: 2000, max_input_tokens_per_run: 14000 },
   retention_days: 31,
   model: { endpoint: 'https://model.example/v1', credential_env: 'MODEL_TOKEN', external_data_policy: { allow_source_data: true } },
