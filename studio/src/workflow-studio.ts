@@ -6,6 +6,7 @@ import { KnowledgeStudioComponent } from './knowledge-studio';
 import { RuntimeConfigurationComponent } from './runtime-configuration';
 import { QaConfigurationComponent } from './qa-configuration';
 import { CoordinationConfigurationComponent } from './coordination-configuration';
+import { CoordinationLeasesComponent } from './coordination-leases';
 import { InstanceConfigurationComponent } from './instance-configuration';
 import { ScreenDiscoveryComponent, type CurrentChoiceInventory } from './screen-discovery';
 import { FlowRecordingComponent, type BranchSuffixRequest } from './flow-recording';
@@ -32,7 +33,7 @@ type StudioPage = (typeof pages)[number]['id'];
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -328,6 +329,7 @@ type StudioPage = (typeof pages)[number]['id'];
         <umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration>
       </section>
       <section class="studio-page feature-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
+        <umb-coordination-leases [projectId]="projectId" [active]="page() === 'coordination'"></umb-coordination-leases>
         <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
       </section>
       @if (instanceMode) {
