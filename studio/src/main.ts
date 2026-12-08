@@ -12,11 +12,13 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
   imports: [Button, WorkflowStudioComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <main class="shell">
+    <main class="shell" [class.workspace-shell]="!!session()?.selected_project_id">
+      @if (!session()?.selected_project_id) {
       <header class="topbar">
         <a class="brand" href="/studio/" aria-label="UMB Studio home"><span class="brand-mark" aria-hidden="true">U</span><span>UMB <b>STUDIO</b></span></a>
         <span class="local"><i></i> LOCAL SESSION</span>
       </header>
+      }
 
       @if (!authenticated()) {
         <section class="login-card" aria-labelledby="welcome-title">
@@ -46,7 +48,9 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
           <umb-workflow-studio [projectId]="selectedProject()?.project_id ?? ''" [projectName]="selectedProject()?.name ?? 'Workspace'" [instanceMode]="session()?.instance_mode ?? false" (switchProject)="switchProject()"></umb-workflow-studio>
         </section>
       }
+      @if (!session()?.selected_project_id) {
       <footer><span>UMB <b>STUDIO</b> <span class="dot">·</span> RUNNING ON YOUR MACHINE</span><span>v1.0</span></footer>
+      }
     </main>
   `,
   styles: [`
@@ -56,6 +60,7 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
     .topbar,footer{width:min(1120px,100%);display:flex;align-items:center;justify-content:space-between}.topbar{height:76px;border-bottom:1px solid #263741}.brand{text-decoration:none;color:#f2f3ec;display:inline-flex;align-items:center;gap:11px;font-size:14px;font-weight:680;letter-spacing:.08em}.brand b,footer b{font-size:10px;letter-spacing:.2em;color:#b2c1c3;margin-left:4px}.brand-mark{display:grid;place-items:center;width:30px;height:30px;border-radius:9px 9px 9px 3px;color:#10242b;background:#f4a56f;font-size:17px;font-weight:800}.local,.status{font-size:10px;font-weight:700;letter-spacing:.16em;color:#b0c0c2;display:flex;gap:9px;align-items:center}.local i,.status i{width:7px;height:7px;background:#6bd0a3;border-radius:50%}
     .login-card{width:min(448px,100%);margin:auto;padding:48px 0 40px}.login-card h1,.workspace h1{font-size:clamp(40px,7vw,57px);letter-spacing:-.03em;line-height:.99;font-weight:520;margin:0 0 17px;color:#f3f1e8}.intro{font-size:15px;line-height:1.7;color:#b2c0c2;max-width:405px;margin:0 0 36px}.login-card form{display:flex;flex-direction:column}.login-card label{font-size:12px;color:#d5dedc;font-weight:650;margin-bottom:9px}.login-card input{height:52px;border:1px solid #40535c;background:#142430;border-radius:7px;color:#f3f1e8;padding:0 15px;font-size:14px;caret-color:#f0a172;transition:border-color .18s,box-shadow .18s}.login-card input:focus{border-color:#e9a376;box-shadow:0 0 0 3px rgba(233,163,118,.13)}.login-card input::placeholder{color:#a0b2b5}.primary{margin-top:16px;width:100%;height:49px;display:flex;align-items:center;justify-content:space-between;padding:0 17px;border:0;border-radius:7px;background:#f0a172;color:#18252c;font-weight:720;font-size:13px;cursor:pointer;transition:transform .15s,background .15s}.primary:hover:not(:disabled){background:#ffc092;transform:translateY(-1px)}.primary:disabled{opacity:.65;cursor:wait}.primary svg,.switch-project svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.security-note{font-size:11px;color:#b0c0c2;display:flex;align-items:center;gap:8px;margin-top:19px}.security-note svg{width:15px;height:15px;flex:none;fill:none;stroke:#73d0a8;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.error{border:1px solid #8d5550;background:#392a2b;border-radius:6px;color:#ffc0b4;padding:10px 12px;font-size:12px;margin:13px 0 0}.project-list{display:grid;gap:8px}.project-row{width:100%;display:flex;align-items:center;justify-content:space-between;text-align:left;padding:15px 14px;border-radius:6px;border:1px solid #40535c;background:#142430;color:#edf3f5;cursor:pointer}.project-row:hover{border-color:#e9a376;background:#192c37}.project-row b,.project-row small{display:block}.project-row b{font-size:13px;margin-bottom:5px}.project-row small{font-size:11px;color:#b4c3c5}.arrow{width:18px;height:18px;fill:none;stroke:#e9a376;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.workspace{width:min(870px,100%);margin:auto;padding:75px 0 65px}.editor-workspace{width:min(1600px,100%);margin:0 auto;padding:23px 0 34px;flex:1;display:flex;flex-direction:column}.workspace-kicker{display:flex;justify-content:space-between;align-items:center}.project-id{color:#f1a576;font-size:12px;font-weight:650;letter-spacing:.06em}.workspace h1{font-size:clamp(42px,7vw,66px);margin:25px 0 16px}.workspace .intro{margin-bottom:42px}.empty-state{display:flex;align-items:center;gap:18px;padding:22px 0;border-top:1px solid #40535c;border-bottom:1px solid #40535c}.empty-icon{width:40px;height:40px;flex:none;fill:none;stroke:#f3a575;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}.empty-state b{font-size:13px}.empty-state p{color:#b8c6c8;font-size:12px;margin:7px 0 0;line-height:1.6}.soon{margin-left:auto;color:#b2c1c3;font-size:9px;letter-spacing:.14em;white-space:nowrap}.switch-project{margin-top:24px;background:none;border:0;color:#d2dcda;font-size:12px;padding:8px 0;cursor:pointer}.switch-project:hover{color:#f4a56f}.switch-project svg{margin-left:7px;color:#e9a376;vertical-align:middle}footer{color:#afbdc0;font-size:9px;letter-spacing:.12em;border-top:1px solid #263741;padding-top:19px}
     @media(max-width:600px){.shell{padding:0 14px 20px}.topbar{height:64px}.login-card{padding:36px 0}.login-card h1{font-size:45px}.editor-workspace{padding:14px 0 24px}footer{font-size:8px}}
+    .shell.workspace-shell{display:block;background:var(--studio-paper);padding:0}.workspace-shell .editor-workspace{width:100%;max-width:none;padding:0}
   `]
 })
 class StudioApp {

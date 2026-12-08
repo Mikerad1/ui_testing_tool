@@ -1,3 +1,28 @@
 @import "@fontsource-variable/ibm-plex-sans";
 @import "@ui-sdk/core/web.css";
+@import "@fontsource-variable/inter/wght.css";
 html,body{margin:0;min-height:100%;background:#101b28;font-family:"IBM Plex Sans",sans-serif}body{min-width:320px}body::-webkit-scrollbar{width:10px}body::-webkit-scrollbar-thumb{background:#425660;border:3px solid #101b28;border-radius:8px}body::-webkit-scrollbar-track{background:#101b28}
+
+/* OpenPencil: UMB Orienteering Design System, foundations. */
+:root {
+  --studio-font: "Inter Variable", "IBM Plex Sans", sans-serif;
+  --studio-paper: #f6f7f3;
+  --studio-canvas: #f8f9f5;
+  --studio-surface: #fff;
+  --studio-subtle: #edf0e8;
+  --studio-ink: #17211b;
+  --studio-muted: #5e6961;
+  --studio-line: #d8ddd5;
+  --studio-control-line: #898e85;
+  --studio-course: #6429b5;
+  --studio-course-hover: #502091;
+  --studio-course-pale: #eee6f8;
+  --studio-positive: #176637;
+  --studio-positive-pale: #e8f4eb;
+  --studio-warning: #874723;
+  --studio-warning-pale: #fbefe5;
+  --studio-danger: #992e28;
+  --studio-danger-pale: #fbeae7;
+  --studio-radius: 8px;
+  --studio-space: 8px;
+}
