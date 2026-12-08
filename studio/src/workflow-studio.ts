@@ -385,9 +385,12 @@ const pageGroups = [
           <umb-qa-history [projectId]="projectId"></umb-qa-history>
         </section>
       }
-      <section class="studio-page feature-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
-        <umb-coordination-leases [projectId]="projectId" [active]="page() === 'coordination'"></umb-coordination-leases>
-        <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
+      <section class="studio-page feature-page orienteering-feature coordination-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
+        <div class="coordination-strip"><strong>Project local</strong><span>{{projectId}}</span><span>Rule changes require restart. Current leases are not reset.</span></div>
+        <div class="coordination-grid">
+          <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
+          <umb-coordination-leases [projectId]="projectId" [active]="page() === 'coordination'"></umb-coordination-leases>
+        </div>
       </section>
       @if (instanceMode) {
       <section class="studio-page feature-page" [hidden]="page() !== 'instance'" aria-labelledby="studio-page-title">
