@@ -74,6 +74,19 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     assert.equal(view.browser_sessions.length,1,'no MCP client is needed');
     const studioRecorderBrowser=browsers[0];assert(studioRecorderBrowser);assert.equal(new URL(studioRecorderBrowser.page.url()).pathname,'/home');
     await recorder.getByLabel('Flow name').fill('Studio-only recording');
+    await recorder.getByRole('heading',{name:'Capture setup'}).waitFor();
+    await recorder.getByText('Eligible tab',{exact:true}).waitFor();
+    const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    if(screenshots){
+      await mkdir(screenshots,{recursive:true});
+      await studioPage.setViewportSize({width:1760,height:1120});
+      await studioPage.screenshot({path:path.join(screenshots,'recording-desktop.png'),fullPage:true});
+    }
+    await studioPage.setViewportSize({width:390,height:844});
+    assert.equal(await studioPage.evaluate(()=>document.documentElement.scrollWidth),390);
+    assert.equal(await recorder.getByRole('button',{name:'Start recording',exact:true}).isVisible(),true);
+    if(screenshots)await studioPage.screenshot({path:path.join(screenshots,'recording-narrow.png'),fullPage:true});
+    await studioPage.setViewportSize({width:1280,height:900});
     await recorder.getByRole('button',{name:'Start recording',exact:true}).click();await recorder.getByText('Recording',{exact:true}).waitFor();
     await studioRecorderBrowser.page.getByRole('link',{name:'New invoice'}).click();await studioRecorderBrowser.page.waitForURL('**/invoice/new');
     await studioRecorderBrowser.page.getByLabel('Invoice note').fill('STUDIO_ONLY_SECRET_SENTINEL');
@@ -83,6 +96,23 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     assert.equal(closed.status,'ended','closing while paused makes the captured steps reviewable');
     assert(!JSON.stringify(closed).includes('STUDIO_ONLY_SECRET_SENTINEL'),'typed text stays private in the independent browser too');
     assert.equal(studioRecorderBrowser.browser.isConnected(),false);
+    const beforeDiscard=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;
+    const refreshView=await studioPage.evaluate(()=>fetch('/studio/api/flow-recording').then(r=>r.json()));
+    // Polling is paused while reviewing; keep the UI and final browser state in sync.
+    assert.equal(refreshView.status,'ended');
+    {
+      // Remount the selected project's Recorder to read the server's ended state.
+      await studioPage.reload();
+      await recorder.getByRole('button',{name:'Discard reviewed steps'}).click();
+      await recorder.getByRole('button',{name:'Keep review',exact:true}).click();
+      await recorder.getByRole('button',{name:'Discard reviewed steps'}).click();
+      await recorder.getByRole('button',{name:'Discard review',exact:true}).click();
+      await recorder.getByText('Review cleared from this view. No workflow was saved.').waitFor();
+      await recorder.getByRole('button',{name:'Refresh',exact:true}).click();
+      assert.equal(await recorder.locator('.step').count(),0);
+    }
+    const afterDiscard=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;
+    assert.equal(afterDiscard.draft_revision,beforeDiscard.draft_revision,'discarding a local review does not change the YAML draft');
 
     const racedHomeRequested=holdNextHome(),staleLaunch=postBrowser('start');
     await racedHomeRequested;
