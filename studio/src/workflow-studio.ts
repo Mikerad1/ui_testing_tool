@@ -374,7 +374,7 @@ const pageGroups = [
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'knowledge'" aria-labelledby="studio-page-title">
         <umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
         <umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration>
       </section>
       <section class="studio-page feature-page" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">

@@ -28,7 +28,7 @@ test('runtime configuration workbench previews changes before applying through t
   try {
     stop = await serve(config, { listBlockedWorkflowRuns: () => [] } as any, {} as any, { studioRoot, studioOperatorCode: operatorCode, projectRoot: root, configPath, knowledgeRoot });
     browser = await chromium.launch({ headless: true, ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport: { width: 1760, height: 1120 } });
     page.setDefaultTimeout(4000);
     await page.goto(`${origin}/studio/#instance`);
     await page.getByLabel('Operator code').fill(operatorCode);
@@ -40,13 +40,29 @@ test('runtime configuration workbench previews changes before applying through t
     const displayName = page.getByLabel('Display name');
     await displayName.waitFor({ state: 'visible' });
     assert.equal(await displayName.inputValue(), 'Demo app');
+    assert.equal(await page.getByLabel('Token environment name').inputValue(), 'STUDIO_UI_TEST_TOKEN');
+    assert.equal(await page.getByLabel('MCP authentication').inputValue(), 'none', 'the loaded select reflects its saved value');
+    const field = page.getByLabel('Port', { exact: true });
+    await field.fill('0');
+    await page.getByRole('button', { name: 'Review diff & impact' }).click();
+    await page.getByRole('button', { name: 'Apply reviewed changes' }).click();
+    await page.locator('.runtime-panel [role=alert]').waitFor();
+    assert.equal(await field.inputValue(), '0', 'validation leaves the edit available for correction');
+    assert.equal((await loadConfig(configPath, { loadEnv: false })).config.server.port, port);
+    const newPort = port === 7318 ? 7319 : 7318;
+    await field.fill(String(newPort));
     await displayName.fill('Reviewed name');
+    const advanced = page.locator('umb-runtime-configuration summary');
+    await advanced.focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: 'Use artifact defaults' }).click();
     await page.getByRole('button', { name: 'Remove' }).click();
     await page.getByRole('button', { name: 'Review diff & impact' }).click();
     await page.getByRole('region', { name: 'Configuration diff and apply impact' }).waitFor({ state: 'visible' });
     await page.getByText('project.name', { exact: true }).waitFor({ state: 'visible' });
     const approval = page.getByLabel(/I reviewed the security changes/);
     await approval.waitFor({ state: 'visible' });
+    await page.getByText('Use schema defaults', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Apply reviewed changes' }).isDisabled(), true, 'approval policy cannot be weakened without a separate explicit confirmation');
     assert.equal((await loadConfig(configPath, { loadEnv: false })).config.project.name, 'Demo app', 'reviewing a diff has no write side effects');
     assert.equal((await loadConfig(configPath, { loadEnv: false })).config.security?.high_risk.length, 1);
@@ -54,7 +70,24 @@ test('runtime configuration workbench previews changes before applying through t
     await page.getByRole('button', { name: 'Apply reviewed changes' }).click();
     await page.getByText('Reviewed settings were saved.', { exact: false }).waitFor({ state: 'visible' });
     assert.equal((await loadConfig(configPath, { loadEnv: false })).config.project.name, 'Reviewed name');
-    assert.equal((await loadConfig(configPath, { loadEnv: false })).config.security?.high_risk.length, 0);
+    const saved = (await loadConfig(configPath, { loadEnv: false })).config;
+    assert.equal(saved.security?.high_risk.length, 0);
+    assert.equal(saved.server.port, newPort);
+    assert.equal(config.server.port, port, 'saving does not rebind the listener');
+    const portComparison = page.getByRole('row', { name: /server.port/ });
+    await portComparison.getByText(/Listener restart · Pending/).waitFor();
+    assert.deepEqual(await portComparison.getByRole('cell').allTextContents(), [String(port), String(newPort), 'Listener restart · Pending']);
+    const screenshots = process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    if (screenshots) {
+      await mkdir(screenshots, { recursive: true });
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(screenshots, 'runtime-config-desktop.png')});
+    }
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
+    }
+    if (screenshots) await page.screenshot({path: path.join(screenshots, 'runtime-config-mobile.png')});
     const cli = spawnSync(process.execPath, [path.resolve('dist/src/cli/index.js'), 'knowledge', 'validate', '--config', configPath, '--json'], { encoding: 'utf8' });
     assert.equal(cli.status, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).ok, true, 'the updated config round-trips through the real CLI validation path');
     await page.close();
