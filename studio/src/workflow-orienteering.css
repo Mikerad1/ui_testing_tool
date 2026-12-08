@@ -59,7 +59,7 @@
 .rail-project small, .rail-project span { color: var(--studio-muted); font-size: 10px; }
 .rail-project small { font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 /* Until each remaining page is migrated, preserve its existing high-contrast surface. */
-.studio .feature-page { padding: 12px; background: #101b28; border-radius: var(--studio-radius); color: #edf3f5; }
+.studio .feature-page:not(.orienteering-feature) { padding: 12px; background: #101b28; border-radius: var(--studio-radius); color: #edf3f5; }
 
 .flows-page .workbench {
   grid-template-columns: minmax(164px, 210px) minmax(0, 1fr) minmax(200px, 300px);
@@ -130,7 +130,7 @@
 .flows-page .workflow-delete-button { background: var(--studio-danger-pale); color: var(--studio-danger); border-color: var(--studio-danger); }
 .flows-page .workflow-delete-button:hover:not(:disabled) { background: #f7d9d4; }
 .studio :is(button, a, summary, input, select, textarea):focus-visible { outline: 2px solid var(--studio-course); outline-offset: 2px; }
-.studio .feature-page :is(button, a, summary, input, select, textarea):focus-visible { outline-color: #e4c7ff; }
+.studio .feature-page:not(.orienteering-feature) :is(button, a, summary, input, select, textarea):focus-visible { outline-color: #e4c7ff; }
 .studio ::selection { color: var(--studio-ink); background: var(--studio-course-pale); }
 .studio .diagram-toggle { display: none; }
 

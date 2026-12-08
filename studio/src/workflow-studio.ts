@@ -368,7 +368,7 @@ const pageGroups = [
       <section class="studio-page feature-page" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
         <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
         <umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)" (currentChoices)="onCurrentChoices($event)"></umb-screen-discovery>
       </section>
       <section class="studio-page feature-page" [hidden]="page() !== 'knowledge'" aria-labelledby="studio-page-title">

@@ -1,0 +1,77 @@
+:host { display: block; }
+.discovery { display: grid; gap: 12px; color: var(--studio-ink); padding-bottom: 16px; }
+.discovery *, .discovery *::before { box-sizing: border-box; }
+.discovery-head, .discovery-controls, .scan-review-head, .scan-rail-title, .observed-heading, .discovery-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.discovery-head h2, .scan-review-head h3, .scan-rail-title h3, .observed-heading h3 { margin: 0; }
+.discovery-head h2 { font-size: 22px; font-weight: 720; letter-spacing: -.025em; }
+.discovery-head p, .scan-review-head p { margin: 4px 0 0; color: var(--studio-muted); font-size: 12px; line-height: 1.5; }
+.session-state, .partial { flex: none; padding: 4px 8px; border-radius: 100px; background: var(--studio-subtle); color: var(--studio-muted); font-size: 11px; font-weight: 650; }
+.session-state.live, .partial.complete { background: var(--studio-positive-pale); color: var(--studio-positive); }
+.partial:not(.complete) { background: var(--studio-warning-pale); color: var(--studio-warning); }
+.discovery-controls, .scan-rail, .discovery-screen { border: 1px solid var(--studio-line); border-radius: var(--studio-radius); background: var(--studio-surface); }
+.discovery-controls { align-items: end; flex-wrap: wrap; padding: 12px; }
+.session-picker { display: grid; gap: 5px; flex: 1 1 224px; min-width: 0; color: var(--studio-muted); font-size: 12px; font-weight: 650; }
+.session-picker select { max-width: 440px; }
+.discovery input:not([type=checkbox]), .discovery select, .discovery textarea {
+  width: 100%; min-width: 0; min-height: 36px; border: 1px solid var(--studio-control-line); border-radius: 6px; padding: 6px 8px;
+  background: var(--studio-surface); color: var(--studio-ink); font: inherit; font-size: 13px;
+}
+.discovery input[type=checkbox] { accent-color: var(--studio-course); width: 16px; height: 16px; flex: 0 0 16px; }
+.discovery input:disabled, .discovery textarea:disabled { background: var(--studio-subtle); color: var(--studio-muted); }
+.discovery button { min-height: 36px; padding: 6px 10px; border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-surface); color: var(--studio-ink); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.discovery button:not(:disabled):hover { background: var(--studio-subtle); }
+.discovery button.primary { border-color: var(--studio-course); background: var(--studio-course); color: white; }
+.discovery button.primary:not(:disabled):hover { background: var(--studio-course-hover); }
+.discovery button.danger { color: var(--studio-danger); border-color: var(--studio-danger); }
+.discovery button:disabled { opacity: .55; cursor: not-allowed; }
+.discovery :is(button, select, input, textarea, summary):focus-visible { outline: 2px solid var(--studio-course); outline-offset: 2px; }
+.discovery-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.discovery-guard { display: flex; gap: 9px; align-items: flex-start; padding: 10px 12px; border-radius: var(--studio-radius); background: var(--studio-info-pale); color: var(--studio-info); font-size: 12px; }
+.discovery-guard svg { width: 17px; height: 17px; flex: 0 0 17px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.discovery-guard p { margin: 4px 0 0; line-height: 1.5; }
+.discovery-hint, .discovery-notice, .discovery-error, .discovery-success, .discovery-empty { margin: 0; padding: 9px 12px; border-radius: 6px; background: var(--studio-subtle); color: var(--studio-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.discovery-hint { background: var(--studio-warning-pale); color: var(--studio-warning); }
+.discovery-error { background: var(--studio-danger-pale); color: var(--studio-danger); }
+.discovery-success { background: var(--studio-positive-pale); color: var(--studio-positive); }
+.discovery-empty { display: grid; gap: 4px; border: 1px dashed var(--studio-control-line); background: var(--studio-surface); }
+.discovery-empty b { color: var(--studio-ink); }
+.discovery-screens { display: grid; grid-template-columns: minmax(160px, 244px) minmax(0, 1fr); gap: 12px; align-items: start; }
+.scan-rail { display: grid; gap: 4px; padding: 8px; }
+.scan-rail-title { padding: 4px 4px 8px; color: var(--studio-muted); font-size: 11px; }
+.scan-rail-title h3 { font-size: 12px; }
+.discovery button.scan-row { display: grid; gap: 4px; padding: 9px; text-align: left; min-width: 0; }
+.scan-row b, .scan-row code { overflow-wrap: anywhere; }
+.scan-row code, .scan-row small { color: var(--studio-muted); font-size: 11px; }
+.discovery button.scan-row[aria-pressed=true] { background: var(--studio-course-pale); color: var(--studio-course); border-color: var(--studio-course); }
+.discovery-screen { padding: 14px; min-width: 0; }
+.scan-review-head h3, .observed-heading h3 { font-size: 15px; }
+.screen-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0 8px; }
+.include, .option-item, .control-select { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.route { color: var(--studio-muted); font: 12px ui-monospace, monospace; overflow-wrap: anywhere; }
+.screen-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.screen-fields .route-value { font-family: ui-monospace, monospace; }
+.screen-fields label, .control-rename, .locator-editor, .map-control { display: grid; gap: 4px; min-width: 0; color: var(--studio-muted); font-size: 11px; font-weight: 600; }
+.observed-heading { margin: 20px 0 8px; align-items: baseline; }
+.observed-heading span, .discovery-footer, .control-select small, .map-control small, .quiet { color: var(--studio-muted); font-size: 11px; line-height: 1.45; }
+.control-list { display: grid; gap: 8px; }
+.control-item { display: grid; grid-template-columns: minmax(108px, .85fr) minmax(100px, .85fr) minmax(140px, 1.3fr); align-items: start; gap: 8px; padding: 9px; border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-canvas); }
+.control-select span { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.control-item textarea { resize: vertical; font: 12px/1.4 ui-monospace, monospace; }
+.map-control, .choice-options, .control-item > .partial-note { grid-column: 1/-1; }
+.partial-note { margin: 8px 0 0; color: var(--studio-warning); font-size: 12px; line-height: 1.4; }
+.choice-options { padding: 6px 8px; border-left: 1px solid var(--studio-course); background: var(--studio-course-pale); border-radius: 4px; }
+.choice-options summary { color: var(--studio-course); cursor: pointer; font-size: 12px; font-weight: 650; }
+.option-item { margin-top: 6px; min-height: 28px; overflow-wrap: anywhere; }
+.option-item i { color: var(--studio-muted); font-size: 10px; font-style: normal; }
+.option-item code { margin-left: 4px; color: var(--studio-muted); }
+.discovery-footer { padding: 9px 0 0; flex-wrap: wrap; }
+@media(max-width: 1000px) { .screen-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media(max-width: 767px) {
+  .discovery-screens { grid-template-columns: minmax(0, 1fr); }
+  .screen-fields, .control-item { grid-template-columns: minmax(0, 1fr); }
+  .discovery button, .discovery select { min-height: 44px; }
+  .observed-heading { flex-wrap: wrap; gap: 3px; }
+  .discovery-footer .primary { width: 100%; }
+}

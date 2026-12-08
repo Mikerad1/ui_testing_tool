@@ -120,7 +120,7 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     await browser.createTab(`${origin}/billing`);
     const staleStart=await fetch(`${api}/discovery/start`,{method:'POST',headers:{origin:studioOrigin,cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'demo',browser_session_id:staleCandidate})});assert.equal(staleStart.status,409,'opaque candidate is bound to the exact MCP session and tab');
     view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;const currentCandidate=view.browser_sessions[0].browser_session_id;
-    await studioPage.getByRole('link',{name:'Screen discovery',exact:true}).click();const discovery=studioPage.locator('umb-screen-discovery');await discovery.getByRole('heading',{name:'Discover screens'}).waitFor();await discovery.getByRole('button',{name:'Refresh'}).click();await discovery.locator('select[aria-label="Agent browser session"]').selectOption(currentCandidate);
+    await studioPage.getByRole('link',{name:'Screen discovery',exact:true}).click();const discovery=studioPage.locator('umb-screen-discovery');await discovery.getByRole('heading',{name:'Discover screens'}).waitFor();await discovery.getByRole('button',{name:'Refresh sessions'}).click();await discovery.locator('select[aria-label="Agent browser session"]').selectOption(currentCandidate);
     const originalDiscoverySnapshot=browser.discoverySnapshot.bind(browser);let allowDiscoveryRetry=false;browser.discoverySnapshot=async()=>{if(!allowDiscoveryRetry)throw Error('stale_discovery_observation');return originalDiscoverySnapshot();};
     await discovery.getByRole('button',{name:'Start discovery'}).click();await discovery.getByText('Recording observations',{exact:true}).waitFor();
     view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;assert.equal(view.status,'active');assert.equal(view.screens.length,0,'a stale observation is discarded');assert.match(view.notice,/page changed during the read-only scan/);
@@ -161,6 +161,21 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     assert.equal(branchCall.action,'run_flow');assert.equal(suffixFlow.steps.length,1);assert.equal(suffixFlow.steps[0].action,'click','the suffix draft contains only gestures recorded after the checkpoint, not a route reset or fixed choice');assert.equal(parentFlow.steps.filter((step:any)=>step.id==='shared-continuation').length,1,'the shared continuation stays one node');assert(!parentFlow.steps.some((step:any)=>step.action==='select'));assert(!JSON.stringify(parentFlow).includes('REPLACE_WITH_STABLE_VALUE'));
     await studioPage.getByRole('link',{name:'Screen discovery',exact:true}).click();
     await discovery.getByRole('button',{name:'End session'}).click();await discovery.getByText('Review only',{exact:true}).waitFor();view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;assert.equal(view.status,'ended');assert(view.screens.length>=3,'end stops observation while preserving the local review draft in this Studio session');
+    const observedPicker=discovery.getByRole('navigation',{name:'Observed screens'});
+    await observedPicker.getByRole('button',{name:/\/billing/}).press('Enter');
+    await discovery.locator('.discovery-screen').getByText('/billing',{exact:true}).waitFor();
+    assert.equal(await discovery.locator('.discovery-screen').count(),1,'only one observation is shown for editing');
+    const captureDir=process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    if(captureDir){
+      await mkdir(captureDir,{recursive:true});
+      await studioPage.screenshot({path:path.join(captureDir,'discovery-desktop.png'),fullPage:true});
+    }
+    await studioPage.setViewportSize({width:390,height:844});
+    assert.equal(await studioPage.evaluate(()=>document.documentElement.scrollWidth),390,'discovery wraps within the viewport');
+    await discovery.getByText('Safe observation',{exact:true}).waitFor();
+    await discovery.getByRole('button',{name:'Save reviewed screens to draft'}).waitFor();
+    if(captureDir)await studioPage.screenshot({path:path.join(captureDir,'discovery-narrow.png'),fullPage:true});
+    await studioPage.setViewportSize({width:1280,height:900});
     const billingCard=discovery.locator('.discovery-screen').filter({hasText:'/billing'}).first();await billingCard.locator('.screen-fields select').selectOption('legacy-billing');const invoiceControl=billingCard.locator('.control-item').nth(1);await invoiceControl.locator('.map-control select').selectOption('invoice-kind');
     await discovery.getByRole('button',{name:'Save reviewed screens to draft'}).click();await discovery.getByText('Reviewed screens were saved as a validated draft. Publish when ready.').waitFor({timeout:15000});
     const draft=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;assert.equal(draft.validation.valid,true);assert(draft.files.filter((file:any)=>file.path.startsWith('knowledge/screens/')).length>=3);assert(draft.files.filter((file:any)=>file.path.startsWith('knowledge/screens/')).every((file:any)=>file.is_draft===true));assert(!JSON.stringify(draft).includes('apiSecretSentinel'));assert(!JSON.stringify(draft).includes('private-customer-id'));
