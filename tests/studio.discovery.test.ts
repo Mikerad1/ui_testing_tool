@@ -160,6 +160,25 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     const branchDraft=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any,parentFlow=parse(branchDraft.files.find((file:any)=>file.path==='knowledge/workflows/invoice-choice.yaml').content) as any,branch=parentFlow.steps.find((step:any)=>step.action==='choice').branches[0],branchCall=parentFlow.steps.find((step:any)=>step.id===branch.next),suffixFlow=JSON.parse(branchDraft.files.find((file:any)=>file.path.endsWith(`${branchCall.workflow_id}.json`)).content) as any;
     assert.equal(branchCall.action,'run_flow');assert.equal(suffixFlow.steps.length,1);assert.equal(suffixFlow.steps[0].action,'click','the suffix draft contains only gestures recorded after the checkpoint, not a route reset or fixed choice');assert.equal(parentFlow.steps.filter((step:any)=>step.id==='shared-continuation').length,1,'the shared continuation stays one node');assert(!parentFlow.steps.some((step:any)=>step.action==='select'));assert(!JSON.stringify(parentFlow).includes('REPLACE_WITH_STABLE_VALUE'));
     await studioPage.getByRole('link',{name:'Screen discovery',exact:true}).click();
+    // Reproduce a sign-in detour to another origin followed by a replacement project tab.
+    await browser.page.goto(studioOrigin+'/studio/',{waitUntil:'domcontentloaded'});
+    const detached=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
+    assert.equal(detached.status,'paused');
+    assert.equal(detached.browser_sessions.length,0,'the external sign-in page is never eligible');
+    assert(detached.screens.some((screen:any)=>screen.route==='/billing'),'prior observations survive the detach');
+    await discovery.getByRole('button',{name:'Refresh sessions'}).click();
+    await discovery.getByRole('button',{name:'Resume'}).waitFor();
+    assert(await discovery.getByRole('button',{name:'Resume'}).isDisabled());
+    await browser.createTab(`${origin}/dashboard`);
+    const staleResume=await fetch(`${api}/discovery/resume`,{method:'POST',headers:{origin:studioOrigin,cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'demo',browser_session_id:currentCandidate})});
+    assert.equal(staleResume.status,409,'resume does not follow a stale candidate');
+    await discovery.getByRole('button',{name:'Refresh sessions'}).click();
+    await discovery.getByRole('button',{name:'Resume'}).click();
+    await discovery.getByText('Recording observations',{exact:true}).waitFor();
+    view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
+    assert.equal(view.current_tab_id,browser.activeId);
+    assert.notEqual(view.current_browser_session_id,currentCandidate);
+    assert(view.screens.some((screen:any)=>screen.route==='/billing'),'reattaching does not discard observed screens');
     await discovery.getByRole('button',{name:'End session'}).click();await discovery.getByText('Review only',{exact:true}).waitFor();view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;assert.equal(view.status,'ended');assert(view.screens.length>=3,'end stops observation while preserving the local review draft in this Studio session');
     const observedPicker=discovery.getByRole('navigation',{name:'Observed screens'});
     await observedPicker.getByRole('button',{name:/\/billing/}).press('Enter');

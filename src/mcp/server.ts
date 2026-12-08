@@ -785,9 +785,9 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(capture&&capture.projectId!==projectId){studioDiscoveryCaptures.delete(auth);capture=undefined;}
           if(capture?.mcpSessionId){
             const active=studioBrowserFor(auth,capture.mcpSessionId),controller=active?.sessionBrowser;
-            if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser session ended. Start a new discovery session to continue.';}
-            else if(controller.activeId!==capture.tabId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The active browser tab changed. Attach again to the tab you want to document.';}
-            else if(!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The browser moved outside this project’s allowed origins. Discovery detached without capturing the page.';}
+            if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser session ended. Select an eligible tab and resume to keep your observations.';}
+            else if(controller.activeId!==capture.tabId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The active browser tab changed. Select an eligible tab and resume to keep your observations.';}
+            else if(!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='Discovery paused outside the project’s allowed origins without capturing that page. Return to the project, select the tab, and resume.';}
             else if(capture.status==='active'&&controller.revision!==capture.lastRevision){
               capture.currentScreenId=undefined;
               try{
@@ -857,7 +857,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const action=requestPath.slice('/studio/api/discovery/'.length);
             if(!['start','pause','resume','scan','end'].includes(action)){studioJson(res,404,{error:'not_found'});return;}
             let body:any;try{body=await readJsonBody(req,32*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
-            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id'].includes(key))||action==='start'&&typeof body.browser_session_id!=='string'||action!=='start'&&body.browser_session_id!==undefined){studioJson(res,400,{error:'invalid_request',message:'Choose an active browser session for discovery.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id'].includes(key))||action==='start'&&typeof body.browser_session_id!=='string'||action==='resume'&&body.browser_session_id!==undefined&&typeof body.browser_session_id!=='string'||action!=='start'&&action!=='resume'&&body.browser_session_id!==undefined){studioJson(res,400,{error:'invalid_request',message:'Choose an active browser session for discovery.'});return;}
             if(!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before using discovery.'});return;}
             const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             let capture=studioDiscoveryCaptures.get(auth);
@@ -870,14 +870,24 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(!capture||capture.projectId!==auth.selectedProjectId){studioJson(res,409,{error:'discovery_not_started',message:'Start discovery on an eligible active browser session first.'});return;}
               if(action==='pause')capture.status='paused';
               else if(action==='resume'){
-                const active=studioBrowserFor(auth,capture.mcpSessionId),controller=active?.sessionBrowser;
-                if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The original browser tab is no longer available. Choose an eligible browser session and start a new discovery session.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
+                if(capture.status!=='paused'){studioJson(res,409,{error:'discovery_not_paused',message:'Only a paused discovery session can be resumed.'});return;}
+                const selectedId=body.browser_session_id;
+                // An explicit selection can reattach a paused capture. Without one, only the original exact tab is eligible.
+                const binding=selectedId===undefined
+                  ? {mcpSessionId:capture.mcpSessionId,tabId:capture.tabId}
+                  : studioDiscoveryCandidates.get(auth)?.get(selectedId);
+                const active=studioBrowserFor(auth,binding?.mcpSessionId),controller=active?.sessionBrowser;
+                if(!binding||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==binding.tabId||!allowedDiscoveryPage(project,controller)){
+                  studioJson(res,409,{error:'browser_session_unavailable',message:'That tab is not currently eligible for this project. Refresh the list, choose an active project tab, and resume. Your observations are still available for review.'});return;
+                }
+                capture.mcpSessionId=active.id;capture.tabId=binding.tabId;
+                if(selectedId!==undefined)capture.browserSessionId=selectedId;
                 capture.status='active';capture.lastRevision=-1;capture.currentScreenId=undefined;capture.notice=undefined;
               }else if(action==='end'){
                 capture.status='ended';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='Discovery ended. These observations exist only in this Studio session until you save a reviewed draft.';
               }else if(action==='scan'){
                 const active=studioBrowserFor(auth,capture.mcpSessionId),controller=active?.sessionBrowser;
-                if(capture.status!=='active'||!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser tab changed or left the project’s allowed origins. Start a new discovery session.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
+                if(capture.status!=='active'||!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached tab changed or left the project’s allowed origins. Select an eligible tab and resume.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
                 capture.lastRevision=-1;
               }
             }
