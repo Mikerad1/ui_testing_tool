@@ -9,7 +9,7 @@ type QaProvider = { id: ProviderId; endpoint: string; credential_env?: string; a
 type Repository = { provider: 'azure_devops' | 'github'; project_id: string; repository: string };
 type Mapping = { project_id: string; repositories: Repository[] };
 type Environment = { id: string; base_url: string; classification: 'local' | 'test' | 'staging'; safe_test_data: true };
-type GitHubBoard = { owner: string; owner_type: 'organization'|'user'; number: number; repositories: string[] };
+type GitHubBoard = { owner: string; owner_type: 'organization'|'user'; number: number; repositories: string[]; report_credential_env?: string };
 type Qa = {
   github_projects?: GitHubBoard;
   enabled: boolean;
@@ -70,7 +70,7 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
         </details>
 
         <details [open]="!!q.github_projects"><summary>GitHub Projects board</summary>
-          <p class="help">Run QA using GitHub issues on one board without Jira or Xray. Only repositories listed here are read.</p>
+          <p class="help">Run QA using GitHub issues on one board without Jira or Xray. Only repositories listed here are allowed.</p>
           <label class="check"><input type="checkbox" [checked]="!!q.github_projects" (change)="toggleGithubBoard(checked($event))" [disabled]="disabled || busy()"> Use a GitHub Projects board</label>
           @if (q.github_projects; as board) {
             <div class="grid">
@@ -78,6 +78,7 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
               <label>Owner type<select [value]="board.owner_type" (change)="updateGithubBoard('owner_type', inputValue($event))" [disabled]="disabled || busy()"><option value="organization">Organization</option><option value="user">Personal account</option></select></label>
               <label>Board number<input type="number" min="1" max="2147483647" [value]="board.number" (input)="updateGithubBoard('number', inputValue($event))" [disabled]="disabled || busy()"><small>The number after /projects/ in the board URL.</small></label>
               <label>Allowed repositories<textarea rows="3" placeholder="owner/repository, one per line" [value]="board.repositories.join('\n')" (change)="updateGithubBoard('repositories', inputValue($event))" [disabled]="disabled || busy()"></textarea></label>
+              <label>Evidence publishing credential variable <span>(optional)</span><input autocomplete="off" spellcheck="false" placeholder="UMB_GITHUB_ISSUES_WRITE_TOKEN" [value]="board.report_credential_env ?? ''" (change)="updateGithubBoard('report_credential_env', inputValue($event))" [disabled]="disabled || busy()"><small>Variable name only, not the token. Leave blank to disable posting. Every comment requires approval.</small></label>
             </div>
           }
         </details>
@@ -214,6 +215,10 @@ export class QaConfigurationComponent implements OnChanges {
       if (key === 'owner') board.owner = value.trim();
       if (key === 'owner_type' && (value === 'organization' || value === 'user')) board.owner_type = value;
       if (key === 'number') board.number = Number(value);
+      if (key === 'report_credential_env') {
+        if (value.trim()) board.report_credential_env = value.trim();
+        else delete board.report_credential_env;
+      }
       if (key === 'repositories') board.repositories = value.split(/[\n,]/).map(item => item.trim()).filter(Boolean);
     });
   }
@@ -268,7 +273,7 @@ export class QaConfigurationComponent implements OnChanges {
     if (after.sources?.project_repository_mappings.some(mapping => mapping.repositories.some(repo => !oldMappings.get(mapping.project_id)?.has(repo.provider + ':' + repo.project_id + ':' + repo.repository)))) return true;
     const oldBoard = before.github_projects, board = after.github_projects;
     if (board && (!oldBoard || oldBoard.owner.toLowerCase() !== board.owner.toLowerCase() || oldBoard.owner_type !== board.owner_type
-      || oldBoard.number !== board.number || board.repositories.some(repo => !oldBoard.repositories.some(old => old.toLowerCase() === repo.toLowerCase())))) return true;
+      || oldBoard.number !== board.number || (board.report_credential_env && board.report_credential_env !== oldBoard.report_credential_env) || board.repositories.some(repo => !oldBoard.repositories.some(old => old.toLowerCase() === repo.toLowerCase())))) return true;
     if (after.model?.external_data_policy?.allow_source_data && !before.model?.external_data_policy?.allow_source_data) return true;
     if (after.model?.external_data_policy?.allow_source_data && before.model && (before.model.endpoint !== after.model.endpoint || before.model.credential_env !== after.model.credential_env)) return true;
     if (after.xray?.enabled && (!before.xray?.enabled || before.xray.endpoint !== after.xray.endpoint || before.xray.client_id_env !== after.xray.client_id_env || before.xray.api_key_env !== after.xray.api_key_env)) return true;

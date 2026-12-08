@@ -206,7 +206,7 @@ export function broadensQaAccess(before: Config['qa'], after: Config['qa']): boo
   }
   const oldBoard = current?.github_projects, board = next.github_projects;
   if (board && (!oldBoard || oldBoard.owner.toLowerCase() !== board.owner.toLowerCase() || oldBoard.owner_type !== board.owner_type
-    || oldBoard.number !== board.number || board.repositories.some(repo => !oldBoard.repositories.some(old => old.toLowerCase() === repo.toLowerCase())))) return true;
+    || oldBoard.number !== board.number || (board.report_credential_env && board.report_credential_env !== oldBoard.report_credential_env) || board.repositories.some(repo => !oldBoard.repositories.some(old => old.toLowerCase() === repo.toLowerCase())))) return true;
   if (next.model) {
     const sharingEnabled = next.model.external_data_policy?.allow_source_data === true;
     if (sharingEnabled && current?.model?.external_data_policy?.allow_source_data !== true) return true;

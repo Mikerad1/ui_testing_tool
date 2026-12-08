@@ -404,6 +404,30 @@ export class QaPersistence {
     return row ? this.getRun(project, row.run_id) : null;
   }
 
+  getGitHubPublication(projectInput: unknown, runId: string, attemptId: string): { body_sha256: string; comment_id: number | null } | undefined {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare('SELECT body_sha256,comment_id FROM qa_github_publications WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?')
+      .get(project.project_id, project.environment_id, runId, attemptId) as { body_sha256: string; comment_id: number | null } | undefined;
+  }
+
+  claimGitHubPublication(projectInput: unknown, runId: string, attemptId: string, digest: string): boolean {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare('INSERT INTO qa_github_publications(project_id,environment_id,run_id,attempt_id,body_sha256) VALUES (?,?,?,?,?) ON CONFLICT(project_id,environment_id,run_id,attempt_id) DO NOTHING')
+      .run(project.project_id, project.environment_id, runId, attemptId, digest).changes === 1;
+  }
+
+  completeGitHubPublication(projectInput: unknown, runId: string, attemptId: string, digest: string, id: number): void {
+    const project = this.#assertProject(projectInput);
+    this.#database.prepare('UPDATE qa_github_publications SET comment_id=? WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND body_sha256=? AND comment_id IS NULL')
+      .run(id, project.project_id, project.environment_id, runId, attemptId, digest);
+  }
+
+  releaseRejectedGitHubPublication(projectInput: unknown, runId: string, attemptId: string, digest: string): void {
+    const project = this.#assertProject(projectInput);
+    this.#database.prepare('DELETE FROM qa_github_publications WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND body_sha256=? AND comment_id IS NULL')
+      .run(project.project_id, project.environment_id, runId, attemptId, digest);
+  }
+
   getXrayImport(projectInput: unknown, runId: string, revision: string, selectionHash: string): QaXrayImportSnapshot | null {
     const project = this.#assertProject(projectInput);
     const row = this.#database.prepare('SELECT status,result_json FROM qa_xray_imports WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_set_revision=? AND selection_hash=?')

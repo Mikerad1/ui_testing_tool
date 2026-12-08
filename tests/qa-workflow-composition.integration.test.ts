@@ -474,7 +474,7 @@ for (const recover of [false,true]) test(recover ? 'stdio recovers a saved PASS 
   }
 });
 
-test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray credentials', { timeout: 20_000 }, async () => {
+test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray credentials', { timeout: 30_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-github-projects-http-'));
   const mcpPort = await freePort();
   const tokenEnv = 'UMB_GITHUB_PROJECTS_MCP_FIXTURE_TOKEN';
@@ -482,7 +482,7 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
   const token = process.env[tokenEnv] = 'github-projects-mcp-test';
   const config = qaFixtureConfig(root, 'github-projects-http', 31999, mcpPort, tokenEnv);
   const { qaConfigSchema } = await import('../src/config/qa.js');
-  const board = { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/shop'] };
+  const board = { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/shop'], report_credential_env: 'GH_REPORT_FIXTURE' };
   config.qa = qaConfigSchema.parse({
     enabled: true,
     sources: { allowed_providers: ['github'], providers: [{ id: 'github', endpoint: 'https://api.github.com', credential_env: 'GH_FIXTURE' }] },
@@ -490,7 +490,17 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
   });
   const store = new Store(':memory:', config.project.id, QA_ENVIRONMENT);
   const browser = new BrowserController(config, root);
-  const client = new Client({ name: 'github-projects-fixture', version: '1.0.0' });
+  const client = new Client({ name: 'github-projects-fixture', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
+  const destination = 'https://github.com/acme/shop/issues/42';
+  const apiDestination = 'https://api.github.com/repos/acme/shop/issues/42';
+  let writes = 0, publicationRequests = 0, acceptPublication = false, elicitedComment = '', postedComment = '';
+  client.setRequestHandler(ElicitRequestSchema, async request => {
+    if (request.params.message.includes('Action: publish_github_report')) {
+      elicitedComment = request.params.message;
+      if (!acceptPublication) return { action: 'decline' };
+    }
+    return { action: 'accept', content: { approved: true } };
+  });
   let stop: (() => Promise<void>) | undefined;
   try {
     const auth = { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' };
@@ -498,9 +508,25 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
     const sha = 'a'.repeat(40);
     stop = await serve(config, store, browser, {
       projectRoot: root, knowledgeRoot: config.knowledge.path,
-      qaRuntimeOverrides: { environment: { GH_FIXTURE: 'test-gh-secret' }, fetch: async (input, init) => {
+      qaRuntimeOverrides: { environment: { GH_FIXTURE: 'test-gh-secret', GH_REPORT_FIXTURE: 'fixture-issues-write' }, fetch: async (input, init) => {
         const url = new URL(String(input));
         assert.equal(url.hostname, 'api.github.com');
+        if (url.pathname.startsWith('/repos/acme/shop/issues/42')) {
+          publicationRequests += 1;
+          assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-issues-write');
+          assert.equal(init?.redirect, 'error');
+          if (url.pathname.endsWith('/comments')) {
+            if (init?.method === 'POST') {
+              writes += 1;
+              postedComment = JSON.parse(String(init.body)).body;
+              // GitHub saved the comment, but the host did not receive a result.
+              throw new Error('unconfirmed provider response');
+            }
+            return Response.json(postedComment ? [{ id: 99, body: postedComment, issue_url: apiDestination }] : []);
+          }
+          return Response.json({ number: 42, html_url: destination });
+        }
+        assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer test-gh-secret');
         if (url.pathname === '/graphql') {
           assert.equal(JSON.parse(String(init?.body)).variables.issue, 42);
           return Response.json({ data:{repository:{nameWithOwner:'acme/shop',issue:{
@@ -528,6 +554,58 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
     await waitForStatus(call, started.structuredContent.data.run_id, 'awaiting_generation');
     const mixed = await call('qa_start', { github_issue:{repository:'acme/shop',number:42},issue_key:'QA-42' });
     assert.equal(mixed.structuredContent.error.code, 'invalid_request');
+    const run_id = started.structuredContent.data.run_id;
+    const view = await call('qa_result', { run_id, section: 'summary' });
+    const context_revision = view.structuredContent.data.context_revision;
+    const context = await call('qa_result', { run_id, section: 'context', context_revision });
+    const requirements = context.structuredContent.data.context_batches.flatMap((batch: any) => batch.context.requirements);
+    const scenarios = requirements.map((req: any, i: number) => hostScenario(req, i, [], ' private scenario detail'));
+    const revision = 'github-projects-report-v1';
+    const validated = await call('qa_validate', { run_id, context_revision, scenario_set_revision: revision, scenarios });
+    assert.equal(validated.structuredContent.data.valid, true, JSON.stringify(validated));
+    const approved = await call('qa_review', { run_id, revision, decision: 'approve_and_execute', request_id: 'fixture-review', scenario_ids: scenarios.map((scenario: any) => scenario.scenario_id) });
+    assert.equal(approved.structuredContent.ok, true, JSON.stringify(approved));
+    const handoff = await call('qa_execution_start', { run_id, revision, request_id: 'fixture-claim' });
+    assert.equal(handoff.structuredContent.ok, true, JSON.stringify(handoff));
+    const execution_id = handoff.structuredContent.data.execution_id;
+    const params = { run_id, execution_id, github_issue: { repository: 'acme/shop', number: 42 } };
+    const early = await call('qa_publish_github_report', params);
+    assert.equal(early.structuredContent.error.code, 'invalid_state');
+    for (const scenario of scenarios) {
+      const recorded = await call('qa_execution_record', { run_id, execution_id, scenario_id: scenario.scenario_id,
+        outcome: 'blocked', request_id: 'fixture-blocked-' + scenario.scenario_id, reason: 'private test value at /workspace/never-publish.png' });
+      assert.equal(recorded.structuredContent.ok, true, JSON.stringify(recorded));
+    }
+
+    const wrong = await call('qa_publish_github_report', { ...params, github_issue: { ...params.github_issue, number: 43 } });
+    assert.equal(wrong.structuredContent.error.code, 'invalid_request');
+    const dryRun = await call('qa_publish_github_report', params);
+    assert.equal(dryRun.structuredContent.ok, true, JSON.stringify(dryRun));
+    const { markdown, preview_sha256, issue_url, write_available } = dryRun.structuredContent.data;
+    assert.equal(issue_url, destination);
+    assert.equal(write_available, true);
+    assert.match(markdown, /Scenario 1: \*\*Blocked\*\*/);
+    assert.match(markdown, /https:\/\/github.com\/acme\/shop\/pull\/21/);
+    assert.doesNotMatch(markdown, /private scenario|private test|workspace|never-publish|fixture-issues-write|test-gh-secret/);
+
+    const publishArgs = { ...params, mode: 'publish', preview_sha256 };
+    const stale = await call('qa_publish_github_report', { ...publishArgs, preview_sha256: '0'.repeat(64) });
+    assert.equal(stale.structuredContent.error.code, 'stale_revision');
+    const declined = await call('qa_publish_github_report', publishArgs);
+    assert.equal(declined.structuredContent.error.code, 'unauthorized');
+    assert(elicitedComment.includes(destination) && elicitedComment.includes(markdown));
+    assert.equal(publicationRequests, 0, 'preview and refusal make no publication requests');
+    acceptPublication = true;
+    const lost = await call('qa_publish_github_report', publishArgs);
+    assert.equal(lost.structuredContent.data.status, 'ambiguous');
+    assert.equal(postedComment, markdown);
+    const retry = await call('qa_publish_github_report', publishArgs);
+    assert.equal(retry.structuredContent.data.status, 'ambiguous');
+    const reconciled = await call('qa_publish_github_report', { ...params, mode: 'reconcile' });
+    assert.equal(reconciled.structuredContent.data.comment_url, destination + '#issuecomment-99');
+    const again = await call('qa_publish_github_report', publishArgs);
+    assert.equal(again.structuredContent.data.status, 'already_published');
+    assert.equal(writes, 1);
   } finally {
     await client.close();
     await stop?.();

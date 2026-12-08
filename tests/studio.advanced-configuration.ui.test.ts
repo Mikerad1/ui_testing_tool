@@ -171,6 +171,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByRole('combobox', { name: /Owner type/ }).selectOption('user');
     await page.locator('umb-qa-configuration').getByRole('spinbutton', { name: /Board number/ }).fill('7');
     await page.getByLabel('Allowed repositories').fill('acme/app');
+    await page.getByLabel(/Evidence publishing credential variable/).fill('STUDIO_UI_GITHUB_WRITE_TOKEN');
     await page.getByRole('button', { name: 'Review impact' }).click();
     await page.getByLabel(/I reviewed the added\/changed external provider/).check();
     const [savedBoard] = await Promise.all([
@@ -180,7 +181,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(savedBoard.status(), 200, await savedBoard.text());
     await page.getByText('Reviewed QA settings saved', { exact: false }).waitFor({ state: 'visible' });
     const boardConfig = parseConfigYaml(await readFile(path.join(root, 'alpha/umb.config.yaml'), 'utf8'));
-    assert.deepEqual(boardConfig.qa?.github_projects, { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/app'] });
+    assert.deepEqual(boardConfig.qa?.github_projects, { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/app'], report_credential_env: 'STUDIO_UI_GITHUB_WRITE_TOKEN' });
 
     await page.getByRole('link', { name: 'Shared instance', exact: true }).click();
     const betaCheckbox = page.locator('.instance-panel .project input').nth(1);

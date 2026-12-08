@@ -25,7 +25,17 @@ qa:
       - {id: staging, base_url: https://staging.example.test, classification: staging, safe_test_data: true}
 ```
 
-Use `owner_type: user` for a personal board. Pass `github_issue: {repository: 'example-org/storefront', number: 42}` to `qa_start`, not a Jira key or Azure DevOps work item ID. Only repository issues explicitly chosen by the operator are supported. They must have a non-archived card on the configured board. UMB uses the issue’s acceptance criteria and the verified merge commits of linked PRs; it does not scan the board for work, run any browser action before review, or write to GitHub. Jira/Xray publishing is not available for a GitHub issue run. See [GitHub Projects API setup](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects) for Projects read permissions.
+Use `owner_type: user` for a personal board. Pass `github_issue: {repository: 'example-org/storefront', number: 42}` to `qa_start`, not a Jira key or Azure DevOps work item ID. Only repository issues explicitly chosen by the operator are supported. They must have a non-archived card on the configured board. UMB uses the issue’s acceptance criteria and the verified merge commits of linked PRs; it does not scan the board for work, or run any browser action before review. Intake itself is read-only. Jira/Xray publishing is not available for a GitHub issue run. See [GitHub Projects API setup](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects) for Projects read permissions.
+
+### Publish QA evidence to GitHub
+
+Leave publishing disabled unless you need it. In **Studio → QA policy → GitHub Projects board**, set **Evidence publishing credential variable**, or set `qa.github_projects.report_credential_env: UMB_GITHUB_ISSUES_WRITE_TOKEN`. Supply a separate repository-scoped token with GitHub [Issues: write](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) in that environment variable and restart the server. Do not reuse the intake token or put a token value in YAML or Studio.
+
+1. After a GitHub issue run finishes, call `qa_publish_github_report` with its `run_id`, exact finished `execution_id` (from the execution handoff or run report), and matching `github_issue: {repository, number}`. Default `mode: preview` is local and returns the full Markdown and its `preview_sha256`.
+2. Use the same inputs with `mode: publish` and that exact `preview_sha256`. The MCP host displays the full comment and exact issue destination for fresh confirmation. Declining or using a host without confirmation support leaves the issue untouched.
+3. If UMB returns `ambiguous`, call again with `mode: reconcile` and no digest. This looks for the original comment and returns its URL if found. It never resends. If GitHub still does not confirm it, verify the issue manually. Do not rerun the test just to retry publishing.
+
+The comment includes scenario outcomes in their local QA report order, the attempt and run, the tested environment ID, verified linked PRs, and a bounded number of opaque evidence IDs. It excludes scenario prose, assertion contents, local files, screenshots, and arbitrary links. The issue may be public, so review the exact audience and comment. UMB creates at most one issue comment per attempt in the same UMB database, records the result across restarts and checks for an existing matching comment before posting. It does not send PR comments, close issues, or update Projects fields.
 
 ## Jira configuration
 

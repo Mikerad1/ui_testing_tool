@@ -1,3 +1,4 @@
+import { GitHubQaReportPublisher, type GitHubPublicationArguments, type GitHubPublicationPreview } from './github-report-publisher.js';
 import { GitHubProjectsReader, GitHubProjectsReadError, githubProjectRequirementId } from './providers/github-projects.js';
 import type { GithubProjectRunSource } from './contracts/index.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -255,6 +256,7 @@ export class QaProjectRuntime {
   readonly #bridge?: QaExecutionBridge;
   readonly #reports: QaReportingService;
   readonly #reportPublisher?: JiraQaReportPublisher;
+  readonly #githubReportPublisher?: GitHubQaReportPublisher;
   readonly #xrayPublisher?: XrayCloudPublisher;
   readonly #publicationAuthorizations = new Map<string, QaReportWriteAuthorization>();
   readonly #clock: () => Date;
@@ -287,6 +289,18 @@ export class QaProjectRuntime {
     const board = input.config.qa.github_projects;
     const boardToken = githubConfig?.credential_env ? environment[githubConfig.credential_env] : undefined;
     const boardReader = board ? new GitHubProjectsReader(board, boardToken, overrides.fetch) : undefined;
+    if (board) {
+      const candidate = board.report_credential_env ? environment[board.report_credential_env] : undefined;
+      const readCredentials = (input.config.qa.sources?.providers ?? []).map(provider => provider.credential_env ? environment[provider.credential_env] : undefined);
+      const token = candidate && /^\S+$/.test(candidate) && !readCredentials.includes(candidate) ? candidate : undefined;
+      this.#githubReportPublisher = new GitHubQaReportPublisher({
+        data: input.store.qa,
+        board,
+        token,
+        fetcher: overrides.fetch,
+        knownSecrets: [candidate, environment.JIRA_EMAIL, ...readCredentials].filter((value): value is string => Boolean(value)),
+      });
+    }
     const boardPrs = board ? new GitHubPullRequestProvider({
       endpoint: 'https://api.github.com',
       project_repository_mappings: [{ project_id: 'GITHUB-PROJECTS', repositories: board.repositories.map(repository => ({
@@ -894,6 +908,15 @@ export class QaProjectRuntime {
   async exportReport(projectInput: QaProjectIdentity, runId: string, overwrite = false) {
     try { return await this.#reports.export(this.#assertMcpProject(projectInput), runId, { overwrite }); }
     catch (error) { throw toQaReportMcpError(error); }
+  }
+
+  async publishGitHubReport(projectInput: QaProjectIdentity, request: z.infer<typeof GitHubPublicationArguments>,
+    approve: (preview: GitHubPublicationPreview) => Promise<boolean>, isActive: () => boolean) {
+    try {
+      const project = this.#assertMcpProject(projectInput);
+      if (!this.#githubReportPublisher) throw new QaMcpError('provider_unavailable', 'GitHub Projects is not enabled for this project.');
+      return await this.#githubReportPublisher.run(project, request, approve, isActive, this.#config.qa!.limits.max_result_page_bytes);
+    } catch (error) { throw toQaMcpError(error); }
   }
 
   async publishReport(projectInput: QaProjectIdentity, runId: string, input: { issue_key: string; site: string; write?: boolean }, context: QaMcpOperationContext) {
