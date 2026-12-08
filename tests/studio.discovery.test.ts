@@ -104,12 +104,12 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     const studioOrigin=`http://127.0.0.1:${mcpPort}`,api=`${studioOrigin}/studio/api`;
     assert.equal((await fetch(`${api}/discovery`)).status,401,'observation is behind the Studio operator session');
     uiBrowser=await chromium.launch({headless:true,...(process.env.UMB_CHROMIUM_PATH?{executablePath:process.env.UMB_CHROMIUM_PATH}:{})});const studioPage=await uiBrowser.newPage();
-    await studioPage.goto(`${studioOrigin}/studio/`);await studioPage.locator('#operator-code').fill(operatorCode);await studioPage.getByRole('button',{name:/Open Studio/}).click();await studioPage.getByRole('heading',{name:/Choose a workspace/}).waitFor();
+    await studioPage.goto(`${studioOrigin}/studio/`);await studioPage.locator('#operator-code').fill(operatorCode);await studioPage.getByRole('button',{name:/Open Studio/}).click();await studioPage.getByRole('heading',{name:/Choose a project/}).waitFor();
     assert.equal(await studioPage.evaluate(async()=>await fetch('/studio/api/session').then(response=>response.status)),200,'the Studio browser must retain its authenticated operator session');
     const uiCookies=await studioPage.context().cookies(),studioSessionCookie=uiCookies.find(item=>item.httpOnly&&item.path.startsWith('/studio'));assert(studioSessionCookie,JSON.stringify(uiCookies.map(item=>({name:item.name,path:item.path,httpOnly:item.httpOnly}))));const cookie=`${studioSessionCookie.name}=${studioSessionCookie.value}`;
     assert.equal((await fetch(`${api}/discovery`,{headers:{cookie}})).status,200);
     const noProject=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;assert.equal(noProject.project_id,null);assert.equal(noProject.browser_sessions.length,0);assert(!JSON.stringify(noProject).includes(origin));
-    await studioPage.locator('.project-row').first().click();await studioPage.getByRole('heading',{name:'Flows'}).waitFor();
+    await studioPage.locator('.project-row').first().click();await studioPage.getByRole('button',{name:'Open project',exact:true}).click();await studioPage.getByRole('heading',{name:'Flows'}).waitFor();
     const mcpUrl=`http://127.0.0.1:${mcpPort}/mcp`;
     transport=new StreamableHTTPClientTransport(new URL(mcpUrl),{requestInit:{headers:{authorization:`Bearer ${token}`}},fetch:async(input,init)=>{const response=await fetch(input,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),accept:'application/json, text/event-stream'}});mcpSessionId=response.headers.get('mcp-session-id')??mcpSessionId;return response;}});
     client=new Client({name:'studio-discovery-test',version:'1'});await client.connect(transport);

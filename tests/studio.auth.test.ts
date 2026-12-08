@@ -97,7 +97,24 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await loginInput.inputValue(),'','a rejected operator code is cleared');
         assert.equal(await loginInput.getAttribute('aria-invalid'),'true');
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
-        await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
+        await page.getByRole('heading',{name:'Choose a project',exact:true}).waitFor();
+        const projectSearch=page.getByLabel('Search projects');
+        await projectSearch.fill('not-a-loaded-project');
+        await page.getByText('No projects match that search.').waitFor();
+        assert.equal(await page.getByRole('button',{name:'Open project',exact:true}).count(),0);
+        await projectSearch.fill('');
+        await page.locator('.project-row').first().press('Enter');
+        await page.getByRole('heading',{name:'Choose a project',exact:true}).waitFor();
+        assert.equal((await page.evaluate(async()=>await (await fetch('/studio/api/session')).json() as any)).selected_project_id,null,'preview does not select the project server-side');
+        if(screenshots){
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'project-selector-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'project selection stays within the narrow viewport');
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'project-selector-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
+        await page.getByRole('button',{name:'Open project',exact:true}).click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
         const nav=page.getByRole('navigation',{name:'Studio pages'});
         assert.equal(await page.locator('.desktop-nav').isVisible(),true,'desktop uses the Studio sidebar');
@@ -326,11 +343,14 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         const screenDeleteImpact=await knowledge.locator('.impact.warning').innerText();
         assert.match(screenDeleteImpact,/application\.yaml/);assert.match(screenDeleteImpact,/navigation\.yaml/);
         await knowledge.locator('.impact.warning').getByRole('button',{name:'Cancel'}).click();
-        await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
+        await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a project/}).waitFor();
         const browserCredentials=await page.evaluate(()=>({cookie:document.cookie,localStorage:Object.keys(localStorage),sessionStorage:sessionStorage.length,url:location.href}));
         assert.equal(browserCredentials.cookie,'','Studio session credentials remain HttpOnly');
         assert.deepEqual(browserCredentials.localStorage.sort(),['umb-studio-flow-layout:one:create-invoice','umb-studio-flow-layout:one:record-payment'],'only non-executable canvas positions may be stored in the browser');
         assert.equal(browserCredentials.sessionStorage,0);assert.equal(browserCredentials.url,`${studio}#knowledge`);assert.equal(browserCredentials.url.includes(operatorCode),false,'operator code is not placed in the URL');
+        await page.getByRole('button',{name:'End session',exact:true}).click();
+        await page.getByRole('heading',{name:'Connect to your local session'}).waitFor();
+        assert.equal(await page.evaluate(async()=>await fetch('/studio/api/session').then(r=>r.status)),401,'ending the local session revokes the browser session');
         assert.deepEqual([...requests],[origin],'Studio loads no third-party requests');assert.deepEqual(errors,[],'Studio UI runs without browser exceptions');
       }
     }finally{await browser?.close();}
