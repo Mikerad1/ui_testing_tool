@@ -1,7 +1,7 @@
+import { isKnowledgeSource, isWorkflowJson, parseKnowledgeSource } from './source-format.js';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { parse } from 'yaml';
 import { z } from 'zod';
 import type { Store } from '../memory/store.js';
 import type { LearningWriter } from '../memory/learning-writer.js';
@@ -92,13 +92,13 @@ function validateWorkflowCalls(entries:Array<{doc:any}>):void{
   for(const id of workflows.keys())visit(id);
 }
 
-async function walk(dir: string): Promise<string[]> {
+async function walk(dir: string, root = dir): Promise<string[]> {
   const out: string[] = [];
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const filename = path.join(dir, entry.name);
     if (entry.isSymbolicLink()) throw new Error(`Knowledge symlink not allowed: ${filename}`);
-    if (entry.isDirectory()) out.push(...await walk(filename));
-    else if (/\.ya?ml$/i.test(entry.name)) out.push(filename);
+    if (entry.isDirectory()) out.push(...await walk(filename, root));
+    else if (isKnowledgeSource(path.relative(root, filename))) out.push(filename);
   }
   return out.sort();
 }
@@ -114,8 +114,8 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
     const text = await readFile(file, 'utf8');
     if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new Error('Knowledge document is too large');
     let raw: unknown;
-    try { raw = parse(text, { uniqueKeys: true }); } catch { throw new Error('Knowledge document could not be parsed safely'); }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof (raw as any).kind !== 'string' || !knowledgeDocumentSchemas[(raw as any).kind]) {
+    try { raw = parseKnowledgeSource(file, text); } catch { throw new Error('Knowledge document could not be parsed safely'); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (isWorkflowJson(file) && (raw as any).kind !== 'workflow') || typeof (raw as any).kind !== 'string' || !knowledgeDocumentSchemas[(raw as any).kind]) {
       throw new Error('Invalid or unsupported knowledge document');
     }
     const schema = knowledgeDocumentSchemas[(raw as any).kind]!;
@@ -246,16 +246,16 @@ export class KnowledgeContentValidationError extends Error {
 
 /** Validate a complete virtual knowledge tree without writing it to disk. */
 export async function validateKnowledgeContents(contents:Array<{path:string;content:string}>):Promise<number>{
-  if(contents.length>4096)throw new Error('Knowledge tree has too many YAML documents');
+  if(contents.length>4096)throw new Error('Knowledge tree has too many documents');
   const docs: Doc[] = [];
   for (const entry of contents) {
     const {path:sourcePath,content:text}=entry;
     if(!sourcePath||path.isAbsolute(sourcePath)||sourcePath.includes('\\')||sourcePath.split('/').some(segment=>!segment||segment==='.'||segment==='..'))throw new KnowledgeContentValidationError('knowledge','invalid_path');
-    if(!/\.ya?ml$/i.test(sourcePath))throw new KnowledgeContentValidationError(sourcePath,'invalid_extension');
+    if(!isKnowledgeSource(sourcePath))throw new KnowledgeContentValidationError(sourcePath,'invalid_extension');
     if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new KnowledgeContentValidationError(sourcePath,'file_too_large');
     let raw: unknown;
-    try { raw = parse(text, { uniqueKeys: true }); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_yaml'); }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !knowledgeDocumentSchemas[(raw as any).kind]) throw new KnowledgeContentValidationError(sourcePath,'unsupported_document');
+    try { raw = parseKnowledgeSource(sourcePath, text); } catch { throw new KnowledgeContentValidationError(sourcePath,isWorkflowJson(sourcePath)?'invalid_json':'invalid_yaml'); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (isWorkflowJson(sourcePath) && (raw as any).kind !== 'workflow') || !knowledgeDocumentSchemas[(raw as any).kind]) throw new KnowledgeContentValidationError(sourcePath,'unsupported_document');
     let doc: any;
     try { doc = knowledgeDocumentSchemas[(raw as any).kind]!.parse(raw); } catch { throw new KnowledgeContentValidationError(sourcePath,'invalid_document'); }
     docs.push({ file:sourcePath, doc, hash: createHash('sha256').update(text).digest('hex') });

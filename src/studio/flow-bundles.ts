@@ -1,3 +1,4 @@
+import { formatWorkflowJson, isWorkflowJson, parseKnowledgeSource } from '../knowledge/source-format.js';
 import { parse, stringify } from 'yaml';
 type StudioDraftSnapshot = { files: Array<{ path: string; content: string; is_draft: boolean }> };
 
@@ -55,7 +56,7 @@ function parseDocuments(snapshot: StudioDraftSnapshot) {
   const rows = new Map<string, { path: string; doc: Record<string,unknown> }[]>();
   for (const file of snapshot.files) {
     if (!file.path.startsWith('knowledge/')) continue;
-    let doc: unknown; try { doc=parse(file.content); } catch { continue; }
+    let doc: unknown; try { doc=parseKnowledgeSource(file.path,file.content); } catch { continue; }
     if (!plain(doc)||typeof doc.id!=='string'||!['workflow','screen'].includes(String(doc.kind))) continue;
     const kind=doc.kind as 'workflow'|'screen', list=rows.get(`${kind}:${doc.id}`)??[];
     list.push({path:file.path,doc});rows.set(`${kind}:${doc.id}`,list);
@@ -248,8 +249,8 @@ export function importFlowBundle(snapshot: StudioDraftSnapshot, raw: unknown, ch
     const item=preview.items.find(x=>x.kind==='workflow'&&x.id===flow.id)!;const choice=choices[`workflow:${flow.id}`];
     if(item.status==='matching'&&!choice||choice?.strategy==='keep')continue;
     if(choice?.strategy==='map')throw new Error('Workflow IDs cannot be mapped; choose replace, keep existing, or copy with a new ID.');
-    const target=rows.get(`workflow:${doc.id}`)?.[0]?.path??safeNewPath(snapshot,`knowledge/workflows/${doc.id}.yaml`);
-    addPlan(target,safeYaml(doc));
+    const target=rows.get(`workflow:${doc.id}`)?.[0]?.path??safeNewPath(snapshot,`knowledge/workflows/${doc.id}.json`);
+    addPlan(target,isWorkflowJson(target)?formatWorkflowJson(doc):safeYaml(doc));
   }
   if(!plans.size)throw new Error('There are no workflow changes to import.');
   const changes=[...plans].map(([path,content])=>({path,content}));

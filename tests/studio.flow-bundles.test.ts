@@ -38,13 +38,13 @@ test('two-project import preview remaps conflicting flows, missing screens and e
   const choices={'workflow:record-payment':{strategy:'copy',id:'record-payment-shared'},'workflow:create-invoice':{strategy:'copy',id:'create-invoice-shared'},'screen:billing-home':{strategy:'map',id:'payment-home'},'element:billing-home/invoice-id':{strategy:'map',id:'invoice-number'}} as const;
   const plan=importFlowBundle(destination,bundle,choices);
   assert.equal(plan.root_workflow_id,'record-payment-shared');assert.deepEqual(plan.imported_workflows,['create-invoice-shared','record-payment-shared']);
-  const imported=parse(plan.changes.find(change=>change.content.includes('id: record-payment-shared'))!.content) as any;
+  const imported=JSON.parse(plan.changes.find(change=>change.path==='knowledge/workflows/record-payment-shared.json')!.content);
   assert.equal(imported.steps.find((step:any)=>step.id==='create-invoice').workflow_id,'create-invoice-shared');
   assert.deepEqual(imported.steps.find((step:any)=>step.id==='use-existing-invoice').target,{screen:'payment-home',element:'invoice-number'});
   assert.equal(plan.changes.every(change=>change.path.startsWith('knowledge/')),true);
-  const reserved=file('knowledge/workflows/record-payment-shared.yaml','schema_version: 1\nkind: application\nid: unrelated-app\nname: Unrelated app\n');
+  const reserved=file('knowledge/workflows/record-payment-shared.json',JSON.stringify({schema_version:1,kind:'workflow',id:'unrelated-flow',name:'Unrelated flow',steps:[]}));
   const collisionPlan=importFlowBundle(snapshot([...destination.files,reserved]),bundle,choices);
-  assert.notEqual(collisionPlan.changes.find(change=>parse(change.content).id==='record-payment-shared')?.path,reserved.path,'an unrelated YAML file is not overwritten by an imported workflow path');
+  assert.notEqual(collisionPlan.changes.find(change=>parse(change.content).id==='record-payment-shared')?.path,reserved.path,'an unrelated JSON file is not overwritten by an imported workflow path');
   assert.throws(()=>importFlowBundle(destination,{...bundle,version:42},choices),/version/i);
   assert.throws(()=>importFlowBundle(destination,bundle,{}),/Choose what to do|Map missing/i);
   assert.throws(()=>importFlowBundle(destination,bundle,{...choices,'workflow:record-payment':{strategy:'copy',id:'create-invoice-shared'}}),/unique/i);

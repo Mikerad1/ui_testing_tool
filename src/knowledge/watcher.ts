@@ -1,3 +1,4 @@
+import { isKnowledgeSource } from './source-format.js';
 import {watch as fsWatch, type FSWatcher} from 'node:fs';
 import path from 'node:path';
 
@@ -7,7 +8,7 @@ export type KnowledgeWatcherFactory=(root:string,listener:KnowledgeWatchEvent)=>
 export type KnowledgeWatcherOptions={debounceMs?:number;factory?:KnowledgeWatcherFactory;onError?:(message:string)=>void};
 
 const defaultFactory:KnowledgeWatcherFactory=(root,listener)=>fsWatch(root,{recursive:true},listener) as FSWatcher;
-function relevant(eventType:string,filename:string|Buffer|null){if(eventType!=='rename'&&eventType!=='change')return false;if(filename===null)return true;const name=Buffer.isBuffer(filename)?filename.toString():filename;if(!name||name==='.'||name==='..')return true;if(/(^|[\\/])(?:~|\.#)|(?:\.tmp|\.bak|\.backup|\.swp|~)$/i.test(name))return false;return /\.ya?ml$/i.test(name);}
+function relevant(eventType:string,filename:string|Buffer|null){if(eventType!=='rename'&&eventType!=='change')return false;if(filename===null)return true;const name=Buffer.isBuffer(filename)?filename.toString():filename;if(!name||name==='.'||name==='..')return true;if(/(^|[\\/])(?:~|\.#)|(?:\.tmp|\.bak|\.backup|\.swp|~)$/i.test(name))return false;return isKnowledgeSource(name);}
 
 /** Debounced full-tree reconcile trigger. Events are hints, never incremental updates. */
 export class KnowledgeWatcher {

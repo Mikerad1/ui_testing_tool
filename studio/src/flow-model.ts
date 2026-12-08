@@ -9,7 +9,7 @@ export function readWorkflowFiles(files: Array<{ path: string; content: string; 
   const result: WorkflowFile[] = [];
   for (const file of files) {
     let raw: unknown;
-    try { raw = parse(file.content, { uniqueKeys: true }); } catch { continue; }
+    try { raw = parseKnowledgeFile(file.path, file.content); } catch { continue; }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw as any).kind !== 'workflow') continue;
     const doc = raw as WorkflowDoc;
     if (typeof doc.id !== 'string' || typeof doc.name !== 'string' || !Array.isArray(doc.steps)) continue;
@@ -18,7 +18,13 @@ export function readWorkflowFiles(files: Array<{ path: string; content: string; 
   return result.sort((a, b) => a.doc.name.localeCompare(b.doc.name) || a.doc.id.localeCompare(b.doc.id));
 }
 
-export function dumpWorkflow(doc: WorkflowDoc): string { return stringify(doc, { indent: 2, lineWidth: 108 }); }
+export function parseKnowledgeFile(path: string, content: string): unknown {
+  return /\.json$/i.test(path) ? JSON.parse(content) : parse(content, { uniqueKeys: true, maxAliasCount: 25 });
+}
+
+export function dumpWorkflow(doc: WorkflowDoc, path = 'workflow.yaml'): string {
+  return /\.json$/i.test(path) ? JSON.stringify(doc, null, 2) + '\n' : stringify(doc, { indent: 2, lineWidth: 108 });
+}
 
 export function nodeKind(step: any): 'action' | 'decision' | 'choice' | 'run_flow' | 'verify' | 'unsupported' {
   if (step.action === 'decision') return 'decision';
