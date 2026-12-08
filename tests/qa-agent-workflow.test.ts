@@ -356,3 +356,16 @@ test('skill text itself requires exact ticket input, bounded polling, and fail-c
   assert.match(QA_WORKFLOW_SKILL,/scenario IDs are unique across all pages/);
   assert.match(QA_WORKFLOW_SKILL,/collected count equals the summary's/);
 });
+
+
+test('packaged QA skill generates Playwright only after recorded execution and reuses the app setup', () => {
+  const followup = QA_WORKFLOW_SKILL.split('## Add Playwright regression coverage after execution')[1]?.split('## Example requests')[0] ?? '';
+  assert.match(followup, /Wait for the exact attempt to finish/);
+  assert.match(followup, /recorded PASS in this attempt/);
+  assert.match(followup, /already installed Playwright setup/);
+  assert.match(followup, /do not guess or write to the UMB repo/);
+  assert.match(followup, /skip without installing packages/);
+  assert.match(followup, /Never replay against the original environment/);
+  assert.match(followup, /qa_record_playwright_followup/);
+  assert.doesNotMatch(CODEX_SKILL, /qa_record_playwright_followup/);
+});

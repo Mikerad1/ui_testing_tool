@@ -25,6 +25,19 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
   const projects: any[] = []; let stop: (() => Promise<void>) | undefined, browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   const mockStore = (projectId: string, screenId: string) => ({
     projectId, memoryEnvironment: 'test', listBlockedWorkflowRuns: () => [], currentYamlWorkflow: (id: string) => ({ attributes_json: JSON.stringify({ schema_version: 1, kind: 'workflow', id, name: 'Fixture flow', steps: [{ id: 'open', action: 'navigate', path: '/not-mapped' }] }) }),
+    qa: {
+      listStudioHistory: () => ({ runs: [{ run_id: 'test-run', issue_keys: ['QA-42'], execution_status: 'completed', created_at: '2026-12-08T08:00:00Z' }], has_more: false }),
+      getStudioHistoryRun: () => ({
+        issue_keys: ['QA-42'], sources: [], xray_imports: [],
+        attempts: [
+          { attempt_id: 'current', attempt_number: 2, status: 'completed', started_at: '2026-12-08T08:02:00Z',
+            scenarios: [{ scenario_id: 'checkout', title: 'Checkout returns a receipt', outcome: 'passed' }],
+            playwright: { status: 'generated', verification: 'discovered', files: [{ path: 'e2e/checkout.spec.ts', change: 'added', scenario_ids: ['checkout'] }] } },
+          { attempt_id: 'previous', attempt_number: 1, status: 'partial', started_at: '2026-12-08T08:01:00Z', scenarios: [],
+            playwright: { status: 'skipped', reason: 'playwright_not_installed' } },
+        ],
+      }),
+    },
     db: { prepare: (sql: string) => ({ all: () => sql.includes("type='screen'") ? [{ canonical_key: `screen:${screenId}`, attributes_json: JSON.stringify({ actions: [{ id: 'save' }] }) }] : [] }) },
   });
   try {
@@ -58,6 +71,15 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByLabel('Operator code').fill(operatorCode);
     await page.getByRole('button', { name: 'Open Studio' }).click();
     await page.getByRole('button', { name: /Alpha/ }).click();
+
+    await page.getByRole('link', { name: 'QA history', exact: true }).click();
+    await page.getByRole('button', { name: /QA-42/ }).click();
+    await page.getByText('e2e/checkout.spec.ts', { exact: true }).waitFor();
+    await page.getByText('Discovery checked, not run', { exact: false }).waitFor();
+    await page.getByText('Playwright was not installed in the app package.', { exact: false }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await page.getByRole('list', { name: 'Playwright test files' }).evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     await page.getByRole('link', { name: 'Coordination', exact: true }).click();
     const panel = page.getByRole('region', { name: 'Active leases' });

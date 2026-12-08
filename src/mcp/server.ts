@@ -1,3 +1,4 @@
+import { PlaywrightFollowupInput } from '../qa/playwright-followup.js';
 import { JiraRestAdapter } from '../qa/jira/rest.js';
 import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -480,6 +481,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             qaError('unauthorized','Recovery requires explicit confirmation for these exact assertions and scenario.');
           }
           return runtime.recoverExecutionPass(identity,input,auth.pass_recovery_authorization.authorization_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_record_playwright_followup','Save local QA History metadata for Playwright automation authored in the app checkout after this QA attempt. This does not write, execute or verify any test file.',PlaywrightFollowupInput,async raw=>{
+          const input=PlaywrightFollowupInput.parse(raw),project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
+          if(!runtime)qaError('provider_unavailable','Playwright follow-up is not wired for this project.');
+          return runtime.recordPlaywrightFollowup(qaIdentity(project),input,session.id);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_report','Read a bounded project-scoped QA report page. This operation is read-only.',z.object({run_id:z.string().min(1).max(128),cursor:z.string().min(1).max(256).optional(),limit:z.number().int().min(1).max(25).optional()}).strict(),async a=>{
           const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);

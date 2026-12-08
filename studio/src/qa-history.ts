@@ -1,5 +1,6 @@
 import { DatePipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, signal } from '@angular/core';
+import type { PlaywrightFollowup } from '../../src/qa/playwright-followup';
 import { Button } from '@ui-sdk/angular/button';
 
 type Row = { run_id: string; execution_status: string; created_at: string; issue_keys: string[] };
@@ -16,6 +17,7 @@ type Detail = {
   attempts: {
     attempt_id: string; attempt_number: number; status: string; started_at: string; session_ref?: string;
     scenarios: { scenario_id: string; title: string; outcome: string }[];
+    playwright?: PlaywrightFollowup;
   }[];
 };
 
@@ -108,6 +110,19 @@ type Detail = {
                           <div><dt>{{scenario.title}}</dt><dd class="badge" [attr.data-status]="scenario.outcome">{{label(scenario.outcome)}}</dd></div>
                         }
                       </dl>
+                      <div class="automation">
+                        <h3>Playwright automation</h3>
+                        @if (attempt.playwright; as automation) {
+                          @if (automation.status === 'generated') {
+                            <p class="hint">{{verificationLabel(automation.verification)}} · Reported by the agent</p>
+                            <ul aria-label="Playwright test files">
+                              @for (file of automation.files; track file.path) {
+                                <li><code>{{file.path}}</code><small>{{label(file.change)}} · {{file.scenario_ids.length}} {{file.scenario_ids.length === 1 ? 'scenario' : 'scenarios'}}</small></li>
+                              }
+                            </ul>
+                          } @else { <p class="hint">Skipped · {{skipLabel(automation.reason)}}</p> }
+                        } @else { <p class="hint">No Playwright follow-up recorded.</p> }
+                      </div>
                     </section>
                   }
                 } @else { <p role="status">Loading run details…</p> }
@@ -148,6 +163,9 @@ type Detail = {
     h2{font-size:14px;margin:0 0 6px;color:#f2f1e9}.attempt{border-top:1px solid #354b52;margin-top:12px;padding-top:12px}
     .attempt h2{display:flex;gap:8px;align-items:center}
     dl{margin:0}dl>div{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}dd{margin:0;text-align:right;flex-shrink:0}
+    .automation{margin-top:12px}.automation h3{font-size:13px;margin:0 0 4px;color:#f2f1e9}
+    .automation p{margin:0}.automation ul{margin:6px 0 0;padding-left:18px}
+    .automation li{padding:3px 0}.automation code{font-size:12px;overflow-wrap:anywhere}.automation small{margin-inline-start:8px}
     .pagination{align-items:center}
     @media(max-width:700px){input,select,button{min-height:42px}.links{grid-template-columns:1fr}.run{grid-template-columns:minmax(0,1fr) auto}.run time{grid-column:1;grid-row:2}.run .badge{grid-column:2;grid-row:1}.open-label{grid-column:2;grid-row:2}}
   `],
@@ -188,6 +206,20 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
   label(status: string): string {
     const words = status.replaceAll('_', ' ');
     return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+
+  verificationLabel(status: Extract<PlaywrightFollowup, { status: 'generated' }>['verification']): string {
+    return { not_run: 'Written, not run', discovered: 'Discovery checked, not run', passed: 'Playwright passed', failed: 'Playwright failed' }[status];
+  }
+
+  skipLabel(reason: Extract<PlaywrightFollowup, { status: 'skipped' }>['reason']): string {
+    return {
+      no_passing_scenarios: 'No scenarios passed in this attempt.',
+      workspace_unavailable: 'The app checkout could not be verified or edited.',
+      playwright_not_installed: 'Playwright was not installed in the app package.',
+      unsafe_fixture: 'No safe test fixture was available.',
+      read_only_requested: 'This QA run was requested without code changes.',
+    }[reason];
   }
 
   search(event: Event, key: string, status: string): void {

@@ -1,3 +1,4 @@
+import type { PlaywrightFollowupInput } from './playwright-followup.js';
 import { GitHubQaReportPublisher, type GitHubPublicationArguments, type GitHubPublicationPreview } from './github-report-publisher.js';
 import { GitHubProjectsReader, GitHubProjectsReadError, githubProjectRequirementId } from './providers/github-projects.js';
 import type { GithubProjectRunSource } from './contracts/index.js';
@@ -908,6 +909,11 @@ export class QaProjectRuntime {
   async exportReport(projectInput: QaProjectIdentity, runId: string, overwrite = false) {
     try { return await this.#reports.export(this.#assertMcpProject(projectInput), runId, { overwrite }); }
     catch (error) { throw toQaReportMcpError(error); }
+  }
+
+  recordPlaywrightFollowup(projectInput: QaProjectIdentity, input: z.infer<typeof PlaywrightFollowupInput>, sessionId: string) {
+    try { return this.#store.qa.recordPlaywrightFollowup(this.#assertMcpProject(projectInput), input, sessionId); }
+    catch (error) { throw toQaMcpError(error); }
   }
 
   async publishGitHubReport(projectInput: QaProjectIdentity, request: z.infer<typeof GitHubPublicationArguments>,
