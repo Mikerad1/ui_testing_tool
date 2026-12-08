@@ -58,7 +58,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
         },
       }) });
     }
-    await writeFile(manifestPath, `version: 1\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth: { mode: none, token_env: UMB_TOKEN }\nmax_browser_contexts: 4\nprojects:\n  - ./alpha/umb.config.yaml\n  - ./beta/umb.config.yaml\n`);
+    await writeFile(manifestPath, `version: 1\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth: { mode: token, token_env: STUDIO_UI_JIRA_TOKEN }\nmax_browser_contexts: 4\nprojects:\n  - ./alpha/umb.config.yaml\n  - ./beta/umb.config.yaml\n`);
     stop = await serve(projects[0]!.config, projects[0]!.store, {} as any, {
       projects, instanceManifestPath: manifestPath, instanceProjectPaths: ['./alpha/umb.config.yaml', './beta/umb.config.yaml'],
       studioRoot, studioOperatorCode: operatorCode,
@@ -241,7 +241,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(JSON.stringify(qaResponse).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(qaResponse).includes('STUDIO_UI_JIRA_TOKEN'), true, 'the environment-variable name is an authored reference, not its resolved value');
 
-    const screenshots = process.env.UMB_STUDIO_SCREENSHOT_SCREEN === 'coordination' ? undefined : snapshots;
+    const screenshots = !process.env.UMB_STUDIO_SCREENSHOT_SCREEN ? snapshots : undefined;
     if (screenshots) {
       await mkdir(screenshots, { recursive: true });
       await page.setViewportSize({ width: 1760, height: 1120 });
@@ -289,15 +289,72 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     }
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByRole('link', { name: 'Shared instance', exact: true }).click();
-    const betaCheckbox = page.locator('.instance-panel .project input').nth(1);
+    const instance = page.getByRole('region', { name: 'Shared instance manifest settings' });
+    const loadedProjects = instance.locator('.project input');
+    await loadedProjects.nth(1).waitFor();
+    assert.equal(await loadedProjects.count(), 2);
+    const alphaCheckbox = loadedProjects.nth(0), betaCheckbox = loadedProjects.nth(1);
+    const instanceReview = instance.getByRole('button', { name: 'Review shared impact' });
+    const saveInstance = instance.getByRole('button', { name: 'Save reviewed manifest' });
+    const originalManifest = await readFile(manifestPath, 'utf8');
+    const instanceView = async () => page.evaluate(async () => (await fetch('/studio/api/instance-config')).json());
+    const beforeInstance = await instanceView();
+    assert.equal(await instance.getByLabel('Token environment-variable name').inputValue(), 'STUDIO_UI_JIRA_TOKEN');
+    assert.equal((await instance.innerHTML()).includes('test-secret-never-returned'), false);
+    assert.equal(JSON.stringify(beforeInstance).includes('test-secret-never-returned'), false);
+    const bind = instance.getByLabel('Loopback bind address');
+    await bind.fill('0.0.0.0');
+    await instanceReview.click();
+    const [nonLoopback] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/instance-config/apply')),
+      saveInstance.click(),
+    ]);
+    assert(!nonLoopback.ok(), 'the API rejects non-loopback listener settings');
+    assert.equal(await readFile(manifestPath, 'utf8'), originalManifest);
+    await bind.fill('127.0.0.1');
+    await alphaCheckbox.uncheck();
     await betaCheckbox.uncheck();
-    await page.getByRole('button', { name: 'Review shared impact' }).click();
-    await page.getByLabel(/I reviewed the project access changes/).check();
-    await page.getByRole('button', { name: 'Save reviewed manifest' }).click();
+    await instance.getByText('Keep at least one loaded project in the manifest.').waitFor();
+    assert.equal(await instanceReview.isEnabled(), false, 'the manifest must retain a loaded project');
+    await alphaCheckbox.check();
+    await instance.getByLabel('MCP authentication').selectOption('none');
+    const savedPort = port === 7318 ? 7319 : 7318;
+    await instance.getByLabel('Listener port').fill(String(savedPort));
+    await instanceReview.press('Enter');
+    await instance.getByRole('region', {name: 'Review restart-only changes'}).waitFor();
+    const authConfirm = instance.getByLabel(/I intend to save this manifest/);
+    const scopeConfirm = instance.getByLabel(/I reviewed the project access changes/);
+    assert.equal(await saveInstance.isEnabled(), false);
+    await scopeConfirm.check();
+    assert.equal(await saveInstance.isEnabled(), false, 'scope confirmation does not substitute for authentication confirmation');
+    await authConfirm.check();
+    const instanceShots = process.env.UMB_STUDIO_SCREENSHOT_SCREEN === 'instance' ? snapshots : undefined;
+    if (instanceShots) {
+      await mkdir(instanceShots, {recursive: true});
+      await page.setViewportSize({width: 1760, height: 1120});
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(instanceShots, 'shared-instance-desktop.png')});
+    }
+    for (const width of [900, 390]) {
+      await page.setViewportSize({width, height: 844});
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), `No horizontal page overflow at ${width}px`);
+    }
+    await saveInstance.click();
     await page.getByText('Shared settings were saved', { exact: false }).waitFor({ state: 'visible' });
-    const manifest = (await readFile(manifestPath, 'utf8'));
+    if (instanceShots) {
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(instanceShots, 'shared-instance-mobile.png')});
+    }
+    const manifest = await readFile(manifestPath, 'utf8');
     assert.match(manifest, /- \.\/alpha\/umb\.config\.yaml/);
     assert.doesNotMatch(manifest, /- \.\/beta\/umb\.config\.yaml/);
+    const afterInstance = await instanceView();
+    assert.deepEqual(afterInstance.listener_effective, beforeInstance.listener_effective);
+    assert.equal(afterInstance.manifest.server.port, savedPort);
+    assert.equal(afterInstance.active_sessions, beforeInstance.active_sessions);
+    assert.equal(afterInstance.active_browser_contexts, beforeInstance.active_browser_contexts);
+    assert.equal((await runTool(alpha, 'coordination_list')).data.active_leases[0].lease_id, replacement.data.lease_id);
+    assert.equal((await runTool(beta, 'coordination_list')).data.active_leases[0].lease_id, betaLease.lease_id, 'the excluded project stays active until restart');
     assert.equal(await page.evaluate(async () => (await fetch('/studio/api/session', { credentials: 'same-origin' })).status), 200, 'the current local Studio listener remains active; manifest edits do not reset sessions');
     assert.deepEqual(externalRequests, [], 'the forms only used local Studio APIs; no provider/model endpoint was contacted');
     await page.close();
