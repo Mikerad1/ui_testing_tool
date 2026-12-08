@@ -324,7 +324,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await instance.getByLabel('MCP authentication').selectOption('none');
     const savedPort = port === 7318 ? 7319 : 7318;
     await instance.getByLabel('Listener port').fill(String(savedPort));
-    await instanceReview.press('Enter');
+    await instanceReview.click();
     await instance.getByRole('region', {name: 'Review restart-only changes'}).waitFor();
     const authConfirm = instance.getByLabel(/I intend to save this manifest/);
     const scopeConfirm = instance.getByLabel(/I reviewed the project access changes/);

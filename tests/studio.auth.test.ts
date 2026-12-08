@@ -222,8 +222,8 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await consoleErrors.waitFor();
         await consoleErrors.uncheck();
         await page.getByRole('button',{name:'Review diff & impact'}).click();
-        await page.getByRole('region',{name:'Configuration diff and apply impact'}).waitFor();
-        await page.getByText('browser.diagnostics.console_errors',{exact:true}).waitFor();
+        const diff=page.getByRole('region',{name:'Configuration diff and apply impact'});
+        await diff.getByText('browser.diagnostics.console_errors',{exact:true}).waitFor();
         await page.getByRole('button',{name:'Apply reviewed changes'}).click();
         try { await page.getByText('Reviewed settings were saved. Live and next-run values are active; restart-only values remain pending.').waitFor({ timeout: 8000 }); }
         catch { throw new Error(`Runtime config apply did not complete: ${await page.locator('.runtime-panel').innerText()}`); }
