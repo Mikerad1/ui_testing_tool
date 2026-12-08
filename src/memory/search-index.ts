@@ -13,6 +13,28 @@ type Token={path:string;token:string;weight:number;value_id:number};
 const unicodeVersion=()=>JSON.stringify({unicode:process.versions.unicode??'unknown',icu:process.versions.icu??'unknown'});
 export const SEARCH_NORMALIZER_VERSION=unicodeVersion();
 
+export const SEARCH_QUERY_LIMITS = { codePoints: 200, bytes: 512, tokens: 32 } as const;
+
+export function exceedsSearchQueryTextLimit(value: string): boolean {
+  return Buffer.byteLength(value, 'utf8') > SEARCH_QUERY_LIMITS.bytes || [...value].length > SEARCH_QUERY_LIMITS.codePoints;
+}
+
+/** Build a prose query from document text, not from user-supplied search syntax. */
+export function buildBoundedProseQuery(text: string): string {
+  let accepted = 0;
+  let query = '';
+  for (const term of new Set(tokensOf(text))) {
+    const candidate = query ? `${query} ${term}` : term;
+    const normalized = normalizeSearchText(candidate);
+    const tokens = normalized.match(TOKEN_PATTERN) ?? [];
+    if (exceedsSearchQueryTextLimit(candidate) || exceedsSearchQueryTextLimit(normalized) ||
+        tokens.length > SEARCH_QUERY_LIMITS.tokens) continue;
+    query = candidate;
+    if (++accepted >= SEARCH_QUERY_LIMITS.tokens) break;
+  }
+  return query;
+}
+
 export function normalizeSearchText(value:string):string{return value.normalize('NFKC').toLowerCase();}
 function tokensOf(value:string):string[]{return normalizeSearchText(value).match(TOKEN_PATTERN)??[];}
 function isString(value:unknown):value is string{return typeof value==='string'&&value.length>0;}

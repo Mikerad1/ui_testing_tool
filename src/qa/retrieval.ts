@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { buildBoundedProseQuery } from '../memory/search-index.js';
 import {
   ContextPackSchema,
   QaProjectIdentitySchema,
@@ -196,7 +197,8 @@ export class LocalUmbKnowledgeRetrievalAdapter implements RetrievalPort {
     };
 
     for (const requirement of requirements) {
-      for (const query of requirementQueries(requirement)) {
+      const queries = requirementQueries(requirement);
+      for (const query of queries) {
         const page = this.reader.searchPage(query, {
           mode: 'prose',
           page_size: this.options.search_page_size,
@@ -207,7 +209,7 @@ export class LocalUmbKnowledgeRetrievalAdapter implements RetrievalPort {
         }
       }
 
-      const goal = requirementQueries(requirement)[0];
+      const goal = queries[0];
       if (goal) {
         const workflows = this.reader.recallWorkflowCandidates({
           goal,
@@ -287,8 +289,7 @@ function requirementQueries(requirement: Requirement): string[] {
   const parts = [requirement.title, requirement.description, ...requirement.acceptance_criteria.slice(0, 3)];
   const queries: string[] = [];
   for (const part of parts) {
-    const tokens = [...new Set(part.match(/[\p{L}\p{N}_-]+/gu) ?? [])].slice(0, 32);
-    const query = tokens.join(' ').slice(0, 200).trim();
+    const query = buildBoundedProseQuery(part);
     if (query && !queries.includes(query)) queries.push(query);
   }
   return queries;
