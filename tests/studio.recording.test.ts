@@ -61,18 +61,42 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     failCreation=true;
     assert.equal((await postBrowser('start')).status,409,'construction failure releases the sole recording-browser slot');
 
+    await studioPage.getByRole('link',{name:'Screen discovery',exact:true}).click();
+    const discovery=studioPage.locator('umb-screen-discovery');
     const homeRequested=holdNextHome();
-    const startClick=recorder.getByRole('button',{name:'Open recording browser'}).click();
+    const startClick=studioPage.getByRole('button',{name:'Open project browser',exact:true}).click();
     await Promise.race([homeRequested,startClick.then(()=>homeRequested)]);
     const concurrentStart=postBrowser('start');
     pendingHome.send?.();pendingHome.send=undefined;
     await startClick;
-    await recorder.getByText(/Dedicated recording browser opened/).waitFor();
+    await studioPage.getByText(/Project browser is open for your Studio work/).waitFor();
     assert.equal((await concurrentStart).status,200,'repeated launches reuse the dedicated browser');
     assert.equal(browsers.length,1,'concurrent launches created only one controller');
     let view=await(await fetch(`${api}/flow-recording`,{headers:{cookie}})).json() as any;
     assert.equal(view.browser_sessions.length,1,'no MCP client is needed');
     const studioRecorderBrowser=browsers[0];assert(studioRecorderBrowser);assert.equal(new URL(studioRecorderBrowser.page.url()).pathname,'/home');
+    const discoveryView=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
+    assert.equal(discoveryView.browser_sessions[0]?.browser_session_id,view.browser_sessions[0]?.browser_session_id,'Discovery and Recording offer the same authorized tab');
+    assert.equal(discoveryView.browser_sessions[0]?.operator_owned,true);
+    const otherLogin=await fetch(`${api}/session`,{method:'POST',headers:{origin:studioOrigin,'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})});
+    const unrelatedCookie=(otherLogin.headers.get('set-cookie')??'').split(';')[0]!;
+    assert.equal((await fetch(`${api}/project`,{method:'POST',headers:{...writeHeaders,cookie:unrelatedCookie},body:JSON.stringify({project_id:'record-fixture'})})).status,200);
+    const otherView=await(await fetch(`${api}/discovery`,{headers:{cookie:unrelatedCookie}})).json() as any;
+    assert.equal(otherView.browser_sessions.length,0,'a second Studio session cannot see the operator’s browser');
+    await discovery.getByRole('button',{name:'Start discovery'}).click();
+    await studioRecorderBrowser.page.getByRole('link',{name:'New invoice'}).click();
+    await studioRecorderBrowser.page.waitForURL('**/invoice/new');
+    const [scan]=await Promise.all([
+      studioPage.waitForResponse(response=>response.url()===`${api}/discovery/scan`),
+      discovery.getByRole('button',{name:'Scan current screen'}).click(),
+    ]);
+    assert.equal(scan.status(),200);
+    const observed=await scan.json() as any;
+    assert.ok(observed.screens.some((screen:any)=>screen.route==='/invoice/:segment' && screen.controls.some((control:any)=>control.label==='Review invoice')),JSON.stringify(observed));
+    await studioRecorderBrowser.navigate(`${origin}/home`,'domcontentloaded',30000);
+    await studioPage.getByRole('link',{name:'Recording',exact:true}).click();
+    assert.equal(browsers.length,1,'navigating between Studio screens did not create another browser');
+
     await recorder.getByLabel('Flow name').fill('Studio-only recording');
     await recorder.getByRole('heading',{name:'Capture setup'}).waitFor();
     await recorder.getByText('Eligible tab',{exact:true}).waitFor();
@@ -96,6 +120,9 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     assert.equal(closed.status,'ended','closing while paused makes the captured steps reviewable');
     assert(!JSON.stringify(closed).includes('STUDIO_ONLY_SECRET_SENTINEL'),'typed text stays private in the independent browser too');
     assert.equal(studioRecorderBrowser.browser.isConnected(),false);
+    const afterClosing=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
+    assert.equal(afterClosing.status,'ended');
+    assert.ok(afterClosing.screens.some((screen:any)=>screen.route==='/invoice/:segment'),'closing preserves Discovery observations for review');
     const beforeDiscard=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;
     const refreshView=await studioPage.evaluate(()=>fetch('/studio/api/flow-recording').then(r=>r.json()));
     // Polling is paused while reviewing; keep the UI and final browser state in sync.

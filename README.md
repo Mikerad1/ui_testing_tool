@@ -354,6 +354,8 @@ The root `npm run build` and `npm run typecheck` remain Node/UMB-only for existi
 
 Use the Studio sidebar (or **Navigate** on smaller windows) to switch between Flows, Recording, Import / export, Screen discovery, Project knowledge, Runtime config, QA history, QA policy, and Coordination. Switching pages keeps unsaved edits in the open workspace. Select **Shared instance** for instance-wide settings when running in instance mode.
 
+Select **Open project browser** in the Studio app bar to launch or return to your browser for the selected project. Use it for **Screen discovery** or **Recording** without starting an agent test. It stays open when you switch Studio pages; switching projects or signing out closes it. Agents using MCP keep their own browser sessions.
+
 In **Flows**, select a workflow and choose **Delete workflow**. A draft-only workflow is removed from the draft. A published workflow stays available until you confirm **Publish with deletions**. Use **Undo deletion** to restore the published copy before publishing. Remove any surviving subflow references or Coordination workflow rules before deletion.
 
 

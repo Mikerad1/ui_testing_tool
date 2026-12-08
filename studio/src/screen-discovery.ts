@@ -8,7 +8,7 @@ import { StudioDraftApi, type StudioDraftSnapshot } from './draft-validation';
 type DiscoveryOption={id:string;label:string;value?:string;match_target?:{by:'test_id';value:string};locator:Record<string,string|boolean>;selected:boolean;disabled:boolean;locator_review_required?:boolean};
 type DiscoveryControl={id:string;label:string;type:string;role:string;locator:Record<string,string|boolean>;visible:boolean;enabled:boolean;locator_review_required?:boolean;options?:DiscoveryOption[];options_complete?:boolean;note?:string};
 type DiscoveryScreen={id:string;name:string;route:string;controls:DiscoveryControl[];partial:boolean;skipped:number;unsupported?:number;revision:number};
-type DiscoverySession={browser_session_id:string;label:string};
+type DiscoverySession={browser_session_id:string;label:string;operator_owned?:boolean};
 type DiscoveryView={project_id:string|null;status:'idle'|'active'|'paused'|'ended';browser_sessions:DiscoverySession[];screens:DiscoveryScreen[];headless:boolean;notice:string;current_browser_session_id?:string;current_tab_id?:string;current_screen_id?:string;current_revision?:number};
 export type CurrentChoiceInventory={browserSessionId:string;tabId:string;revision:number;screen:DiscoveryScreen};
 type ControlReview={include:boolean;label:string;locator:string;link:string;options:Record<string,boolean>};
@@ -24,10 +24,10 @@ type ScreenReview={include:boolean;id:string;name:string;route:string;link:strin
         <span class="session-state" [class.live]="view()?.status==='active'">{{statusLabel()}}</span>
       </header>
       <div class="discovery-controls">
-        <label class="session-picker">Agent browser
-          <select aria-label="Agent browser session" [value]="browserSessionId()" (change)="browserSessionId.set(value($event))" [disabled]="busy() || view()?.status==='active'">
+        <label class="session-picker">Browser tab
+          <select aria-label="Discovery browser tab" [value]="browserSessionId()" (change)="browserSessionId.set(value($event))" [disabled]="busy() || view()?.status==='active'">
             <option value="">Choose an eligible browser tab</option>
-            @for(item of view()?.browser_sessions ?? [];track item.browser_session_id){<option [value]="item.browser_session_id">{{item.label}}</option>}
+            @for(item of view()?.browser_sessions ?? [];track item.browser_session_id){<option [value]="item.browser_session_id" [selected]="item.browser_session_id === browserSessionId()">{{item.label}}</option>}
           </select>
         </label>
         <div class="discovery-actions">
@@ -43,7 +43,7 @@ type ScreenReview={include:boolean;id:string;name:string;route:string;link:strin
       @if(view()?.notice){<p class="discovery-notice" role="status">{{view()?.notice}}</p>}
       @if(error()){<p class="discovery-error" role="alert">{{error()}}</p>}
       @if(success()){<p class="discovery-success" role="status">{{success()}}</p>}
-      @if(!view()?.browser_sessions?.length && (view()?.status==='idle'||view()?.status==='ended')){<div class="discovery-empty"><b>No eligible browser tab yet.</b><span>Start an MCP browser session for this project, choose the project, and navigate to an allowed test origin. Then refresh this list. Browser sessions are isolated by project.</span></div>}
+      @if(!view()?.browser_sessions?.length && (view()?.status==='idle'||view()?.status==='ended')){<div class="discovery-empty"><b>No eligible browser tab yet.</b><span>Use Open project browser in the app bar, then open the screen you want to discover. If it is already open, refresh this list and check that the tab is on an allowed project address.</span></div>}
       @if(view()?.screens?.length){
         <div class="discovery-screens">
           <nav class="scan-rail" aria-label="Observed screens">
@@ -115,7 +115,7 @@ export class ScreenDiscoveryComponent implements OnInit,OnDestroy {
   value(event:Event):string{return(event.target as HTMLInputElement|HTMLSelectElement).value;}
   checked(event:Event):boolean{return(event.target as HTMLInputElement).checked;}
   statusLabel():string{return({active:'Recording observations',paused:'Paused',ended:'Review only',idle:'Ready'})[this.view()?.status??'idle'];}
-  async refresh(silent=false):Promise<void>{if(this.busy()&&!silent)return;try{const response=await fetch('/studio/api/discovery',{credentials:'same-origin',headers:{Accept:'application/json'}});const data=await response.json() as DiscoveryView&{message?:string};if(!response.ok)throw new Error(data.message??'Could not read browser discovery status.');this.view.set(data);if(data.current_browser_session_id)this.browserSessionId.set(data.current_browser_session_id);else if(!this.browserSessionId()&&data.browser_sessions[0])this.browserSessionId.set(data.browser_sessions[0].browser_session_id);this.error.set('');this.ensureReviews(data);this.emitCurrentChoices(data);}catch(error){this.currentChoices.emit(null);if(!silent)this.error.set(error instanceof Error?error.message:'Discovery is unavailable.');}}
+  async refresh(silent=false, preferOperator=false):Promise<void>{if(this.busy()&&!silent)return;try{const response=await fetch('/studio/api/discovery',{credentials:'same-origin',headers:{Accept:'application/json'}});const data=await response.json() as DiscoveryView&{message?:string};if(!response.ok)throw new Error(data.message??'Could not read browser discovery status.');this.view.set(data);if(data.current_browser_session_id)this.browserSessionId.set(data.current_browser_session_id);else if((preferOperator&&data.status!=='paused')||!data.browser_sessions.some(item=>item.browser_session_id===this.browserSessionId()))this.browserSessionId.set((data.browser_sessions.find(item=>item.operator_owned)??data.browser_sessions[0])?.browser_session_id??'');this.error.set('');this.ensureReviews(data);this.emitCurrentChoices(data);}catch(error){this.currentChoices.emit(null);if(!silent)this.error.set(error instanceof Error?error.message:'Discovery is unavailable.');}}
   private emitCurrentChoices(data:DiscoveryView):void{const screen=data.current_screen_id?data.screens.find(item=>item.id===data.current_screen_id):undefined;if(data.status!=='active'||!data.current_browser_session_id||data.current_browser_session_id!==this.browserSessionId()||!data.current_tab_id||!screen||screen.revision!==data.current_revision){this.currentChoices.emit(null);return;}this.currentChoices.emit({browserSessionId:data.current_browser_session_id,tabId:data.current_tab_id,revision:data.current_revision!,screen});}
   private ensureReviews(view:DiscoveryView):void{const current=this.reviews(),next={...current},known=this.existingScreens();for(const screen of view.screens){if(next[screen.id])continue;const matched=known.find(item=>item.doc.id===screen.id);const controls:Record<string,ControlReview>={};for(const control of screen.controls)controls[control.id]={include:control.locator_review_required!==true,label:control.label,locator:JSON.stringify(control.locator,null,2),link:'',options:Object.fromEntries((control.options??[]).map(option=>[option.id,option.locator_review_required!==true]))};next[screen.id]={include:true,id:screen.id,name:matched?.doc.name??screen.name,route:matched?.doc.route??screen.route,link:matched?.doc.id??'',controls};}this.reviews.set(next);}
   existingScreens():Array<{path:string;doc:any}>{return readKnowledgeRecords(this.snapshot?.files??[]).filter(row=>row.doc.kind==='screen');}

@@ -52,6 +52,7 @@ const pageGroups = [
           <p>{{projectName}} <span>·</span> {{pageDetails().description}}</p>
         </div>
         <div class="head-actions">
+          <button uiButton class="quiet-button" type="button" (click)="openProjectBrowser()" [disabled]="browserOpening()">{{browserOpening() ? 'Opening browser…' : 'Open project browser'}}</button>
           @if (page() === 'flows') {
           <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
           <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
@@ -86,7 +87,9 @@ const pageGroups = [
           </div>
         }
       </ng-template>
-      <div class="workbench-messages" [hidden]="!error() && !notice()">
+      <div class="workbench-messages" [hidden]="!error() && !notice() && !browserError() && !browserNotice()">
+        @if (browserError()) { <div class="banner error-banner" role="alert">{{browserError()}}</div> }
+        @if (browserNotice()) { <div class="banner notice-banner" role="status">{{browserNotice()}}</div> }
         @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
         @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
       </div>
@@ -435,6 +438,11 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly deleteTarget = signal<{ path: string; id: string; name: string; saved: boolean; published: boolean; hasEdits: boolean; callers: string[] } | null>(null);
   readonly dirty = signal(false);
   readonly busy = signal(false);
+  readonly browserOpening = signal(false);
+  readonly browserError = signal('');
+  readonly browserNotice = signal('');
+  private readonly discoverPanel = viewChild(ScreenDiscoveryComponent);
+  private readonly recordPanel = viewChild(FlowRecordingComponent);
   readonly error = signal('');
   readonly notice = signal('');
   readonly inputNameDraft = signal('');
@@ -481,10 +489,29 @@ export class WorkflowStudioComponent implements OnChanges {
   }
   visiblePages() { return pages.filter(item => item.id !== 'instance' || this.instanceMode); }
   pageDetails() { return pages.find(item => item.id === this.page()) ?? pages[0]; }
+  async openProjectBrowser(): Promise<void> {
+    if (!this.projectId || this.browserOpening()) return;
+    const projectId = this.projectId;
+    this.browserOpening.set(true); this.browserError.set(''); this.browserNotice.set('');
+    try {
+      const response = await fetch('/studio/api/browser-session/start', {
+        method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},
+        body:JSON.stringify({project_id:projectId}),
+      });
+      const result = await response.json() as {project_id?:string;open?:boolean;message?:string};
+      if (!response.ok || result.project_id !== projectId || !result.open) throw new Error(result.message ?? 'Could not open the project browser.');
+      if (this.projectId !== projectId) return;
+      this.browserNotice.set('Project browser is open for your Studio work. Agent MCP sessions stay separate.');
+      await Promise.all([this.discoverPanel()?.refresh(false,true),this.recordPanel()?.refresh(false,true)]);
+    } catch (error) {
+      if (this.projectId === projectId) this.browserError.set(error instanceof Error ? error.message : 'Could not open the project browser.');
+    } finally { this.browserOpening.set(false); }
+  }
   private openPage(page: StudioPage): void {
     this.pageMenu()?.nativeElement.removeAttribute('open');
     if (page !== this.page()) {
       this.page.set(page);
+      if (page === 'discovery') void this.discoverPanel()?.refresh();
       window.history.pushState(null, '', `#${page}`);
     }
     this.focusPageHeading();
