@@ -124,24 +124,48 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.getByLabel('Issue key or run ID').fill('QA-101');
         await page.getByRole('button',{name:'Search',exact:true}).click();
         await page.getByText('No matching QA runs.',{exact:false}).waitFor();
-        await page.route('**/qa/history?*',route=>route.fulfill({json:{project_id:'one',runs:[{
-          run_id:'fixture-run',issue_keys:['QA-101','QA-102'],created_at:'2026-12-07T10:12:00Z',execution_status:'partial',
-        }],has_more:false}}));
+        await page.route('**/qa/history?*',route=>{
+          const next=new URL(route.request().url()).searchParams.get('offset')==='25';
+          return route.fulfill({json:{project_id:'one',runs:[{
+            run_id:next?'fixture-run-page-two':'fixture-run',issue_keys:next?['QA-103']:['QA-101','QA-102'],
+            created_at:'2026-12-07T10:12:00Z',execution_status:'partial',
+          }],has_more:!next}});
+        });
         await page.route('**/qa/history/run?*',route=>route.fulfill({json:{
           project_id:'one',run_id:'fixture-run',jira_status_available:true,stories:[{key:'QA-101'},{key:'QA-102'}],
           pull_requests:[{label:'web #39',url:'https://github.com/example/web/pull/39',status:'merged'}],
           xray:[{status:'created',updated_at:'2026-12-07T10:12:00Z',tests:[{key:'QA-103',scenario_id:'sc-1'}]}],
           attempts:[{attempt_id:'one',attempt_number:1,status:'partial',started_at:'2026-12-07T10:14:00Z',session_ref:'1a4a80c8f42b',
-            scenarios:[{scenario_id:'sc-1',title:'Create an invoice from checkout',outcome:'passed'}]}],
+            scenarios:[{scenario_id:'sc-1',title:'Create an invoice from checkout',outcome:'passed'}],playwright:{status:'generated',verification:'discovered',files:[{path:'tests/e2e/invoice.spec.ts',change:'added',scenario_ids:['sc-1']}]}}],
         }}));
-        await page.route('**/qa/history/jira-status',route=>route.fulfill({json:{
-          project_id:'one',run_id:'fixture-run',statuses:[{key:'QA-101',status:'In Review'}],has_more:false,
-        }}));
+        let jiraStatusRequests=0;
+        await page.route('**/qa/history/jira-status',route=>{
+          jiraStatusRequests+=1;
+          return route.fulfill({json:{project_id:'one',run_id:'fixture-run',statuses:[{key:'QA-101',status:'In Review'}],has_more:false}});
+        });
         await page.getByRole('button',{name:'Refresh',exact:true}).click();
+        const pageControls=page.getByRole('navigation',{name:'QA history pages'});
+        await pageControls.getByRole('button',{name:'Next',exact:true}).click();
+        await page.getByText('QA-103',{exact:true}).waitFor();
+        assert.equal(await pageControls.getByRole('button',{name:'Next',exact:true}).isDisabled(),true);
+        await pageControls.getByRole('button',{name:'Previous',exact:true}).click();
         await page.getByText('QA-101, QA-102',{exact:true}).click();
         await page.getByText('Create an invoice from checkout',{exact:true}).waitFor();
+        assert.equal(jiraStatusRequests,0,'opening a saved run does not fetch live Jira status');
         await page.getByRole('button',{name:'Check Jira statuses',exact:true}).click();
         await page.getByText('In Review',{exact:true}).waitFor();
+        const runDetail=page.getByRole('region',{name:'QA-101, QA-102'});
+        await runDetail.getByText('tests/e2e/invoice.spec.ts',{exact:true}).waitFor();
+        await runDetail.getByText('Discovery checked, not run',{exact:true}).waitFor();
+        await runDetail.getByText('Passed',{exact:true}).waitFor();
+        if(screenshots){
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'qa-history-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'QA history stays within the narrow viewport');
+        assert.equal(await runDetail.isVisible(),true);
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'qa-history-narrow.png'),fullPage:true});
         await page.setViewportSize({width:390,height:844});
         const menu=page.locator('.page-menu');
         await menu.locator('summary').press('Enter');
