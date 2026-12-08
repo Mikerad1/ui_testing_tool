@@ -381,7 +381,7 @@ const pageGroups = [
         <umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration>
       </section>
       @if (page() === 'qa-history') {
-        <section class="studio-page feature-page" aria-labelledby="studio-page-title">
+        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
           <umb-qa-history [projectId]="projectId"></umb-qa-history>
         </section>
       }
