@@ -21,6 +21,7 @@ import type { LearningWriter } from '../memory/learning-writer.js';
 import { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
+import { isDeferredKnowledgeLoad, retryDeferredKnowledge } from '../knowledge/recovery.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
@@ -94,7 +95,7 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
@@ -180,7 +181,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const maxBrowserContexts=options.maxBrowserContexts??8;
   if(!Number.isInteger(maxBrowserContexts)||maxBrowserContexts<1||maxBrowserContexts>64)throw Error('maxBrowserContexts must be an integer from 1 to 64');
   let activeBrowserContexts=0;
-  function recordingBrowserFor(auth:StudioAuthSession,id:string|undefined){
+  function studioBrowserFor(auth:StudioAuthSession,id:string|undefined){
     if(id===undefined)return;
     const dedicated=auth.recordingBrowser;
     return dedicated?.id===id?dedicated:sessions.get(id);
@@ -188,6 +189,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   async function closeStudioRecordingBrowser(auth:StudioAuthSession,reason='The dedicated recording browser was closed. Captured steps are ready for review.'){
     const browser=auth.recordingBrowser;if(!browser)return;
     auth.recordingBrowser=undefined;browser.closed=true;
+    const discovery=studioDiscoveryCaptures.get(auth);
+    if(discovery?.mcpSessionId===browser.id){
+      discovery.status='ended';discovery.mcpSessionId=undefined;discovery.tabId=undefined;
+      discovery.notice='The project browser was closed. Review and save your observed screens before starting again.';
+    }
     try{
       const recording=studioFlowRecordings.get(auth);
       if(recording?.browserSessionId===browser.id){
@@ -637,6 +643,30 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     return session;
   }
 
+  const knowledgeStatus = new Map<string, 'loaded' | 'deferred' | 'invalid'>();
+  const restartingHelpers = new Set<string>();
+  for(const project of projects){
+    if(options.deferredKnowledge && project.config.memory.persistent_learning_writes){
+      const id=project.config.project.id;
+      knowledgeStatus.set(id,options.deferredKnowledge.has(id)?'deferred':'loaded');
+    }
+  }
+  const startDeferredRecovery = () => projects.filter(project => options.deferredKnowledge?.has(project.config.project.id) && project.learningWriter).map(project => {
+    const id = project.config.project.id;
+    let recovered = false;
+    const stopRecovery = retryDeferredKnowledge(async () => {
+      if (closing || !project.config.memory.persistent_learning_writes) return;
+      const manager = studioDraftManagers.get(id);
+      const reload = async () => {
+        if (closing || !project.config.memory.persistent_learning_writes) return;
+        await reconcile(project.knowledgeRoot, project.store, project.learningWriter!);
+        recovered = true; knowledgeStatus.set(id,'loaded');
+      };
+      if (manager) await manager.runExclusive(reload); else await reload();
+    }, () => { if (recovered) console.error(`Knowledge recovered for project ${id}; persistent learning writes are available.`); },
+    () => { knowledgeStatus.set(id,'invalid'); console.error(`Knowledge retry stopped for project ${id}; validate the project YAML before reloading. The last valid graph remains active.`); });
+    return stopRecovery;
+  });
   if (options.stdio) {
     const session = createSession();
     session.id = randomUUID();
@@ -644,11 +674,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     const transport = new StdioServerTransport();
     session.transport = transport;
     await session.server.connect(transport);
+    const recoveryStops = startDeferredRecovery();
     let stopped = false;
     return async () => {
       if (stopped) return;
       stopped = true;
       closing = true;
+      await Promise.all(recoveryStops.map(stop => stop()));
       await transport.close();
       if (activeToolCalls > 0) await new Promise<void>(resolve => { toolDrain = resolve; });
       for (;;) { const queued = browserQueue; await queued; if (queued === browserQueue) break; }
@@ -720,7 +752,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           let recording=studioFlowRecordings.get(auth);
           if(recording&&recording.projectId!==projectId){studioFlowRecordings.delete(auth);recording=undefined;}
           if(recording?.status==='active'){
-            const active=recordingBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
+            const active=studioBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
             let stopReason='';
             if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId)stopReason='The browser session ended. Captured steps are still available for review.';
             else if(controller.activeId!==recording.tabId)stopReason='The active browser tab changed. Recording stopped to keep steps tied to the original tab.';
@@ -743,7 +775,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           }
           const activeTabs=new Map(eligible.map(item=>[item.mcpSessionId,item.tabId]));for(const[key,item]of candidateMap)if(activeTabs.get(item.mcpSessionId)!==item.tabId)candidateMap.delete(key);
           const sharedCandidates=studioDiscoveryCandidates.get(auth)??new Map<string,StudioDiscoveryCandidate>();
-          const browserSessions=eligible.map((item,index)=>{let key=[...sharedCandidates].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0]??[...candidateMap].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key)key=randomBytes(18).toString('base64url');candidateMap.set(key,item);return{browser_session_id:key,label:item.mcpSessionId===dedicated?.id?`Studio recording browser · active tab ${item.tabId}`:`Visible agent browser ${index+1} · active tab ${item.tabId}`};});
+          const browserSessions=eligible.map((item,index)=>{let key=[...sharedCandidates].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0]??[...candidateMap].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key)key=randomBytes(18).toString('base64url');candidateMap.set(key,item);return{browser_session_id:key,operator_owned:item.mcpSessionId===dedicated?.id,label:item.mcpSessionId===dedicated?.id?`Studio recording browser · active tab ${item.tabId}`:`Visible agent browser ${index+1} · active tab ${item.tabId}`};});
           return{project_id:projectId,supported:(project.config.browser.engine??'chromium')==='chromium',headless:project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests,recording_browser_available:Boolean(dedicated&&!dedicated.sessionBrowser.page.isClosed()),browser_sessions:browserSessions,status:recording?.status??'idle',flow_id:recording?.flowId,flow_name:recording?.flowName,start_screen:recording?.startScreen,start_route:recording?.startRoute,steps:recording?.steps??[],overflow:recording?.overflow??false,notice:recording?.notice??((project.config.browser.engine??'chromium')!=='chromium'?'Guided recording currently requires Chromium.':'')};
         };
         const discoveryView=async(auth:StudioAuthSession)=>{
@@ -752,7 +784,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           let capture=studioDiscoveryCaptures.get(auth);
           if(capture&&capture.projectId!==projectId){studioDiscoveryCaptures.delete(auth);capture=undefined;}
           if(capture?.mcpSessionId){
-            const active=sessions.get(capture.mcpSessionId),controller=active?.sessionBrowser;
+            const active=studioBrowserFor(auth,capture.mcpSessionId),controller=active?.sessionBrowser;
             if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==projectId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser session ended. Start a new discovery session to continue.';}
             else if(controller.activeId!==capture.tabId){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The active browser tab changed. Attach again to the tab you want to document.';}
             else if(!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The browser moved outside this project’s allowed origins. Discovery detached without capturing the page.';}
@@ -760,7 +792,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               capture.currentScreenId=undefined;
               try{
                 const scanTab=controller.activeId,scanUrl=controller.page.url(),scanRevision=controller.revision,found=await controller.discoverySnapshot(),screen=buildDiscoveredScreen({url:found.url,revision:found.revision,elements:found.elements,choices:found.choices as RawChoiceGroup[],truncated:found.truncated,unsupported:found.unsupported});
-                if(found.tab_id!==scanTab||found.revision!==scanRevision||controller.activeId!==scanTab||controller.page.url()!==scanUrl||controller.revision!==scanRevision||!allowedDiscoveryPage(project,controller))throw Error('stale_discovery_observation');
+                if(active.closed||capture.mcpSessionId!==active.id||found.tab_id!==scanTab||found.revision!==scanRevision||controller.activeId!==scanTab||controller.page.url()!==scanUrl||controller.revision!==scanRevision||!allowedDiscoveryPage(project,controller))throw Error('stale_discovery_observation');
                 const prior=capture.screens.get(screen.id);
                 if(prior){const controls=new Map(prior.controls.map(item=>[item.id,item]));for(const item of screen.controls)controls.set(item.id,item);screen.controls=[...controls.values()].sort((a,b)=>a.label.localeCompare(b.label)||a.id.localeCompare(b.id));screen.partial=prior.partial||screen.partial;screen.skipped=Math.max(prior.skipped,screen.skipped);screen.unsupported=Math.max(prior.unsupported,screen.unsupported);screen.name=prior.name;}
                 capture.screens.set(screen.id,screen);capture.currentScreenId=screen.id;capture.lastRevision=controller.revision;capture.notice=undefined;
@@ -769,13 +801,15 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           }
           const byKey=studioDiscoveryCandidates.get(auth)??new Map<string,StudioDiscoveryCandidate>();studioDiscoveryCandidates.set(auth,byKey);
           const eligible:Array<{mcpSessionId:string;tabId:string}>=[];
-          for(const active of sessions.values()){
+          const dedicated=auth.recordingBrowser;
+          for(const active of [...(dedicated?[dedicated]:[]),...sessions.values()]){
             const controller=active.sessionBrowser;if(active.closed||!controller||active.selectedProject?.config.project.id!==projectId||!allowedDiscoveryPage(project,controller))continue;
             eligible.push({mcpSessionId:active.id,tabId:controller.activeId});
           }
           const activeIds=new Map(eligible.map(item=>[item.mcpSessionId,item.tabId]));for(const[key,item]of byKey)if(activeIds.get(item.mcpSessionId)!==item.tabId)byKey.delete(key);
-          const browserSessions=eligible.map((item,index)=>{let key=[...byKey].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key){key=randomBytes(18).toString('base64url');byKey.set(key,item);}return{browser_session_id:key,label:`Agent browser ${index+1} · active tab ${item.tabId}`};});
-          return{project_id:projectId,status:capture?.status??'idle',browser_sessions:browserSessions,screens:[...(capture?.screens.values()??[])].sort((a,b)=>a.route.localeCompare(b.route)),...(capture?.status==='active'&&capture.browserSessionId&&capture.tabId&&capture.currentScreenId?{current_browser_session_id:capture.browserSessionId,current_tab_id:capture.tabId,current_screen_id:capture.currentScreenId,current_revision:capture.lastRevision}:{}),headless:project.config.browser.headless===true,notice:capture?.notice??(browserSessions.length?'Only the currently active, project-authorized tab can be observed.':'No eligible browser tab is active for this project.')};
+          const recordingCandidates=studioFlowRecordingCandidates.get(auth);
+          const browserSessions=eligible.map((item,index)=>{let key=[...byKey].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0];if(!key)key=[...(recordingCandidates??[])].find(([,candidate])=>candidate.mcpSessionId===item.mcpSessionId&&candidate.tabId===item.tabId)?.[0]??randomBytes(18).toString('base64url');byKey.set(key,item);const operator_owned=item.mcpSessionId===dedicated?.id;return{browser_session_id:key,operator_owned,label:`${operator_owned?'Studio project browser':'Agent browser '+(index+1)} · active tab ${item.tabId}`};});
+          return{project_id:projectId,status:capture?.status??'idle',browser_sessions:browserSessions,screens:[...(capture?.screens.values()??[])].sort((a,b)=>a.route.localeCompare(b.route)),...(capture?.status==='active'&&capture.browserSessionId&&capture.tabId&&capture.currentScreenId?{current_browser_session_id:capture.browserSessionId,current_tab_id:capture.tabId,current_screen_id:capture.currentScreenId,current_revision:capture.lastRevision}:{}),headless:!dedicated&&project.config.browser.headless===true,notice:capture?.notice??(browserSessions.length?'Only the currently active, project-authorized tab can be observed.':'No eligible browser tab is active for this project.')};
         };
         if(isStudioApi){
           if(req.method==='GET'&&requestPath==='/studio/api/session'){
@@ -828,7 +862,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             let capture=studioDiscoveryCaptures.get(auth);
             if(action==='start'){
-              const candidate=studioDiscoveryCandidates.get(auth)?.get(body.browser_session_id),active=candidate?sessions.get(candidate.mcpSessionId):undefined,controller=active?.sessionBrowser;
+              const candidate=studioDiscoveryCandidates.get(auth)?.get(body.browser_session_id),active=studioBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
               if(!candidate||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||!allowedDiscoveryPage(project,controller)){studioJson(res,409,{error:'browser_session_unavailable',message:'That exact browser tab is no longer active on an allowed project origin. Refresh the list and choose an eligible tab.'});return;}
               const mcpSessionId=candidate.mcpSessionId;
               capture={projectId:auth.selectedProjectId,status:'active',mcpSessionId,tabId:controller.activeId,browserSessionId:body.browser_session_id,lastRevision:-1,screens:new Map()};studioDiscoveryCaptures.set(auth,capture);
@@ -836,23 +870,24 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(!capture||capture.projectId!==auth.selectedProjectId){studioJson(res,409,{error:'discovery_not_started',message:'Start discovery on an eligible active browser session first.'});return;}
               if(action==='pause')capture.status='paused';
               else if(action==='resume'){
-                const active=capture.mcpSessionId?sessions.get(capture.mcpSessionId):undefined,controller=active?.sessionBrowser;
+                const active=studioBrowserFor(auth,capture.mcpSessionId),controller=active?.sessionBrowser;
                 if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The original browser tab is no longer available. Choose an eligible browser session and start a new discovery session.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
                 capture.status='active';capture.lastRevision=-1;capture.currentScreenId=undefined;capture.notice=undefined;
               }else if(action==='end'){
                 capture.status='ended';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='Discovery ended. These observations exist only in this Studio session until you save a reviewed draft.';
               }else if(action==='scan'){
-                const active=capture.mcpSessionId?sessions.get(capture.mcpSessionId):undefined,controller=active?.sessionBrowser;
+                const active=studioBrowserFor(auth,capture.mcpSessionId),controller=active?.sessionBrowser;
                 if(capture.status!=='active'||!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==capture.tabId||!allowedDiscoveryPage(project,controller)){capture.status='paused';capture.mcpSessionId=undefined;capture.tabId=undefined;capture.notice='The attached browser tab changed or left the project’s allowed origins. Start a new discovery session.';studioJson(res,409,{error:'browser_session_unavailable',message:capture.notice});return;}
                 capture.lastRevision=-1;
               }
             }
             try{studioJson(res,200,await discoveryView(auth));}catch{studioJson(res,500,{error:'discovery_unavailable',message:'Studio could not read the authorized browser session.'});}return;
           }
-          if(req.method==='POST'&&requestPath.startsWith('/studio/api/flow-recording/browser-session/')){
+          if(req.method==='POST'&&(requestPath.startsWith('/studio/api/browser-session/')||requestPath.startsWith('/studio/api/flow-recording/browser-session/'))){
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
-            const action=requestPath.slice('/studio/api/flow-recording/browser-session/'.length);
+            const sharedRoute=requestPath.startsWith('/studio/api/browser-session/');
+            const action=requestPath.slice((sharedRoute?'/studio/api/browser-session/':'/studio/api/flow-recording/browser-session/').length);
             if(action!=='start'&&action!=='close'){studioJson(res,404,{error:'not_found'});return;}
             let body:any;try{body=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
             if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>key!=='project_id')||typeof body.project_id!=='string'){studioJson(res,400,{error:'invalid_request'});return;}
@@ -864,9 +899,9 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               const project=projectById.get(body.project_id);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
               if(action==='close')await closeStudioRecordingBrowser(auth);
               else{
-                if((project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'chromium_required',message:'Recording requires a Chromium project. Set browser.engine to chromium and restart UMB.'});return;}
+                if(!sharedRoute&&(project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'chromium_required',message:'Recording requires a Chromium project. Set browser.engine to chromium and restart UMB.'});return;}
                 const existing=auth.recordingBrowser;
-                if(!existing||existing.selectedProject!==project||existing.sessionBrowser.page.isClosed()){
+                if(!existing||existing.selectedProject!==project||existing.sessionBrowser.page.isClosed()||!existing.sessionBrowser.browser.isConnected()){
                   if(existing)await closeStudioRecordingBrowser(auth);
                   if(!current()){stale();return;}
                   if(activeBrowserContexts>=maxBrowserContexts){studioJson(res,429,{error:'browser_capacity_exceeded',message:'All browser contexts are in use. Close an unused browser session and try again.'});return;}
@@ -874,7 +909,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                   let controller:BrowserController|undefined,owned=false;
                   try{
                     const created=project.createBrowser();
-                    if(created===sharedBrowser||[...sessions.values()].some(session=>session.sessionBrowser===created))throw Error('Recording requires an isolated browser.');
+                    if(created===sharedBrowser||[...sessions.values()].some(session=>session.sessionBrowser===created))throw Error('Studio requires an isolated project browser.');
                     controller=created;
                     await controller.start({headless:options.studioAllowHeadlessRecordingTests===true});
                     if(!current()){stale();return;}
@@ -888,13 +923,18 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                     }).catch(()=>{}));
                   }catch{
                     if(!current()){stale();return;}
-                    studioJson(res,409,{error:'recording_browser_unavailable',message:'Could not open the project in a visible Chromium window. Check that Chromium is installed, the app is running, and UMB is running on a computer with a desktop.'});return;
+                    studioJson(res,409,{error:'recording_browser_unavailable',message:'Could not open the project browser. Check that the project’s browser engine is installed, the app is running, and UMB has access to a desktop.'});return;
                   }finally{
                     if(!owned){await controller?.close().catch(()=>{});activeBrowserContexts--;}
                   }
                 }
               }
               if(!current()){stale();return;}
+              if(sharedRoute){
+                if(action==='start')await auth.recordingBrowser?.sessionBrowser.page.bringToFront().catch(()=>{});
+                if(!current()){stale();return;}
+                studioJson(res,200,{project_id:body.project_id,open:!!auth.recordingBrowser});return;
+              }
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable'});}
             });return;
           }
@@ -922,7 +962,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 if(recording?.tabId){studioJson(res,409,{error:'recording_in_progress',message:'Stop the current recording before starting another.'});return;}
                 const flowName=safeRecordingText(body.flow_name)?.trim();
                 if(!flowName||flowName.length>120){studioJson(res,400,{error:'invalid_request',message:'Give the flow a name without personal or secret information.'});return;}
-                const candidate=studioFlowRecordingCandidates.get(auth)?.get(body.browser_session_id),active=recordingBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
+                const candidate=studioFlowRecordingCandidates.get(auth)?.get(body.browser_session_id),active=studioBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
                 if(!candidate||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||!allowedDiscoveryPage(project,controller)){studioJson(res,409,{error:'browser_session_unavailable',message:'That exact authorized tab is no longer active. Refresh and choose the visible Chromium tab you want to record.'});return;}
                 if((active!==auth.recordingBrowser&&project.config.browser.headless!==false&&!options.studioAllowHeadlessRecordingTests)||(project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'visible_chromium_required',message:'Guided recording requires browser.engine chromium and browser.headless false. Update the project settings and restart UMB before connecting to it.'});return;}
                 let startUrl:URL;try{startUrl=new URL(controller.page.url());}catch{studioJson(res,409,{error:'browser_session_unavailable',message:'Open the desired starting screen in the visible browser, then try again.'});return;}
@@ -942,7 +982,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                   recording.steps.pop();
                 }else if(action==='pause'||action==='stop'){
                   if(recording.status==='active')await flowRecordingView(auth);
-                  const active=recordingBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
+                  const active=studioBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
                   if(action==='pause')await controller?.pauseOperatorCapture().catch(()=>{});
                   else if(controller){
                     const pending=await controller.stopOperatorCapture().catch(()=>undefined);
@@ -951,7 +991,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                   recording.status=action==='pause'?'paused':'ended';
                   if(action==='stop'){recording.browserSessionId=undefined;recording.tabId=undefined;auth.stopCapture=undefined;recording.notice='Recording stopped. Review the steps before saving them as a draft.';}
                 }else if(action==='resume'){
-                  const active=recordingBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
+                  const active=studioBrowserFor(auth,recording.browserSessionId),controller=active?.sessionBrowser;
                   if(!active||active.closed||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==recording.tabId||!allowedDiscoveryPage(project,controller)||new URL(controller.page.url()).origin!==recording.origin){recording.status='paused';recording.browserSessionId=undefined;recording.tabId=undefined;recording.notice='The original authorized tab is no longer available. Start a new recording to continue.';studioJson(res,409,{error:'browser_session_unavailable',message:recording.notice});return;}
                   try{await controller.resumeOperatorCapture(recording.tabId);}catch(error){studioJson(res,409,{error:'browser_session_unavailable',message:error instanceof Error?error.message:'The original browser tab is no longer available.'});return;}
                   recording.status='active';recording.notice=undefined;
@@ -1148,6 +1188,55 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               const saved=await publishInstanceManifest({filename:options.instanceManifestPath,source_revision:body.source_revision,content:edited.content,expectedProjectPaths:expected,guard});
               studioJson(res,200,{source_revision:saved.source_revision,applied:true,apply_point:'listener_restart',active_sessions_unchanged:true,message:'Shared settings were saved. The running listener, browser capacity, sessions, and leases were not changed; restart UMB deliberately to apply them.'});
             }catch(error){studioJson(res,400,{error:'manifest_apply_failed',message:error instanceof Error?error.message:'Shared instance settings were not applied.'});}return;
+          }
+          if(requestPath==='/studio/api/helper-status' || requestPath==='/studio/api/helper-status/restart'){
+            const restart=requestPath.endsWith('/restart');
+            if(req.method!==(restart?'POST':'GET')){studioJson(res,405,{error:'method_not_allowed'});return;}
+            if(restart&&!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const id=auth.selectedProjectId, project=id?projectById.get(id):undefined;
+            if(!id||!project){studioJson(res,409,{error:'project_selection_required',message:'Select a project before checking its helpers.'});return;}
+            const writer=project.learningWriter;
+            const view=()=>{
+              const qa=project.config.qa;
+              const providers=new Set(qa?.sources?.allowed_providers??[]);
+              const knowledge=project.config.memory.persistent_learning_writes ? knowledgeStatus.get(id)??'not_checked' : 'disabled';
+              const nlp=writer?.helperStatus()??{state:project.config.memory.persistent_learning_writes?'unavailable':'disabled',checked_at:null,can_restart:false};
+              const operator=auth.recordingBrowser;
+              return {project_id:id,knowledge,nlp,restarting:restartingHelpers.has(id),
+                operator_browser:!!operator && operator.selectedProject===project && !operator.closed && !operator.sessionBrowser.page.isClosed(),
+                agent_sessions:[...sessions.values()].filter(session=>!session.closed&&session.selectedProject===project&&session.sessionBrowser).length,
+                integrations:{qa:qa?.enabled===true,jira:providers.has('jira'),azure_devops:providers.has('azure_devops'),github:providers.has('github'),github_projects:!!qa?.github_projects,xray:qa?.xray?.enabled===true,qa_model:!!qa?.model}};
+            };
+            if(!restart){studioJson(res,200,view());return;}
+            const revision=auth.projectRevision, authId=studioCookie(req);
+            let body:any;try{body=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>key!=='project_id')||body.project_id!==id){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Helper status and try again.'});return;}
+            if(!writer?.helperStatus().can_restart){studioJson(res,409,{error:'helper_disabled',message:'Persistent learning must be enabled and a managed knowledge helper must be available to restart.'});return;}
+            if(restartingHelpers.has(id)){studioJson(res,409,{error:'helper_busy',message:'The knowledge helper is already restarting.'});return;}
+            restartingHelpers.add(id);
+            try{
+              const action=async()=>{
+                if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==id)return {status:409,error:'project_changed',message:'The selected project changed. Refresh Helper status and try again.'};
+                if(!writer.resetHelper())return {status:409,error:'helper_busy',message:'The helper is processing a request. Try again when it finishes.'};
+                try{
+                  await reconcile(project.knowledgeRoot,project.store,writer);
+                  knowledgeStatus.set(id,'loaded');
+                  return {status:200,message:'Knowledge helper is ready and project knowledge is reloaded.'};
+                }catch(error){
+                  const helperUnavailable=isDeferredKnowledgeLoad(error);
+                  knowledgeStatus.set(id,helperUnavailable?'deferred':'invalid');
+                  return {status:503,error:'helper_recovery_failed',message:helperUnavailable?'The helper did not become ready. The last valid graph is still active.':'The helper started but knowledge validation failed. The last valid graph is still active.'};
+                }
+              };
+              const manager=studioDraftManagers.get(id);
+              const result=manager?await manager.runExclusive(action):await action();
+              restartingHelpers.delete(id);
+              if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==id){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Reopen Helper status.'});return;}
+              const {status,...feedback}=result;
+              studioJson(res,status,{...view(),...feedback});
+            }finally{restartingHelpers.delete(id);}
+            return;
           }
           if(req.method==='GET'&&requestPath==='/studio/api/runtime-config'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
@@ -1367,7 +1456,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           await runBrowserGlobal(async()=>{
             try{
               if(!options.learningWriter)throw new Error('NLP sidecar request failed');
-              const reload=()=>reconcile(watcherRoot,store,options.learningWriter!);
+              const reload=async()=>{await reconcile(watcherRoot,store,options.learningWriter!);knowledgeStatus.set(projects[0]!.config.project.id,'loaded');};
               if(manager)await manager.runExclusive(reload);else await reload();
             }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
@@ -1381,7 +1470,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const manager=studioDraftManagers.get(project.config.project.id);
             try{
               if(!project.learningWriter)throw new Error('NLP sidecar request failed');
-              const reload=()=>reconcile(watcherRoot,project.store,project.learningWriter!);
+              const reload=async()=>{await reconcile(watcherRoot,project.store,project.learningWriter!);knowledgeStatus.set(project.config.project.id,'loaded');};
               if(manager)await manager.runExclusive(reload);else await reload();
             }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
@@ -1390,10 +1479,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       }
     }catch{closing=true;await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));await new Promise<void>(resolve=>http.close(()=>resolve()));throw Error('Knowledge watcher could not start safely');}
   }
+  const recoveryStops = startDeferredRecovery();
   return async () => {
     closing = true;
     const listenerClosed = new Promise<void>((resolve, reject) => http.close(e => e ? reject(e) : resolve()));
-    await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));
+    await Promise.all([...knowledgeWatchers.map(watcher=>watcher.close()), ...recoveryStops.map(stop=>stop())]);
     if (pendingInitializers > 0) await new Promise<void>(resolve => { initializationDrain = resolve; });
     if(activePosts>0)await new Promise<void>(resolve=>{postDrain=resolve;});
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }

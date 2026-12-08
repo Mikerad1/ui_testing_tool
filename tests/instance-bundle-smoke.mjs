@@ -106,7 +106,7 @@ try{
     page.on('request',request=>requestOrigins.add(new URL(request.url()).origin));
     page.on('pageerror',error=>pageErrors.push(error.message));
     await page.goto(studioBase);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
-    await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').click();
+    await page.getByRole('heading',{name:/Choose a project/}).waitFor();await page.locator('.project-row').click();await page.getByRole('button',{name:'Open project',exact:true}).click();
     const studio=page.getByRole('region',{name:'Workflow studio',exact:true});
     await studio.getByRole('heading',{name:'Flows',exact:true}).waitFor();
     await studio.getByRole('button',{name:/Check readiness/}).waitFor();
@@ -119,7 +119,7 @@ try{
     assert.deepEqual([...requestOrigins],[studioOrigin],'browser loads Studio without third-party requests');
     const browserSecrets=await page.evaluate(()=>({cookie:document.cookie,localStorage:localStorage.length,sessionStorage:sessionStorage.length}));
     assert.deepEqual(browserSecrets,{cookie:'',localStorage:0,sessionStorage:0},'session credentials are inaccessible to page scripts and browser storage');
-    await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
+    await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a project/}).waitFor();
     assert.deepEqual(pageErrors,[],'the bundled editor opens without browser exceptions');
     console.log('Packaged Studio browser smoke passed (offline assets, operator session, origin guards, and project workflow rendering).');
   }finally{await studioBrowser.close();}

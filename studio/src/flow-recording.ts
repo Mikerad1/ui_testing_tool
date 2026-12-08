@@ -6,7 +6,7 @@ import { StudioDraftApi, type StudioDraftSnapshot } from './draft-validation';
 import { dumpWorkflow, type WorkflowDoc } from './flow-model';
 
 type RecordingAction = { kind: 'click'|'fill_placeholder'|'select'|'press'|'navigate'; target?: { by:'role'|'label'|'placeholder'|'test_id'; role?:string; name?:string; value?:string }; label?:string; choice?:string; choice_value?:string; key?:string; route?:string; ambiguous?:boolean; at?:number };
-type RecordingSession = { browser_session_id:string; label:string };
+type RecordingSession = { browser_session_id:string; label:string; operator_owned?:boolean };
 type RecordingView = { project_id:string|null; supported:boolean; headless:boolean; recording_browser_available?:boolean; browser_sessions:RecordingSession[]; status:'idle'|'active'|'paused'|'ended'; flow_id?:string; flow_name?:string; start_screen?:string; start_route?:string; steps:RecordingAction[]; overflow:boolean; notice?:string };
 
 type ReviewStep = { id:string; action:string; label:string; notes?:string; target?:Record<string,string>; value?:string; key?:string; condition?:string; ambiguous:boolean; source:RecordingAction; useFixture?:boolean; fixture?:string; verification?:boolean };
@@ -14,19 +14,26 @@ export type BranchSuffixRequest={requestId:string;parentWorkflowId:string;choice
 
 @Component({
   selector:'umb-flow-recording', standalone:true, imports:[CommonModule,Button], changeDetection:ChangeDetectionStrategy.OnPush,
+  styleUrl: "./flow-recording.css",
   template:`
     <section class="recorder" aria-labelledby="flow-recorder-title">
-      <header class="recorder-head"><div><p class="eyebrow">OPERATOR-LED · REVIEW BEFORE SAVING</p><h3 id="flow-recorder-title">Record a flow</h3><p>Open a dedicated browser and demonstrate the flow yourself. No agent test is needed; UMB records only your actions on the selected tab.</p></div><span class="status" [class.live]="view()?.status==='active'">{{statusLabel()}}</span></header>
-      <div class="privacy"><b>Privacy boundary</b><span>Typed text and field values are never recorded. Text fields become placeholders. Passwords, clipboard, contenteditable text, and agent/MCP actions are excluded.</span></div>
+      <header class="recorder-head"><div><h3 id="flow-recorder-title">Record a browser flow</h3><p>Open a dedicated browser and demonstrate the flow yourself. No agent test is needed; UMB records only your actions on the selected tab.</p></div><span class="status" [class.live]="view()?.status==='active'">{{statusLabel()}}</span></header>
+
       @if(branchCapture(); as branch){<p class="branch-capture-note" role="status"><b>Branch suffix mode · {{branch.branchLabel}}</b><span>Start only on the selected active tab after you manually restore this branch’s validated checkpoint. The synthetic start-route is omitted, so the suffix cannot replay the shared prefix or reset the choice. Studio never restores state or runs a path for you.</span></p>}
       @if(view()&&!view()?.supported){<p class="hint">Guided recording requires Chromium. Set <code>browser.engine: chromium</code> in Project settings and restart UMB.</p>}
       @if(view()?.notice){<p class="notice" role="status">{{view()?.notice}}</p>}
       @if(error()){<p class="error" role="alert">{{error()}}</p>}
       @if(success()){<p class="success" role="status">{{success()}}</p>}
+      @if (!view() && !error()) { <p class="notice" role="status">Checking the recording browser…</p> }
       @if(view()?.status==='idle'||view()?.status==='ended'){
+        <div class="capture-grid">
+        <div class="capture-column">
+        <section class="capture-setup" aria-labelledby="capture-setup-title">
+          <h4 id="capture-setup-title">Capture setup</h4>
+          <p class="capture-help">A manual, operator-led browser session.</p>
         @if(!branchCapture()){
         <div class="browser-launch">
-          <div><b>Dedicated recording browser</b><span>Opens at this project’s home URL, separate from agent runs. Navigate to the starting screen before recording.</span></div>
+          <div><b>Shared Studio project browser</b><span>Use the same browser for manual Studio work. Agent MCP sessions stay separate.</span></div>
           @if(view()?.recording_browser_available){
             <button uiButton type="button" (click)="browserSession('close')" [disabled]="busy()">Close recording browser</button>
           }@else{
@@ -40,6 +47,22 @@ export type BranchSuffixRequest={requestId:string;parentWorkflowId:string;choice
           <label>Starting screen ID <select [value]="startScreen()" (change)="startScreen.set(value($event))" [disabled]="disabled||busy()"><option value="">Not linked</option>@for(screen of screens();track screen){<option [value]="screen">{{screen}}</option>}</select></label>
           <div class="form-actions"><button uiButton class="primary" type="button" (click)="act('start',flowNameInput.value)" [disabled]="disabled||busy()||!selectedTabAvailable()||!flowName().trim()">Start recording</button><button uiButton type="button" (click)="refresh()" [disabled]="busy()">Refresh</button></div>
         </div>
+        </section>
+      <div class="privacy"><b>Privacy boundary</b><span>Typed text and field values are never recorded. Text fields become placeholders. Passwords, clipboard, contenteditable text, and agent/MCP actions are excluded.</span></div>
+        </div>
+        <div class="capture-column">
+          <section class="tab-preview" aria-labelledby="selected-recording-tab">
+            <div class="tab-chrome"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="M2 8h16m-12-2h1"/></svg><h4 id="selected-recording-tab">Selected browser tab</h4></div>
+            @if (selectedTabLabel(); as tab) { <p class="tab-label">{{tab}}</p><span class="status live">Eligible tab</span> }
+            @else { <p class="tab-label">No eligible tab selected</p> }
+            <p class="capture-help">Use the browser window directly. Studio does not display the page or its input values here.</p>
+          </section>
+          <section class="capture-stages" aria-labelledby="recording-stages">
+            <h4 id="recording-stages">After capture</h4>
+            <ol><li><b>Demonstrate</b><span>Actions on the selected tab only.</span></li><li><b>Review</b><span>Edit labels, locators, and checks.</span></li><li><b>Save as flow draft</b><span>Saving does not run or publish steps.</span></li></ol>
+          </section>
+        </div>
+        </div>
       }
       @if(view()?.status==='active'||view()?.status==='paused'){
         <div class="recording-bar"><div><b>{{view()?.flow_name}}</b><span>Start route: <code>{{view()?.start_route}}</code>{{view()?.start_screen?' · '+view()?.start_screen:''}}</span></div><div class="actions">
@@ -49,8 +72,17 @@ export type BranchSuffixRequest={requestId:string;parentWorkflowId:string;choice
         </div></div>
         @if(view()?.status==='active'){<p class="operator-note"><i></i> Recording operator gestures. Use the application normally; no automatic browser actions run.</p>}
       }
-      @if(view()?.status==='ended'){
+      @if(view()?.status==='ended' && discardedFlowId() !== view()?.flow_id){
         <div class="review-head"><div><b>Review {{steps().length}} step{{steps().length===1?'':'s'}}</b><span>{{view()?.overflow?'Capture reached the event limit; remove steps before continuing.':'Edit labels and locators, reorder, and add visibility checks.'}} @if(branchCapture()){The synthetic start route was omitted.} Saving creates a YAML draft only.</span></div><button uiButton class="primary" type="button" (click)="saveDraft()" [disabled]="disabled||busy()||steps().length<(branchCapture()?1:2)||!view()?.flow_id">Save reviewed flow as draft</button></div>
+        @if (discardReviewPending()) {
+          <div class="discard-review" role="group" aria-label="Confirm discarding review">
+            <p>Discard the current review? Nothing will be saved to a workflow.</p>
+            <button uiButton class="danger" type="button" (click)="discardReview()" [disabled]="busy()">Discard review</button>
+            <button uiButton type="button" (click)="discardReviewPending.set(false)">Keep review</button>
+          </div>
+        } @else {
+          <button uiButton class="discard-trigger" type="button" (click)="discardReviewPending.set(true)" [disabled]="busy() || !view()?.flow_id">Discard reviewed steps</button>
+        }
         <ol class="step-list">
           @for(step of steps();track step.id;let i=$index){
             <li class="step" [class.ambiguous]="step.ambiguous">
@@ -77,15 +109,25 @@ export type BranchSuffixRequest={requestId:string;parentWorkflowId:string;choice
       }
       @if(!view()?.browser_sessions?.length&&(view()?.status==='idle'||view()?.status==='ended')&&view()?.supported){<div class="empty"><b>No eligible browser tab</b><span>Open the recording browser above. If it is already open, navigate to an allowed project page and refresh.</span></div>}
     </section>
-  `,
-  styles:[`
-    :host{display:block}.recorder{display:grid;gap:11px;padding:16px 0 18px;border-bottom:1px solid #2c3f49;color:#e6eeeb}.recorder *{box-sizing:border-box}.recorder-head,.review-head,.recording-bar{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}.recorder-head .eyebrow{margin:0 0 5px;color:#e8a77a;font-size:9px;font-weight:750;letter-spacing:.13em}.recorder-head h3{margin:0;color:#f2f1e9;font-size:14px}.recorder-head p:not(.eyebrow){max-width:740px;margin:5px 0 0;color:#aababc;font-size:10px;line-height:1.5}.status{padding:4px 7px;border:1px solid #40535c;border-radius:12px;color:#bbc6c5;font-size:9px;white-space:nowrap}.status.live{border-color:#4b775e;background:#18332b;color:#9fe2ba}.privacy{display:flex;gap:8px;padding:8px 10px;border:1px solid #3b5149;border-radius:5px;background:#132b27;font-size:10px;line-height:1.45}.privacy b{flex:0 0 auto;color:#9fe2ba}.privacy span{color:#c5d7cf}.browser-launch{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #3b5149;border-radius:5px;background:#132b27}.browser-launch>div{display:grid;gap:4px;flex:1}.browser-launch b{color:#e6eeeb;font-size:10px}.browser-launch span{color:#aababc;font-size:9px;line-height:1.45}.start-form{display:grid;grid-template-columns:1.2fr 1fr 1fr auto;align-items:end;gap:9px}.start-form label,.step label{display:grid;gap:4px;color:#afc0c1;font-size:9px}.start-form input,.start-form select,.step input,.step select,.step textarea{min-width:0;min-height:30px;padding:5px 8px;border:1px solid #435861;border-radius:4px;background:#182c36;color:#eff2ec;font:inherit;font-size:10px}.form-actions,.actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.recorder button{min-height:29px;padding:0 9px;border:1px solid #465b63;border-radius:4px;background:#1b3039;color:#e8ad82;font:inherit;font-size:10px;cursor:pointer}.recorder button:disabled{opacity:.48;cursor:not-allowed}.recorder button.primary{border-color:#bd7b54;background:#a9633d;color:#fff7ef}.recorder button.danger{border-color:#72514c;color:#ffc0b4}.hint,.notice,.error,.success,.operator-note{margin:0;padding:8px 10px;border-radius:4px;font-size:10px;line-height:1.5}.hint{background:#292c2b;color:#d6c5ac}.notice{background:#162932;color:#c5d6d4}.error{background:#342626;color:#ffc0b4}.success{background:#173229;color:#a8e3c1}.empty{display:grid;gap:4px;padding:10px 12px;border:1px dashed #455862;border-radius:5px;color:#dce6e2;font-size:10px}.empty span{color:#aababc;line-height:1.45}.recording-bar{align-items:center;padding:8px 10px;border:1px solid #42544b;border-radius:5px;background:#152923}.recording-bar>div:first-child,.review-head>div{display:grid;gap:4px}.recording-bar b,.review-head b{color:#e9f0e9;font-size:10px}.recording-bar span,.review-head span{color:#aebdbd;font-size:9px}.recording-bar code,.privacy-note{color:#f1c29d;font:9px ui-monospace,monospace}.operator-note{padding:0;color:#aadab9}.operator-note i{display:inline-block;width:7px;height:7px;margin-right:5px;border-radius:50%;background:#79d3a1}.review-head{align-items:center}.review-head>div{max-width:730px}.step-list{display:grid;gap:7px;margin:0;padding:0;list-style:none}.step{display:grid;gap:8px;padding:9px;border:1px solid #344952;border-radius:5px;background:#142630}.step.ambiguous{border-color:#936847}.step-top{display:flex;align-items:center;gap:7px}.ordinal{display:grid;place-items:center;width:19px;height:19px;border-radius:50%;background:#263c45;color:#dce6e2;font-size:9px}.kind{color:#e2b28e;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}.review-flag{padding:3px 6px;border-radius:8px;background:#453326;color:#ffc58e;font-size:8px}.step-controls{display:flex;gap:4px;margin-left:auto}.step-controls button{min-width:25px;padding:0 4px}.step-controls .remove{color:#ffc0b4}.locator-line{display:grid;grid-template-columns:.55fr 1fr 1fr;gap:7px}.fixture{display:grid;gap:6px;padding:7px;border:1px solid #32474f;border-radius:4px;background:#10212a}.fixture .check{display:flex;align-items:center;gap:6px}.fixture input[type=checkbox]{accent-color:#e1a276}.fixture small,.verify-note{color:#a3b6b5;font-size:9px;line-height:1.4}.verify-button{justify-self:start;border-style:dashed!important}.verify-note{color:#a8e3c1}.privacy-note{font-size:9px}.step textarea{min-width:0;padding:6px 8px;border:1px solid #435861;border-radius:4px;background:#182c36;color:#eff2ec;font-size:10px;resize:vertical}.review-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:9px;border-top:1px solid #31454e}.review-footer span{max-width:700px;color:#a4b4b7;font-size:9px;line-height:1.4}@media(max-width:820px){.start-form{grid-template-columns:1fr 1fr}.form-actions{grid-column:1/-1}.locator-line{grid-template-columns:1fr 1fr}.locator-line label:last-child{grid-column:1/-1}}@media(max-width:520px){.browser-launch{align-items:flex-start;flex-direction:column}.recorder-head,.review-head,.recording-bar,.review-footer{align-items:flex-start;flex-direction:column}.start-form,.locator-line{grid-template-columns:1fr}.form-actions{grid-column:auto}}
-  `,`.branch-capture-note{display:grid;gap:4px;margin:0;padding:9px 10px;border:1px solid #6b5a3c;border-radius:5px;background:#292a24;color:#e6d7b3;font-size:10px;line-height:1.45}.branch-capture-note span{color:#c4c9c0}`]
+  `
+
 })
 export class FlowRecordingComponent implements OnInit,OnChanges,OnDestroy {
   @Input() projectId=''; @Input() snapshot:StudioDraftSnapshot|null=null; @Input() disabled=false; @Input() branchRequest:BranchSuffixRequest|null=null; @Output() updated=new EventEmitter<{snapshot:StudioDraftSnapshot;workflowId:string;branchSuffix?:BranchSuffixRequest}>();
   readonly view=signal<RecordingView|null>(null); readonly sessionId=signal(''); readonly flowName=signal(''); readonly startScreen=signal(''); readonly steps=signal<ReviewStep[]>([]); readonly busy=signal(false); readonly error=signal(''); readonly success=signal('');
   readonly branchCapture=signal<BranchSuffixRequest|null>(null);
+  readonly discardedFlowId=signal('');
+  readonly discardReviewPending=signal(false);
+  selectedTabLabel():string|undefined{
+    const id=this.branchCapture()?.browserSessionId??this.sessionId();
+    return this.view()?.browser_sessions.find(item=>item.browser_session_id===id)?.label;
+  }
+  discardReview():void{
+    const current=this.view();
+    if(this.busy()||current?.status!=='ended'||!current.flow_id)return;
+    this.discardedFlowId.set(current.flow_id);this.discardReviewPending.set(false);this.steps.set([]);
+    this.error.set('');this.success.set('Review cleared from this view. No workflow was saved.');
+  }
   private seenBranchRequest='';
   private pollTimer:ReturnType<typeof setInterval>|undefined;
   constructor(private api:StudioDraftApi){}
@@ -96,7 +138,7 @@ export class FlowRecordingComponent implements OnInit,OnChanges,OnDestroy {
   checked(event:Event):boolean{return(event.target as HTMLInputElement).checked;}
   screens():string[]{return readKnowledgeRecords(this.snapshot?.files??[]).filter(row=>row.doc.kind==='screen').map(row=>String(row.doc.id));}
   statusLabel():string{return({active:'Recording',paused:'Paused',ended:'Review draft',idle:'Ready'})[this.view()?.status??'idle'];}
-  async refresh(silent=false):Promise<void>{if(this.busy()&&!silent)return;try{const response=await fetch('/studio/api/flow-recording',{credentials:'same-origin',headers:{Accept:'application/json'}});const data=await response.json() as RecordingView&{message?:string};if(!response.ok)throw new Error(data.message??'Could not read flow recording status.');this.view.set(data);const branch=this.branchCapture();if(branch&&!data.browser_sessions.some(item=>item.browser_session_id===branch.browserSessionId)){this.branchCapture.set(null);this.error.set('The exact discovered browser tab is no longer available. Refresh discovery and restore the checkpoint on an eligible tab before trying again.');return;}if(branch){this.sessionId.set(branch.browserSessionId);}else if(!data.browser_sessions.some(item=>item.browser_session_id===this.sessionId()))this.sessionId.set(data.browser_sessions[0]?.browser_session_id??'');if(data.flow_name&&!this.flowName())this.flowName.set(data.flow_name);if(data.start_screen&&!this.startScreen())this.startScreen.set(data.start_screen);if(data.status==='active'||data.status==='paused')this.steps.set(this.toReviewSteps(data.steps,data.flow_id,Boolean(branch)));else if(data.status==='ended'&&this.steps().length===0)this.steps.set(this.toReviewSteps(data.steps,data.flow_id,Boolean(branch)));this.error.set('');}catch(error){if(!silent)this.error.set(error instanceof Error?error.message:'Recording is unavailable.');}}
+  async refresh(silent=false, preferOperator=false):Promise<void>{if(this.busy()&&!silent)return;try{const response=await fetch('/studio/api/flow-recording',{credentials:'same-origin',headers:{Accept:'application/json'}});const data=await response.json() as RecordingView&{message?:string};if(!response.ok)throw new Error(data.message??'Could not read flow recording status.');this.view.set(data);const branch=this.branchCapture();if(branch&&!data.browser_sessions.some(item=>item.browser_session_id===branch.browserSessionId)){this.branchCapture.set(null);this.error.set('The exact discovered browser tab is no longer available. Refresh discovery and restore the checkpoint on an eligible tab before trying again.');return;}if(branch){this.sessionId.set(branch.browserSessionId);}else if((preferOperator&&data.status!=='active'&&data.status!=='paused')||!data.browser_sessions.some(item=>item.browser_session_id===this.sessionId()))this.sessionId.set((data.browser_sessions.find(item=>item.operator_owned)??data.browser_sessions[0])?.browser_session_id??'');if(data.flow_name&&!this.flowName())this.flowName.set(data.flow_name);if(data.start_screen&&!this.startScreen())this.startScreen.set(data.start_screen);if(data.status==='active'||data.status==='paused')this.steps.set(this.toReviewSteps(data.steps,data.flow_id,Boolean(branch)));else if(data.status==='ended'&&this.steps().length===0&&data.flow_id!==this.discardedFlowId())this.steps.set(this.toReviewSteps(data.steps,data.flow_id,Boolean(branch)));this.error.set('');}catch(error){if(!silent)this.error.set(error instanceof Error?error.message:'Recording is unavailable.');}}
   private toReviewSteps(actions:RecordingAction[],flowId='recorded_flow',omitSyntheticStart=false):ReviewStep[]{const steps:ReviewStep[]=[];for(const [index,item] of actions.entries()){
       if(item.kind==='navigate'){const route=item.route??'/';const isInitial=index===0&&!item.label;if(omitSyntheticStart&&isInitial)continue;steps.push({id:`${flowId}_${index+1}`,action:isInitial?'navigate':'wait',label:isInitial?'Open starting screen':`Verify route after operator action: ${route}`,value:route,condition:'url',ambiguous:route.includes(':segment'),source:item});continue;}
       const target=item.target?{...item.target}:undefined,ambiguous=item.ambiguous===true||!target;
@@ -115,7 +157,7 @@ export class FlowRecordingComponent implements OnInit,OnChanges,OnDestroy {
     }catch(error){this.error.set(error instanceof Error?error.message:'Studio could not update its recording browser.');}finally{this.busy.set(false);}
   }
   selectedTabAvailable(): boolean { const selected = this.branchCapture()?.browserSessionId ?? this.sessionId(); return this.view()?.browser_sessions.some(item => item.browser_session_id === selected) ?? false; }
-  async act(action:'start'|'pause'|'resume'|'stop'|'undo',submittedFlowName?:string):Promise<void>{const view=this.view();if(action==='start'&&submittedFlowName!==undefined)this.flowName.set(submittedFlowName);if(!view||!this.projectId||(action==='start'&&!this.selectedTabAvailable()))return;this.busy.set(true);this.error.set('');this.success.set('');try{const body={project_id:this.projectId,...(action==='start'?{browser_session_id:this.branchCapture()?.browserSessionId??this.sessionId(),flow_name:this.flowName().trim(),...(this.startScreen()?{start_screen:this.startScreen()}:{})}:{})};const response=await fetch(`/studio/api/flow-recording/${action}`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)});const data=await response.json() as RecordingView&{message?:string};if(!response.ok)throw new Error(data.message??'Studio could not update the recording.');this.view.set(data);this.steps.set(this.toReviewSteps(data.steps,data.flow_id,Boolean(this.branchCapture())));if(action==='start'){this.success.set('Recording started on the selected active tab. The current screen is only observed, not opened by Studio.');}if(action==='stop'){this.success.set('Capture stopped. Review the steps below; nothing has been saved or run.');}if(action==='undo')this.success.set('Removed the latest captured event.');}catch(error){this.error.set(error instanceof Error?error.message:'Studio could not update the recording.');}finally{this.busy.set(false);}}
+  async act(action:'start'|'pause'|'resume'|'stop'|'undo',submittedFlowName?:string):Promise<void>{const view=this.view();if(action==='start'&&submittedFlowName!==undefined)this.flowName.set(submittedFlowName);if(!view||!this.projectId||(action==='start'&&!this.selectedTabAvailable()))return;this.busy.set(true);this.error.set('');this.success.set('');try{const body={project_id:this.projectId,...(action==='start'?{browser_session_id:this.branchCapture()?.browserSessionId??this.sessionId(),flow_name:this.flowName().trim(),...(this.startScreen()?{start_screen:this.startScreen()}:{})}:{})};const response=await fetch(`/studio/api/flow-recording/${action}`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)});const data=await response.json() as RecordingView&{message?:string};if(!response.ok)throw new Error(data.message??'Studio could not update the recording.');this.view.set(data);this.steps.set(this.toReviewSteps(data.steps,data.flow_id,Boolean(this.branchCapture())));if(action==='start'){this.discardedFlowId.set('');this.discardReviewPending.set(false);this.success.set('Recording started on the selected active tab. The current screen is only observed, not opened by Studio.');}if(action==='stop'){this.success.set('Capture stopped. Review the steps below; nothing has been saved or run.');}if(action==='undo')this.success.set('Removed the latest captured event.');}catch(error){this.error.set(error instanceof Error?error.message:'Studio could not update the recording.');}finally{this.busy.set(false);}}
   edit(index:number,key:'label'|'notes'|'fixture'|'value'|'key',value:string):void{const list=this.steps().map(item=>({...item}));const step=list[index];if(!step)return;if(key==='label')step.label=value;else if(key==='notes')step.notes=value;else if(key==='fixture')step.fixture=value;else if(key==='value')step.value=value;else step.key=value;this.steps.set(list);}
   targetField(index:number,key:'role'|'name'|'value',value:string):void{const list:ReviewStep[]=this.steps().map(item=>({...item,target:item.target?{...item.target}:{by:'role'}}));const step=list[index]!;if(key==='value')step.target={by:step.target?.['by']??'label',value};else step.target={...step.target,[key]:value};step.ambiguous=false;this.steps.set(list);}
   changeTarget(index:number,by:string):void{const list:ReviewStep[]=this.steps().map(item=>({...item,target:{by}}));const step=list[index]!;step.target=by==='role'?{by,role:'button'}:{by,value:''};step.ambiguous=true;this.steps.set(list);}
@@ -140,7 +182,7 @@ export class FlowRecordingComponent implements OnInit,OnChanges,OnDestroy {
     }
     if(inputSteps.length<(this.branchCapture()?1:2))throw new Error(this.branchCapture()?'Record at least one suffix action, then review and save the flow.':'Record at least one operator action, then review and save the flow.');
     const id=view.flow_id;return{schema_version:1,kind:'workflow',id,name:this.flowName().trim()||view.flow_name||id,steps:inputSteps,...(this.startScreen()?{start_screen:this.startScreen()}:{}),...(Object.keys(inputs).length?{inputs,variables}:{})};}
-  async saveDraft():Promise<void>{const state=this.snapshot;if(!state||state.stale){this.error.set('Project YAML changed outside Studio. Reload before saving a flow.');return;}this.busy.set(true);this.error.set('');this.success.set('');try{
+  async saveDraft():Promise<void>{if(this.discardedFlowId()&&this.discardedFlowId()===this.view()?.flow_id)return;const state=this.snapshot;if(!state||state.stale){this.error.set('Project YAML changed outside Studio. Reload before saving a flow.');return;}this.busy.set(true);this.error.set('');this.success.set('');try{
       const doc=this.makeDoc(),path=`knowledge/workflows/${doc.id}.yaml`,latest=await this.api.get();if(latest.stale)throw new Error('Project YAML changed outside Studio. Reload before saving.');const existing=readKnowledgeRecords(latest.files).find(row=>row.doc.kind==='workflow'&&row.doc.id===doc.id);if(existing)throw new Error(`Flow ${doc.id} already exists. Refresh and record again to avoid replacing someone else's YAML.`);if(latest.source_paths.includes(path)&&!latest.deletions.includes(path))throw new Error(`The YAML path ${path} already exists. Refresh before saving.`);
       const changes=mergeDraftChanges(latest,new Map([[path,dumpWorkflow(doc)]]));const saved=await this.api.save({base_revision:latest.source_revision,draft_revision:latest.draft_revision,changes},this.projectId);if(saved.stale)throw new Error('Project YAML changed while saving. Reload and retry.');const refreshed=await this.api.get(),branchSuffix=this.branchCapture()??undefined;this.updated.emit({snapshot:refreshed,workflowId:doc.id,...(branchSuffix?{branchSuffix}:{})});this.snapshot=refreshed;this.success.set(saved.validation.valid?'Reviewed flow saved and validated as a draft. It has not been published or run.':'Flow saved as an unpublished YAML draft. Review the Project validation issues before publishing.');
     }catch(error){this.error.set(error instanceof Error?error.message:'The reviewed flow draft was not saved.');}finally{this.busy.set(false);}}

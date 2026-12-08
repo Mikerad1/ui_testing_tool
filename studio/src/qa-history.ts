@@ -25,7 +25,9 @@ type Detail = {
   selector: 'umb-qa-history',
   imports: [DatePipe, Button],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  styleUrl: "./qa-history.css",
   template: `
+    <section class="history" aria-label="QA history workspace">
     <form class="filters" (submit)="search($event, ticket.value, status.value)">
       <label>Issue key or run ID <input #ticket type="search" maxlength="128" placeholder="e.g. QA-123 or owner/repo#42" /></label>
       <label>Execution status
@@ -35,25 +37,38 @@ type Detail = {
           <option value="cancelled">Cancelled</option>
         </select>
       </label>
-      <button uiButton type="submit">Search</button>
+      <button uiButton type="submit" class="primary">Search</button>
       <button uiButton type="button" class="refresh" (click)="refresh()">Refresh</button>
     </form>
-    <p class="hint">Runs in this project and environment. Run results are saved locally. Jira statuses refresh only when you ask.</p>
+    <div class="history-notice"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-8v1"/></svg><p><strong>Project and environment scoped.</strong> Issue-linked results are stored locally. Jira statuses refresh only when you ask. Browser workflow evidence is returned separately through MCP.</p></div>
     @if (error()) { <p class="error" role="alert">{{error()}}</p> }
     @if (loading()) { <p role="status">Loading QA history…</p> }
     @if (!loading() && !error() && !rows().length) { <p class="empty">No matching QA runs. Try a different search or clear the status filter.</p> }
     @if (rows().length) {
+      <div class="history-grid">
+      <section class="run-list" aria-labelledby="qa-runs-title">
+      <div class="list-heading"><h2 id="qa-runs-title">QA runs</h2><span>Project + environment</span></div>
       <ul class="runs" aria-label="QA runs">
         @for (row of rows(); track row.run_id) {
           <li>
-            <button uiButton type="button" class="run" [attr.aria-expanded]="selected() === row.run_id" (click)="open(row.run_id)">
+            <button uiButton type="button" class="run" [attr.aria-expanded]="selected() === row.run_id" [attr.aria-controls]="selected() === row.run_id ? 'qa-history-details' : null" (click)="open(row.run_id)">
               <span><strong>{{row.issue_keys.join(', ')}}</strong><small>{{row.run_id}}</small></span>
-              <time>{{row.created_at | date:'medium'}}</time>
+              <time [attr.datetime]="row.created_at">{{row.created_at | date:'medium'}}</time>
               <span class="badge" [attr.data-status]="row.execution_status">{{label(row.execution_status)}}</span>
               <span class="open-label">{{selected() === row.run_id ? 'Hide' : 'Details'}}</span>
             </button>
-            @if (selected() === row.run_id) {
-              <div class="details">
+          </li>
+        }
+      </ul>
+      <nav class="pagination" aria-label="QA history pages">
+        <button uiButton type="button" (click)="load(offset() - 25)" [disabled]="offset() === 0 || loading()">Previous</button>
+        <span>Page {{offset() / 25 + 1}}</span>
+        <button uiButton type="button" (click)="load(offset() + 25)" [disabled]="!hasMore() || loading()">Next</button>
+      </nav>
+      </section>
+      @if (selectedRow(); as chosen) {
+              <section class="details" id="qa-history-details" aria-labelledby="qa-run-details-heading">
+                <header class="detail-heading"><div><h2 id="qa-run-details-heading">{{chosen.issue_keys.join(', ') || 'QA run'}}</h2><small>{{chosen.run_id}}</small></div><span class="badge" [attr.data-status]="chosen.execution_status">{{label(chosen.execution_status)}}</span></header>
                 @if (detailError()) { <p class="error" role="alert">{{detailError()}}</p> }
                 @else if (detail(); as run) {
                   @if (run.jira_status_available) {
@@ -101,6 +116,7 @@ type Detail = {
                     </section>
                     }
                   </div>
+                  <div class="attempts-label">Attempts</div>
                   @for (attempt of run.attempts; track attempt.attempt_id) {
                     <section class="attempt">
                       <h2>Attempt {{attempt.attempt_number}} <span class="badge" [attr.data-status]="attempt.status">{{label(attempt.status)}}</span></h2>
@@ -114,7 +130,7 @@ type Detail = {
                         <h3>Playwright automation</h3>
                         @if (attempt.playwright; as automation) {
                           @if (automation.status === 'generated') {
-                            <p class="hint">{{verificationLabel(automation.verification)}} · Reported by the agent</p>
+                            <p class="hint"><strong>{{verificationLabel(automation.verification)}}</strong> · Reported by the agent. This does not change the QA verdict.</p>
                             <ul aria-label="Playwright test files">
                               @for (file of automation.files; track file.path) {
                                 <li><code>{{file.path}}</code><small>{{label(file.change)}} · {{file.scenario_ids.length}} {{file.scenario_ids.length === 1 ? 'scenario' : 'scenarios'}}</small></li>
@@ -124,51 +140,16 @@ type Detail = {
                         } @else { <p class="hint">No Playwright follow-up recorded.</p> }
                       </div>
                     </section>
-                  }
+                  } @empty { <p class="hint">No execution attempts recorded.</p> }
                 } @else { <p role="status">Loading run details…</p> }
-              </div>
-            }
-          </li>
-        }
-      </ul>
-      <nav class="pagination" aria-label="QA history pages">
-        <button uiButton type="button" (click)="load(offset() - 25)" [disabled]="offset() === 0 || loading()">Previous</button>
-        <span>Page {{offset() / 25 + 1}}</span>
-        <button uiButton type="button" (click)="load(offset() + 25)" [disabled]="!hasMore() || loading()">Next</button>
-      </nav>
+              </section>
+      } @else {
+        <section class="details detail-empty" aria-label="QA run details"><h2>Select a run</h2><p>Open Details to review linked tickets, attempts, and Playwright follow-up.</p></section>
+      }
+      </div>
     }
+    </section>
   `,
-  styles: [`
-    :host{display:block;color:#e8eeeb;font-size:13px}
-    .filters,.pagination{display:flex;align-items:end;flex-wrap:wrap;gap:10px}
-    label{display:grid;gap:5px;font-weight:600}
-    input,select,button{font:inherit;color:#ecdfd0;min-height:36px;border:1px solid #47616a;border-radius:5px;background:#233a45;padding:0 10px}
-    input{min-width:13rem}input::placeholder{color:#b2c4c7}
-    button{cursor:pointer}button:hover:not(:disabled){background:#2f4853}
-    button:disabled{opacity:.55;cursor:default}
-    :is(button,a,input,select):focus-visible{outline:2px solid #f2b185;outline-offset:2px}
-    a{color:#ffc89f;text-underline-offset:3px;margin-right:6px}
-    .hint,time,small{color:#b2c4c7;font-size:12px}.hint{margin:9px 0;line-height:1.5}
-    .error{color:#ffbaaa}.empty{padding:18px 0;border-top:1px solid #354b52}
-    .runs{padding:0;list-style:none;margin:15px 0}.runs>li+li{margin-top:5px}
-    .run{width:100%;height:auto;display:grid;grid-template-columns:minmax(0,1fr) 155px 105px 54px;gap:10px;align-items:center;text-align:left;background:#1b303b;padding:9px 12px}
-    .run span{overflow-wrap:anywhere}.run small{display:block;margin-top:4px}.open-label{color:#ffc89f;text-align:right}
-    .badge{width:max-content;font-size:12px;color:#d2dfe0;line-height:1.4;border:1px solid #47616a;border-radius:4px;padding:3px 6px}
-    .badge[data-status=passed]{color:#b5e2c8}.badge[data-status=failed]{color:#ffbaaa}
-    .badge:is([data-status=partial],[data-status=blocked]){color:#ffd399}
-    .details{background:#182c36;border:1px solid #354b52;border-top:0;padding:12px;overflow-wrap:anywhere}
-    .live{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px}
-    .links small{margin-inline-start:6px}.links a{margin-inline-end:0}.links section>div{line-height:1.55}
-    .links{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
-    h2{font-size:14px;margin:0 0 6px;color:#f2f1e9}.attempt{border-top:1px solid #354b52;margin-top:12px;padding-top:12px}
-    .attempt h2{display:flex;gap:8px;align-items:center}
-    dl{margin:0}dl>div{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}dd{margin:0;text-align:right;flex-shrink:0}
-    .automation{margin-top:12px}.automation h3{font-size:13px;margin:0 0 4px;color:#f2f1e9}
-    .automation p{margin:0}.automation ul{margin:6px 0 0;padding-left:18px}
-    .automation li{padding:3px 0}.automation code{font-size:12px;overflow-wrap:anywhere}.automation small{margin-inline-start:8px}
-    .pagination{align-items:center}
-    @media(max-width:700px){input,select,button{min-height:42px}.links{grid-template-columns:1fr}.run{grid-template-columns:minmax(0,1fr) auto}.run time{grid-column:1;grid-row:2}.run .badge{grid-column:2;grid-row:1}.open-label{grid-column:2;grid-row:2}}
-  `],
 })
 export class QaHistoryComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) projectId = '';
@@ -179,6 +160,7 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
   readonly error = signal('');
   readonly detailError = signal('');
   readonly selected = signal('');
+  selectedRow(): Row | undefined { return this.rows().find(row => row.run_id === this.selected()); }
   readonly detail = signal<Detail | null>(null);
   readonly jiraLoading = signal(false);
   readonly jiraCheckedAt = signal('');

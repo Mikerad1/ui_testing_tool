@@ -103,6 +103,12 @@ export class StudioDraftApi {
   `,
   styles: [`
     :host{display:block}.draft-summary{padding:22px 0 20px;border-top:1px solid #40535c;border-bottom:1px solid #40535c;color:#edf3f5}.summary-heading{display:flex;align-items:center;justify-content:space-between;gap:18px}.summary-heading h2{margin:0;color:#f3f1e8;font-size:16px;font-weight:650;letter-spacing:-.015em}.summary-heading p{margin:6px 0 0;color:#b9c7c8;font-size:12px;line-height:1.5}.state{display:inline-flex;align-items:center;gap:7px;white-space:nowrap;font-size:11px;font-weight:700}.state i{width:7px;height:7px;border-radius:50%;background:#74d0a8}.ready{color:#a7e5c5}.pending{color:#c4d0d1}.problem{color:#ffc0b4}.summary-meta{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:17px;color:#b7c5c7;font-size:11px}.summary-meta code{color:#e8b58f;font:inherit;font-variant-numeric:tabular-nums}.notice{margin:14px 0 0;color:#f4caa9;font-size:11px;line-height:1.5}.diagnostics{display:grid;gap:8px;margin:15px 0 0;padding:0;list-style:none}.diagnostics li{display:flex;gap:12px;align-items:baseline;font-size:11px;line-height:1.45}.diagnostics b{flex:0 0 min(210px,42%);color:#ffc0b4;overflow-wrap:anywhere}.diagnostics span{color:#c4cecf}.summary-error{margin:14px 0 0;color:#ffc0b4;font-size:12px;line-height:1.5}@media(max-width:520px){.summary-heading{align-items:flex-start;flex-direction:column;gap:11px}.summary-meta{gap:8px 13px}.diagnostics li{display:grid;gap:3px}}
+    .draft-summary{border-color:var(--studio-line);color:var(--studio-ink)}
+    .summary-heading h2{color:var(--studio-ink)}
+    .summary-heading p,.pending,.summary-meta,.diagnostics span{color:var(--studio-muted)}
+    .ready{color:var(--studio-positive)}.state i{background:currentColor}
+    .problem,.diagnostics b,.summary-error{color:var(--studio-danger)}
+    .summary-meta code{color:var(--studio-course)}.notice{color:var(--studio-warning)}
   `]
 })
 export class DraftValidationSummaryComponent {

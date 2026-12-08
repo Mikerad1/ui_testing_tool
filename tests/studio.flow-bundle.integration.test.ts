@@ -76,12 +76,74 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
 
     const browser=await chromium.launch({headless:true,...(process.env.UMB_CHROMIUM_PATH?{executablePath:process.env.UMB_CHROMIUM_PATH}:{})});
     try{
-      const page=await browser.newPage();await page.goto(studio);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').filter({hasText:'share-source'}).click();await page.getByRole('heading',{name:'Flows'}).waitFor();await page.getByRole('button',{name:'Record payment record-payment',exact:true}).click();
-      await page.getByRole('link',{name:'Import / export',exact:true}).click();await page.getByRole('heading',{name:'Import / export',level:1}).waitFor();await page.getByText('Share flows').click();await page.getByRole('button',{name:'Review export'}).click();await page.getByRole('region',{name:'Flow export preview'}).waitFor();assert.match(await page.getByRole('region',{name:'Flow export preview'}).innerText(),/Root flow[\s\S]*record-payment[\s\S]*create-invoice/);const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'Download JSON bundle'}).click();assert.equal((await downloadPromise).suggestedFilename(),'umb-record-payment.flow.json');
-      await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').filter({hasText:'share-ui-target'}).click();await page.getByRole('heading',{name:'Import / export',level:1}).waitFor();
-      await page.getByText('Share flows').click();const file=page.locator('input[aria-label="Choose UMB flow bundle"]');await file.setInputFiles({name:'payment.flow.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(bundle))});await page.getByRole('region',{name:'Flow bundle review'}).waitFor();
-      const screenSelect=page.locator('[id="bundle-choice-screen:billing-home"]');assert.equal(await screenSelect.isEnabled(),true,'new screens can be mapped from the UI');await screenSelect.selectOption('map');await page.locator('[id="bundle-id-screen:billing-home"]').fill('payment-home');await page.getByRole('button',{name:'Validate choices'}).click();await page.getByText('billing-home/invoice-id',{exact:true}).waitFor();
-      const elementSelect=page.locator('[id="bundle-choice-element:billing-home/invoice-id"]');await elementSelect.selectOption('map');await page.locator('[id="bundle-id-element:billing-home/invoice-id"]').fill('invoice-number');await page.getByRole('button',{name:'Validate choices'}).click();await page.getByText('Bundle checks passed. Import saves a draft only; nothing is activated.').waitFor();await page.getByRole('button',{name:'Import to draft'}).click();await page.getByText(/Imported as a draft/).waitFor();
+      const page=await browser.newPage();await page.goto(studio);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();await page.getByRole('heading',{name:/Choose a project/}).waitFor();await page.locator('.project-row').filter({hasText:'share-source'}).click();await page.getByRole('button',{name:'Open project',exact:true}).click();await page.getByRole('heading',{name:'Flows'}).waitFor();await page.getByRole('button',{name:'Record payment record-payment',exact:true}).click();
+      const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
+      if(screenshots)await mkdir(screenshots,{recursive:true});
+      const access=page.getByRole('link',{name:'Import / export',exact:true});
+      await page.setViewportSize({width:1760,height:1120});
+      await access.click();
+      await page.getByRole('heading',{name:'Share reviewed flows'}).waitFor();
+      const review=page.getByRole('button',{name:'Review export'});
+      const download=page.getByRole('button',{name:'Download JSON bundle'});
+      const manifest=page.getByRole('region',{name:'Flow export preview'});
+      assert.equal(await download.isEnabled(),false,'only the reviewed manifest can be downloaded');
+      await review.click();
+      await manifest.getByText(/Linked flows: create-invoice/).waitFor();
+      if(screenshots)await page.screenshot({path:path.join(screenshots,'import-export-desktop.png')});
+      const includeLayout=page.getByRole('checkbox',{name:/Include diagram layout/});
+      await includeLayout.focus();
+      await page.keyboard.press('Space');
+      assert.equal(await includeLayout.isChecked(),false);
+      await manifest.getByText(/Review export to see the root flow/).waitFor();
+      assert.equal(await download.isEnabled(),false,'changing layout invalidates the earlier manifest');
+      await review.click();
+      await manifest.getByText(/Canvas layout: Not included/).waitFor();
+      const downloadPromise=page.waitForEvent('download');
+      await download.click();
+      const saved=await downloadPromise;
+      assert.equal(saved.suggestedFilename(),'umb-record-payment.flow.json');
+      const exported=JSON.parse(await readFile((await saved.path())!,'utf8'));
+      assert.equal(exported.root_workflow_id,'record-payment');
+      assert.deepEqual(exported.workflows.map((item:any)=>item.id),['create-invoice','record-payment']);
+      for(const key of ['layout','configuration','environment','history','evidence'])assert(!(key in exported));
+
+      await page.getByRole('button',{name:/Choose another project/}).click();
+      await page.getByRole('heading',{name:/Choose a project/}).waitFor();
+      await page.locator('.project-row').filter({hasText:'share-ui-target'}).click();
+      await page.getByRole('button',{name:'Open project',exact:true}).click();
+      await page.getByRole('heading',{name:'Share reviewed flows'}).waitFor();
+      const file=page.locator('input[aria-label="Choose UMB flow bundle"]');
+      const validate=page.getByRole('button',{name:'Validate choices'});
+      const importButton=page.getByRole('button',{name:'Import to draft'});
+      await file.setInputFiles({name:'malformed.json',mimeType:'application/json',buffer:Buffer.from('{broken')});
+      await page.getByRole('alert').getByText(/Choose a valid UMB JSON flow bundle/).waitFor();
+      await file.setInputFiles({name:'payment.flow.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(bundle))});
+      await page.getByRole('region',{name:'Flow bundle review'}).waitFor();
+      const screenSelect=page.locator('[id="bundle-choice-screen:billing-home"]');
+      const mappedScreen=page.locator('[id="bundle-id-screen:billing-home"]');
+      assert.equal(await screenSelect.isEnabled(),true,'new screens can be mapped from the UI');
+      await screenSelect.selectOption('map');
+      await mappedScreen.fill('unknown-screen');
+      await validate.click();
+      await page.locator('.bundle-preview [role="status"], .sharing .share-errors').first().waitFor();
+      assert.equal(await importButton.isEnabled(),false);
+      assert.equal(await mappedScreen.inputValue(),'unknown-screen','failed validation preserves the operator’s choices');
+      for(const width of [900,390]){
+        await page.setViewportSize({width,height:844});
+        assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`No page overflow at ${width}px`);
+      }
+      if(screenshots){await page.locator('.sharing-head').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(screenshots,'import-export-mobile.png')});}
+      await mappedScreen.fill('payment-home');
+      await validate.click();
+      await page.getByText('billing-home/invoice-id',{exact:true}).waitFor();
+      const elementSelect=page.locator('[id="bundle-choice-element:billing-home/invoice-id"]');
+      await elementSelect.selectOption('map');
+      await page.locator('[id="bundle-id-element:billing-home/invoice-id"]').fill('invoice-number');
+      await validate.click();
+      await page.getByText('Bundle checks passed. Import saves a draft only; nothing is activated.').waitFor();
+      await importButton.click();
+      await page.getByText(/Imported as a draft/).waitFor();
+      assert.equal(uiTarget.store.getByTypeKey('workflow','record-payment'),null);
     }finally{await browser.close();}
   }finally{await stop?.();for(const store of stores)store.close();await rm(root,{recursive:true,force:true});}
 });
