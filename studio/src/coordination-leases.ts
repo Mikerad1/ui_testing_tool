@@ -29,6 +29,7 @@ type Lease = {
       @if (actionError()) { <p class="error" role="alert">{{actionError()}}</p> }
       @if (notice()) { <p class="notice" role="status">{{notice()}}</p> }
       @if (!leases() && !error()) { <p class="empty" role="status">Loading active leases…</p> }
+      @if (error() && leases()?.length) { <p class="stale">Showing the last successful refresh. Refresh before ending a lease.</p> }
       @if (leases(); as rows) {
         @if (!rows.length && !error()) { <p class="empty">No active leases. Agents can acquire one when they need a resource.</p> }
         @else if (rows.length) {
@@ -37,16 +38,16 @@ type Lease = {
               <li>
                 <div class="resource">
                   <strong>{{scope(lease)}}</strong>
-                  @if (lease.project_wide) { <small>Project-wide · exclusive</small> }
+                  @if (lease.project_wide) { <small>Project-wide <span class="badge exclusive">Exclusive</span></small> }
                   @else {
                     <ul class="claims" aria-label="Resource claims">
-                      @for (claim of lease.resources; track claim.resource) { <li>{{claim.resource}} · {{claim.mode}}</li> }
+                      @for (claim of lease.resources; track claim.resource) { <li>{{claim.resource}} <span class="badge" [class.exclusive]="claim.mode === 'exclusive'">{{claim.mode}}</span></li> }
                     </ul>
                   }
                 </div>
                 <div class="holder">
                   <strong>{{lease.holder_label}}</strong>
-                  <small>Session {{lease.holder_ref}} · {{lease.busy ? 'Working' : 'Idle'}}</small>
+                  <small>Session {{lease.holder_ref}} · {{lease.busy ? 'Working · cannot end yet' : 'Idle'}}</small>
                 </div>
                 <div class="times">
                   <small>Acquired {{lease.acquired_at | date:'short'}}</small>
@@ -58,41 +59,26 @@ type Lease = {
           </ul>
         }
       }
+      <p class="end-help">Ending a lease doesn’t stop its agent. The agent must acquire a new lease before using the browser again.</p>
       <dialog #endDialog aria-labelledby="end-title" aria-describedby="end-details" (close)="pending.set(null)" (cancel)="onCancel($event)">
         @if (pending(); as lease) {
           <h3 id="end-title">End this lease?</h3>
           <p id="end-details"><strong>{{lease.holder_label}} ({{lease.holder_ref}})</strong> will lose its claim on <strong>{{scope(lease)}}</strong>. This won’t stop the agent. It must explicitly acquire a new lease before using the browser again.</p>
+          @if (!canEnd(lease)) { <p role="status">The lease is no longer idle or active. Close this dialog and refresh.</p> }
           <footer>
             <button uiButton class="refresh" type="button" autofocus [disabled]="ending()" (click)="endDialog.close()">Keep lease</button>
-            <button uiButton class="end" type="button" [disabled]="ending()" (click)="endLease(lease, endDialog, refreshButton)">{{ending() ? 'Ending…' : 'End this lease'}}</button>
+            <button uiButton class="end" type="button" [disabled]="ending() || !!error() || !canEnd(lease)" (click)="endLease(lease, endDialog, refreshButton)">{{ending() ? 'Ending…' : 'End this lease'}}</button>
           </footer>
         }
       </dialog>
     </section>
+    <aside class="lease-guide" aria-label="Lease behavior">
+      <h3>Lease behavior</h3>
+      <p><span class="badge">Shared</span> Compatible claims can coexist.</p>
+      <p><span class="badge exclusive">Exclusive</span> Competing claims wait until released.</p>
+    </aside>
   `,
-  styles: [`
-    :host{display:block;color:#e8eeeb}
-    section{padding:12px 0 18px;border-bottom:1px solid #354b52}
-    header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
-    h2,h3{font-size:16px;line-height:1.2;margin:0;color:#f2f1e9}
-    p{font-size:13px;line-height:1.55;margin:5px 0;color:#b2c4c7;max-width:70ch}
-    .leases,.claims{list-style:none;padding:0}
-    .leases{margin:12px 0 0;border-top:1px solid #354b52}
-    .leases>li{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.85fr) minmax(0,.85fr) auto;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid #354b52}
-    .leases>li:last-child{border-bottom:0;padding-bottom:0}
-    strong{font-size:13px;overflow-wrap:anywhere}
-    small,.claims>li{display:block;color:#b2c4c7;font-size:12px;line-height:1.55;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-    .claims{margin:3px 0 0}
-    button{font:inherit;font-size:12px;min-height:32px;white-space:nowrap;padding:0 10px;border:1px solid #47616a;border-radius:5px;cursor:pointer}
-    .refresh{color:#ecdfd0;background:#233a45}.refresh:hover:not(:disabled){background:#2f4853}
-    .end{color:#ffd1bd;background:#40292b;border-color:#86554f}.end:hover:not(:disabled){background:#5f3534}
-    button:focus-visible{outline:2px solid #f2b185;outline-offset:3px}button:disabled{opacity:.58;cursor:default}
-    .empty,.error,.notice{margin:12px 0 0}.error{color:#ffbaaa}.notice{color:#b5e2c8}
-    dialog{color:#e8eeeb;background:#182c36;border:1px solid #47616a;border-radius:12px;padding:20px;width:min(420px,calc(100% - 32px));box-sizing:border-box}
-    dialog::backdrop{background:#080d13b8}dialog footer{justify-content:flex-end;margin-top:16px}
-    @media(max-width:700px){button{min-height:40px}.leases>li{grid-template-columns:minmax(0,1fr) auto;gap:6px 12px}.resource,.holder{grid-column:1}.times{grid-column:1}.leases>li>button{grid-column:2;grid-row:1 / span 3}}
-    @media(max-width:420px){header{align-items:flex-start;flex-direction:column}}
-  `],
+  styleUrl: './coordination-leases.css',
 })
 export class CoordinationLeasesComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) projectId = '';
@@ -126,7 +112,9 @@ export class CoordinationLeasesComponent implements OnChanges, OnDestroy {
   scope(lease: Lease): string {
     return lease.kind === 'project' ? 'Whole project' : `${lease.kind === 'scope' ? 'Scope' : 'Workflow'} · ${lease.selector}`;
   }
+  canEnd(lease: Lease): boolean { return this.leases()?.some(row => row.lease_id === lease.lease_id && !row.busy) ?? false; }
   showConfirm(lease: Lease, dialog: HTMLDialogElement): void {
+    if (this.error() || !this.canEnd(lease)) return;
     this.pending.set(lease); this.actionError.set('');
     // Render the inline confirmation before the browser chooses an initial focus target.
     setTimeout(() => { if (dialog.isConnected && this.pending()?.lease_id === lease.lease_id && !dialog.open) dialog.showModal(); });
@@ -149,7 +137,7 @@ export class CoordinationLeasesComponent implements OnChanges, OnDestroy {
     } finally { if (this.revision === revision) this.loading.set(false); }
   }
   async endLease(lease: Lease, dialog: HTMLDialogElement, refreshButton: HTMLButtonElement): Promise<void> {
-    if (this.ending() || this.pending()?.lease_id !== lease.lease_id) return;
+    if (this.ending() || this.error() || !this.canEnd(lease) || this.pending()?.lease_id !== lease.lease_id) return;
     const revision = ++this.revision, project = this.projectId;
     this.loading.set(false); this.ending.set(true); this.error.set(''); this.notice.set(''); this.actionError.set('');
     let endError = '';

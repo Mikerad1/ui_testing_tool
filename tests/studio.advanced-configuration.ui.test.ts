@@ -82,8 +82,24 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert(await page.getByRole('list', { name: 'Playwright test files' }).evaluate(element => element.scrollWidth <= element.clientWidth + 1));
     await page.setViewportSize({ width: 1280, height: 800 });
 
+    const snapshots = process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    const coordinationShots = snapshots && process.env.UMB_STUDIO_SCREENSHOT_SCREEN === 'coordination' ? snapshots : undefined;
+    if (coordinationShots) await mkdir(coordinationShots, { recursive: true });
+    let finishInitialLeaseLoad!: () => void;
+    const waitForLoading = new Promise<void>(resolve => { finishInitialLeaseLoad = resolve; });
+    await page.route('**/studio/api/coordination/leases', async route => {
+      await waitForLoading;
+      await route.fulfill({status: 503, json: {message: 'Fixture refresh failure'}});
+    }, { times: 1 });
     await page.getByRole('link', { name: 'Coordination', exact: true }).click();
     const panel = page.getByRole('region', { name: 'Active leases' });
+    const refresh = panel.getByRole('button', { name: 'Refresh leases' });
+    try {
+      await panel.getByRole('status').filter({ hasText: 'Loading active leases' }).waitFor();
+      assert.equal(await refresh.isEnabled(), false);
+    } finally { finishInitialLeaseLoad(); }
+    await panel.getByRole('alert').getByText(/Refresh to try again/).waitFor();
+    await refresh.click();
     await panel.getByText('No active leases.', { exact: false }).waitFor();
     const connectAgent = async (clientName: string, projectId: string) => {
       const client = new Client({ name: clientName, version: '1.0.0' });
@@ -116,12 +132,25 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal((await endAsOperator({ ...exact, lease_id: betaLease.lease_id })).status, 409, 'operator cannot end a lease outside the selected project');
     await panel.getByRole('button', { name: 'Refresh leases' }).click();
     await panel.getByText('Fixture QA agent', { exact: true }).waitFor();
-    await page.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'lease details fit without horizontal scrolling on mobile');
-    await panel.getByRole('button', { name: 'End lease', exact: true }).click();
-    await page.getByRole('dialog', { name: 'End this lease?' }).waitFor();
+    await panel.getByText('Exclusive', {exact: true}).waitFor();
+    if (coordinationShots) {
+      await page.setViewportSize({ width: 1760, height: 1120 });
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(coordinationShots, 'coordination-desktop.png')});
+    }
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
+      assert(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+    }
+    const coordinationEnd = panel.getByRole('button', { name: 'End lease', exact: true });
+    await coordinationEnd.press('Enter');
+    const mobileDialog = page.getByRole('dialog', { name: 'End this lease?' });
+    await mobileDialog.waitFor();
+    await mobileDialog.getByText(/It must explicitly acquire a new lease/).waitFor();
+    if (coordinationShots) await page.screenshot({path: path.join(coordinationShots, 'coordination-mobile.png')});
     await page.keyboard.press('Escape');
-    assert.equal(await page.getByRole('dialog', { name: 'End this lease?' }).count(), 0);
+    assert.equal(await mobileDialog.count(), 0);
     await page.setViewportSize({ width: 1280, height: 800 });
     assert.equal(await panel.getByText('Private beta agent').count(), 0);
     const view = await page.evaluate(async () => (await fetch('/studio/api/coordination/leases')).json());
@@ -157,12 +186,16 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.locator('umb-coordination-configuration summary').filter({ hasText: 'Screen resource rules' }).click();
     await page.getByRole('button', { name: '+ Screen rule' }).click();
     await page.getByRole('button', { name: '+ Claim' }).click();
+    assert.equal(await page.getByRole('combobox', { name: 'Claim mode' }).inputValue(), 'exclusive');
     await page.getByRole('button', { name: 'Review impact' }).click();
+    const ruleReview = page.getByRole('region', { name: 'Review coordination changes' });
+    await ruleReview.getByText(/active sessions and leases are left untouched/).waitFor();
     await page.getByRole('button', { name: 'Save reviewed rules' }).click();
     await page.getByText('Coordination YAML was saved', { exact: false }).waitFor({ state: 'visible' });
     const coordination = await readFile(path.join(root, 'alpha/umb-coordination.yaml'), 'utf8');
     assert.match(coordination, /resource: invoice/);
     assert.match(coordination, /home:/);
+    assert.equal((await runTool(alpha, 'coordination_list')).data.active_leases[0].lease_id, replacement.data.lease_id, 'saving rules leaves the active lease untouched');
 
     await page.getByRole('link', { name: 'QA policy', exact: true }).click();
     await page.getByLabel('Jira', { exact: true }).check();
@@ -208,7 +241,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(JSON.stringify(qaResponse).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(qaResponse).includes('STUDIO_UI_JIRA_TOKEN'), true, 'the environment-variable name is an authored reference, not its resolved value');
 
-    const screenshots = process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    const screenshots = process.env.UMB_STUDIO_SCREENSHOT_SCREEN === 'coordination' ? undefined : snapshots;
     if (screenshots) {
       await mkdir(screenshots, { recursive: true });
       await page.setViewportSize({ width: 1760, height: 1120 });
