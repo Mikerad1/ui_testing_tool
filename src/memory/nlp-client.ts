@@ -10,7 +10,7 @@ import {
 } from './nlp-protocol.js';
 
 type SpawnFunction = (file: string, args: string[], options: SpawnOptions) => ChildProcess;
-export type NlpClientOptions = { executable: string; args: string[]; timeoutMs?: number; spawnProcess?: SpawnFunction };
+export type NlpClientOptions = { executable: string; args: string[]; timeoutMs?: number; healthTimeoutMs?: number; spawnProcess?: SpawnFunction };
 type Pending = { resolve: (response: NlpResponse) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; sourceText?: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
@@ -79,10 +79,12 @@ export class NlpClient {
   private closed = false;
   private ready = false;
   private readonly timeoutMs: number;
+  private readonly healthTimeoutMs: number;
 
   constructor(options: NlpClientOptions) {
     if (!options.executable || !path.isAbsolute(options.executable) || !Array.isArray(options.args) || options.args.some(arg => typeof arg !== 'string')) throw new Error(NLP_GENERIC_ERROR);
     this.timeoutMs = options.timeoutMs ?? NLP_TIMEOUT_MS;
+    this.healthTimeoutMs = options.healthTimeoutMs ?? this.timeoutMs;
     const env: NodeJS.ProcessEnv = {};
     for (const key of ['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL']) {
       const value = process.env[key];
@@ -120,7 +122,13 @@ export class NlpClient {
   async shutdown(): Promise<void> {
     if (this.closed) return;
     try { await this.request({ version: NLP_PROTOCOL_VERSION, id: randomUUID(), op: 'shutdown' }); } catch { /* teardown remains best-effort */ }
+    this.abort();
+  }
+
+  abort(): void {
     this.closed = true;
+    this.ready = false;
+    this.failAll();
     this.child.stdin?.end();
     if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill();
   }
@@ -133,7 +141,7 @@ export class NlpClient {
       const timer = setTimeout(() => {
         this.pending.delete(request.id);
         reject(new Error(NLP_GENERIC_ERROR));
-      }, this.timeoutMs);
+      }, request.op === 'health' ? this.healthTimeoutMs : this.timeoutMs);
       this.pending.set(request.id, { resolve, reject, timer, sourceText });
       try { this.child.stdin?.write(line, error => { if (error) this.failAll(); }); }
       catch { this.failAll(); }

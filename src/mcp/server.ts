@@ -21,6 +21,7 @@ import type { LearningWriter } from '../memory/learning-writer.js';
 import { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
+import { retryDeferredKnowledge } from '../knowledge/recovery.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
@@ -94,7 +95,7 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
@@ -637,6 +638,22 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     return session;
   }
 
+  const startDeferredRecovery = () => projects.filter(project => options.deferredKnowledge?.has(project.config.project.id) && project.learningWriter).map(project => {
+    const id = project.config.project.id;
+    let recovered = false;
+    const stopRecovery = retryDeferredKnowledge(async () => {
+      if (closing || !project.config.memory.persistent_learning_writes) return;
+      const manager = studioDraftManagers.get(id);
+      const reload = async () => {
+        if (closing || !project.config.memory.persistent_learning_writes) return;
+        await reconcile(project.knowledgeRoot, project.store, project.learningWriter!);
+        recovered = true;
+      };
+      if (manager) await manager.runExclusive(reload); else await reload();
+    }, () => { if (recovered) console.error(`Knowledge recovered for project ${id}; persistent learning writes are available.`); },
+    () => console.error(`Knowledge retry stopped for project ${id}; validate the project YAML before reloading. The last valid graph remains active.`));
+    return stopRecovery;
+  });
   if (options.stdio) {
     const session = createSession();
     session.id = randomUUID();
@@ -644,11 +661,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     const transport = new StdioServerTransport();
     session.transport = transport;
     await session.server.connect(transport);
+    const recoveryStops = startDeferredRecovery();
     let stopped = false;
     return async () => {
       if (stopped) return;
       stopped = true;
       closing = true;
+      await Promise.all(recoveryStops.map(stop => stop()));
       await transport.close();
       if (activeToolCalls > 0) await new Promise<void>(resolve => { toolDrain = resolve; });
       for (;;) { const queued = browserQueue; await queued; if (queued === browserQueue) break; }
@@ -1390,10 +1409,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       }
     }catch{closing=true;await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));await new Promise<void>(resolve=>http.close(()=>resolve()));throw Error('Knowledge watcher could not start safely');}
   }
+  const recoveryStops = startDeferredRecovery();
   return async () => {
     closing = true;
     const listenerClosed = new Promise<void>((resolve, reject) => http.close(e => e ? reject(e) : resolve()));
-    await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));
+    await Promise.all([...knowledgeWatchers.map(watcher=>watcher.close()), ...recoveryStops.map(stop=>stop())]);
     if (pendingInitializers > 0) await new Promise<void>(resolve => { initializationDrain = resolve; });
     if(activePosts>0)await new Promise<void>(resolve=>{postDrain=resolve;});
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }

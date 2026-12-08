@@ -4,6 +4,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
 import { NlpClient } from './nlp-client.js';
+import { RecoveringNlp } from './recovering-nlp.js';
 import { LearningWriter, type NlpProcessor } from './learning-writer.js';
 import type { Store } from './store.js';
 
@@ -55,12 +56,12 @@ function createWriter(
   config: Config,
   options: { nlp?: NlpProcessor; patternsFile?: string; analysisOnly?: boolean } = {},
 ): LearningWriter {
-  const writesEnabled = persistentLearningWritesEnabled(config);
-  let nlp = (writesEnabled || options.analysisOnly) ? options.nlp : undefined;
-  if ((writesEnabled || options.analysisOnly) && !nlp) {
+  const writesEnabled = () => persistentLearningWritesEnabled(config);
+  const nlp = options.nlp ?? new RecoveringNlp(() => {
     const runtime = resolveNlpRuntime(config, import.meta.url, options.patternsFile);
-    if (runtime) try { nlp = new NlpClient(runtime); } catch { nlp = undefined; }
-  }
+    if (!runtime) return;
+    try { return new NlpClient({ ...runtime, healthTimeoutMs: 45_000 }); } catch { return; }
+  });
   return new LearningWriter(store, nlp, writesEnabled, Boolean(options.analysisOnly), MEMORY_BACKFILL_ENABLED);
 }
 

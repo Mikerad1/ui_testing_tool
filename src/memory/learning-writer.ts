@@ -36,29 +36,29 @@ function asRecord(value: unknown): Record<string, unknown> {
 export class LearningWriter {
   private ready = false;
   private closed = false;
+  private checking?: Promise<void>;
   private healthResponse:HealthResponse|undefined;
 
   constructor(
     private readonly store: Store,
     private readonly nlp: NlpProcessor | undefined,
-    private readonly writesEnabled = true,
+    private readonly writesEnabled: boolean | (() => boolean) = true,
     private readonly analysisOnly = false,
     private readonly backfillEnabled = false,
   ) {}
 
   async ensureReady(): Promise<void> {
-    if (!this.writesEnabled && !this.analysisOnly) throw new Error(NLP_GENERIC_ERROR);
+    if (!this.canWrite() && !this.analysisOnly) throw new Error(NLP_GENERIC_ERROR);
     if (this.closed) throw new Error(NLP_GENERIC_ERROR);
     if (this.ready) return;
     if (!this.nlp) throw new Error(NLP_GENERIC_ERROR);
-    try {
-      const response = await this.nlp.health();
+    this.checking ??= this.nlp.health().then(response => {
       this.validateHealthResponse(response);
+      if (this.closed) throw new Error(NLP_GENERIC_ERROR);
       this.healthResponse=response;
-      this.ready = true;
-    } catch {
-      throw new Error(NLP_GENERIC_ERROR);
-    }
+      this.ready=true;
+    }).catch(() => { throw new Error(NLP_GENERIC_ERROR); }).finally(() => { this.checking=undefined; });
+    await this.checking;
   }
 
   private validateHealthResponse(response:HealthResponse):void{
@@ -82,7 +82,7 @@ export class LearningWriter {
   async validateYamlDocument(value:unknown,context:YamlPreparationContext,validateDocument:(value:unknown)=>unknown):Promise<ValidatedYamlDocument>{
     const validated=validateDocument(value);
     const text=JSON.stringify(validated);
-    if(typeof text!=='string'||Buffer.byteLength(text,'utf8')>NLP_MAX_TEXT_BYTES)throw new Error(NLP_GENERIC_ERROR);
+    if(typeof text!=='string'||Buffer.byteLength(text,'utf8')>NLP_MAX_TEXT_BYTES)throw new InputPreparationError();
     const contentHash=hashJson(validated),preparationKey=this.yamlPreparationKey(context.projectionVersion);
     const fingerprint:YamlRecordFingerprint={document_kind:context.documentKind,document_id:context.documentId,source_path:context.sourcePath,raw_hash:context.rawHash,content_hash:contentHash,preparation_key:preparationKey};
     return{value:validated,text,fingerprint};
@@ -125,6 +125,7 @@ export class LearningWriter {
     const safe = asRecord(prepared.value);
     const attributes = safe.attributes === undefined ? {} : asRecord(safe.attributes);
     try {
+      this.assertWritable();
       return storeLearningCommit.mcpNode(this.store, {observation:this.observation('mcp_node',prepared,observationId),
         type: safe.type as string,
         stable_key: safe.stable_key as string,
@@ -155,6 +156,7 @@ export class LearningWriter {
     const safe = asRecord(prepared.value);
     const attributes = safe.attributes === undefined ? {} : asRecord(safe.attributes);
     try {
+      this.assertWritable();
       return storeLearningCommit.mcpEdge(this.store, {observation:this.observation('mcp_edge',prepared,observationId),
         from_id: safe.from_id as string,
         to_id: safe.to_id as string,
@@ -243,7 +245,8 @@ export class LearningWriter {
     }
   }
 
-  private assertWritable():void{if(!this.writesEnabled)throw new Error(NLP_GENERIC_ERROR);}
+  private canWrite():boolean{return typeof this.writesEnabled==='function'?this.writesEnabled():this.writesEnabled;}
+  private assertWritable():void{if(!this.canWrite())throw new Error(NLP_GENERIC_ERROR);}
   assertBackfillEnabled():void{if(!this.backfillEnabled)throw new Error(NLP_GENERIC_ERROR);this.assertWritable();}
 
   private async analyze(text:string):Promise<AnalyzeResponse>{
@@ -251,7 +254,7 @@ export class LearningWriter {
       const response=await this.nlp!.analyze(text);
       this.validateAnalyzeResponse(response,text);
       return response;
-    }catch{throw new Error(NLP_GENERIC_ERROR);}
+    }catch{this.ready=false;throw new Error(NLP_GENERIC_ERROR);}
   }
 
   private validateAnalyzeResponse(response:AnalyzeResponse,text:string):void{
