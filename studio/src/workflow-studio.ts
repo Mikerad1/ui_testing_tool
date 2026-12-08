@@ -377,7 +377,7 @@ const pageGroups = [
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
         <umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">
         <umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration>
       </section>
       @if (page() === 'qa-history') {

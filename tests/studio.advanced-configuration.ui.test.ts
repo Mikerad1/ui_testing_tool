@@ -71,6 +71,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByLabel('Operator code').fill(operatorCode);
     await page.getByRole('button', { name: 'Open Studio' }).click();
     await page.getByRole('button', { name: /Alpha/ }).click();
+    await page.getByRole('button', { name: 'Open project', exact: true }).click();
 
     await page.getByRole('link', { name: 'QA history', exact: true }).click();
     await page.getByRole('button', { name: /QA-42/ }).click();
@@ -171,13 +172,33 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByLabel('Repository project / owner').fill('team');
     await page.getByLabel('Repository', { exact: true }).fill('app');
     await page.getByLabel('Enable project QA').check();
-    await page.getByText(/Test environments/, { exact: false }).click();
     await page.getByRole('button', { name: '+ Test environment' }).click();
-    await page.getByLabel('ID', { exact: true }).fill('qa-staging');
+    const environmentId = page.getByLabel('ID', { exact: true });
+    const safeData = page.getByLabel('Safe test data confirmed', { exact: true });
+    const reviewQa = page.getByRole('button', { name: 'Review impact' });
+    const saveQa = page.getByRole('button', { name: 'Save reviewed QA settings' });
+    const confirmQa = page.getByLabel(/I reviewed the added\/changed external provider/);
+    const alphaConfigPath = path.join(root, 'alpha/umb.config.yaml');
+    const yamlBeforeQa = await readFile(alphaConfigPath, 'utf8');
+    await environmentId.fill('production');
     await page.getByLabel('Base URL', { exact: true }).fill('https://staging.example.test');
-    await page.getByRole('button', { name: 'Review impact' }).click();
-    await page.getByLabel(/I reviewed the added\/changed external provider/).check();
-    await page.getByRole('button', { name: 'Save reviewed QA settings' }).click();
+    assert.equal(await safeData.isChecked(), false);
+    assert.equal(await reviewQa.isEnabled(), false, 'every new environment needs explicit safe-data acknowledgment');
+    await safeData.check();
+    await reviewQa.click();
+    assert.equal(await saveQa.isEnabled(), false, 'scope changes require explicit confirmation');
+    await confirmQa.check();
+    const [rejectedProduction] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
+      saveQa.click(),
+    ]);
+    assert(!rejectedProduction.ok(), 'production is rejected by the actual Studio API');
+    assert.equal((await rejectedProduction.json()).error, "validation_failed");
+    assert.equal(await readFile(alphaConfigPath, 'utf8'), yamlBeforeQa);
+    await environmentId.fill('qa-staging');
+    await reviewQa.click();
+    await confirmQa.check();
+    await saveQa.click();
     await page.getByText('Reviewed QA settings saved', { exact: false }).waitFor({ state: 'visible' });
     const alphaConfig = parseConfigYaml(await readFile(path.join(root, 'alpha/umb.config.yaml'), 'utf8'));
     assert.equal(alphaConfig.qa?.enabled, true);
@@ -187,15 +208,35 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(JSON.stringify(qaResponse).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(qaResponse).includes('STUDIO_UI_JIRA_TOKEN'), true, 'the environment-variable name is an authored reference, not its resolved value');
 
-    await page.getByText('GitHub Projects board', { exact: true }).click();
+    const screenshots = process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    if (screenshots) {
+      await mkdir(screenshots, { recursive: true });
+      await page.setViewportSize({ width: 1760, height: 1120 });
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({ path: path.join(screenshots, 'qa-policy-desktop.png') });
+    }
+    const githubSource = page.getByRole('button', { name: /GitHub Projects.*Use one project board/ });
+    await githubSource.press('Enter');
+    await page.getByRole('button', { name: /GitHub Projects.*Use one project board/, pressed: true }).waitFor();
+    assert.equal(await page.getByLabel('Use a GitHub Projects board').isChecked(), false, 'opening its settings does not enable it');
     await page.getByLabel('Use a GitHub Projects board').check();
     await page.getByLabel('Board owner', { exact: true }).fill('acme');
     await page.getByRole('combobox', { name: /Owner type/ }).selectOption('user');
     await page.locator('umb-qa-configuration').getByRole('spinbutton', { name: /Board number/ }).fill('7');
-    await page.getByLabel('Allowed repositories').fill('acme/app');
+    await page.getByLabel('Allowed repositories').fill('wrong-format');
     await page.getByLabel(/Evidence publishing credential variable/).fill('STUDIO_UI_GITHUB_WRITE_TOKEN');
     await page.getByRole('button', { name: 'Review impact' }).click();
     await page.getByLabel(/I reviewed the added\/changed external provider/).check();
+    const [invalidBoard] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
+      saveQa.click(),
+    ]);
+    assert(!invalidBoard.ok(), 'invalid repository allowlist cannot be saved');
+    assert.equal(parseConfigYaml(await readFile(alphaConfigPath, 'utf8')).qa?.github_projects, undefined);
+    await page.getByLabel('Allowed repositories').fill('acme/app');
+    await page.getByLabel('Allowed repositories').press('Tab');
+    await reviewQa.click();
+    await confirmQa.check();
     const [savedBoard] = await Promise.all([
       page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
       page.getByRole('button', { name: 'Save reviewed QA settings' }).click(),
@@ -205,6 +246,15 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     const boardConfig = parseConfigYaml(await readFile(path.join(root, 'alpha/umb.config.yaml'), 'utf8'));
     assert.deepEqual(boardConfig.qa?.github_projects, { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/app'], report_credential_env: 'STUDIO_UI_GITHUB_WRITE_TOKEN' });
 
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
+    }
+    if (screenshots) {
+      await page.locator('#qa-issue-source').scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(screenshots, 'qa-policy-mobile.png') });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByRole('link', { name: 'Shared instance', exact: true }).click();
     const betaCheckbox = page.locator('.instance-panel .project input').nth(1);
     await betaCheckbox.uncheck();

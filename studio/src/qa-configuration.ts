@@ -8,7 +8,7 @@ type ProviderId = 'jira' | 'azure_devops' | 'github';
 type QaProvider = { id: ProviderId; endpoint: string; credential_env?: string; acceptance_criteria_field_ids?: string[] };
 type Repository = { provider: 'azure_devops' | 'github'; project_id: string; repository: string };
 type Mapping = { project_id: string; repositories: Repository[] };
-type Environment = { id: string; base_url: string; classification: 'local' | 'test' | 'staging'; safe_test_data: true };
+type Environment = { id: string; base_url: string; classification: 'local' | 'test' | 'staging'; safe_test_data: boolean };
 type GitHubBoard = { owner: string; owner_type: 'organization'|'user'; number: number; repositories: string[]; report_credential_env?: string };
 type Qa = {
   github_projects?: GitHubBoard;
@@ -36,16 +36,30 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="qa-panel" aria-label="QA configuration">
-      <header><div><h3>QA integrations &amp; policy</h3><p>Typed local configuration. Studio never contacts a provider or model.</p></div><button uiButton type="button" (click)="reload()" [disabled]="busy()">Refresh</button></header>
+      <header><div><h2>QA policy</h2><p>Configure issue sources, safe test environments, model use, and run limits for this project.</p></div><button uiButton type="button" (click)="reload()" [disabled]="busy()">Refresh</button></header>
       @if (error()) { <p class="alert" role="alert">{{error()}}</p> }
       @if (notice()) { <p class="notice" role="status">{{notice()}}</p> }
       @if (draftBlocking()) { <p class="alert">Save or discard the open Studio draft before applying QA settings.</p> }
       @if (qa(); as q) {
-        <div class="meta">Project <b>{{projectId}}</b> · Revision <code>{{sourceRevision().slice(0,12)}}</code> · Process restart required</div>
-        <label class="check"><input type="checkbox" [checked]="q.enabled" (change)="setEnabled(checked($event))" [disabled]="disabled || busy()"> Enable project QA</label>
-        <p class="help">Provider credentials remain environment-backed. Enabling QA does not fetch source data, test credentials, or start a run.</p>
+        <div class="meta"><span class="badge positive">Project scoped</span><b>{{projectId}}</b><label class="check"><input type="checkbox" [checked]="q.enabled" (change)="setEnabled(checked($event))" [disabled]="disabled || busy()"> Enable project QA</label><span>Validated YAML · activates after intentional restart</span></div>
 
-        <details open><summary>Providers and repository mappings</summary>
+        <div class="qa-grid">
+          <div class="qa-column">
+            <section class="settings-card" aria-labelledby="qa-issue-source">
+              <h3 id="qa-issue-source">Issue source</h3>
+              <p>Choose the settings to review. Switching views does not change enabled providers.</p>
+              <div class="source-picker" role="group" aria-labelledby="qa-issue-source">
+                <button uiButton type="button" [attr.aria-pressed]="sourcePanel() === 'jira'" (click)="sourcePanel.set('jira')">
+                  <strong>Jira</strong><span class="badge" [class.positive]="hasProvider('jira')">{{hasProvider('jira') ? 'Configured' : 'Not configured'}}</span>
+                  <small>Use Jira tickets and link source repositories through project mappings.</small>
+                </button>
+                <button uiButton type="button" [attr.aria-pressed]="sourcePanel() === 'github'" (click)="sourcePanel.set('github')">
+                  <strong>GitHub Projects</strong><span class="badge" [class.positive]="!!q.github_projects">{{q.github_projects ? 'Configured' : 'Not configured'}}</span>
+                  <small>Use one project board and its repository allowlist.</small>
+                </button>
+              </div>
+              @if (sourcePanel() === 'jira') {
+        <div class="source-form" id="qa-jira-settings"><h4>Jira connection and repository mappings</h4>
           <div class="picker">@for (provider of providers; track provider.id) { <label><input type="checkbox" [checked]="hasProvider(provider.id)" (change)="toggleProvider(provider.id,checked($event))" [disabled]="disabled || busy()"> {{provider.label}}</label> }</div>
           @for (provider of q.sources?.providers ?? []; track provider.id) {
             <section class="record"><header><b>{{labelFor(provider.id)}}</b><button type="button" class="remove" (click)="removeProvider(provider.id)" [disabled]="disabled || busy()">Remove</button></header>
@@ -67,9 +81,11 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
             </section>
           }
           <button type="button" class="minor" (click)="addMapping()" [disabled]="disabled || busy()">+ Jira project mapping</button>
-        </details>
+        </div>
 
-        <details [open]="!!q.github_projects"><summary>GitHub Projects board</summary>
+
+              } @else {
+        <div class="source-form" id="qa-github-settings"><h4>GitHub Projects board</h4>
           <p class="help">Run QA using GitHub issues on one board without Jira or Xray. Only repositories listed here are allowed.</p>
           <label class="check"><input type="checkbox" [checked]="!!q.github_projects" (change)="toggleGithubBoard(checked($event))" [disabled]="disabled || busy()"> Use a GitHub Projects board</label>
           @if (q.github_projects; as board) {
@@ -81,9 +97,60 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
               <label>Evidence publishing credential variable <span>(optional)</span><input autocomplete="off" spellcheck="false" placeholder="UMB_GITHUB_ISSUES_WRITE_TOKEN" [value]="board.report_credential_env ?? ''" (change)="updateGithubBoard('report_credential_env', inputValue($event))" [disabled]="disabled || busy()"><small>Variable name only, not the token. Leave blank to disable posting. Every comment requires approval.</small></label>
             </div>
           }
+        </div>
+
+
+              }
+            </section>
+        <section class="settings-card"><h3>Test environments <span class="badge">{{q.execution.environments.length}}</span></h3>
+          <p class="help">Production-named environments are rejected. Each entry must explicitly confirm safe test data.</p>
+          @for (environment of q.execution.environments; track $index; let ei = $index) {
+            <section class="record grid"><header><b>{{environment.id || 'New test environment'}}</b><span class="badge" [class.positive]="environment.safe_test_data" [class.warning]="!environment.safe_test_data">{{environment.safe_test_data ? 'Safe data confirmed' : 'Confirm safe data'}}</span><button type="button" class="remove" (click)="removeEnvironment(ei)" [disabled]="disabled || busy()">Remove</button></header>
+              <label>ID<input [value]="environment.id" (input)="setEnvironment(ei,'id',inputValue($event))" [disabled]="disabled || busy()"></label>
+              <label>Base URL<input type="url" [value]="environment.base_url" (input)="setEnvironment(ei,'base_url',inputValue($event))" [disabled]="disabled || busy()"></label>
+              <label>Classification<select [value]="environment.classification" (change)="setEnvironment(ei,'classification',inputValue($event))" [disabled]="disabled || busy()"><option value="local">Local</option><option value="test">Test</option><option value="staging">Staging</option></select></label>
+              <label class="check"><input type="checkbox" [checked]="environment.safe_test_data" (change)="safeDataAck(ei,checked($event))" [disabled]="disabled || busy()"> Safe test data confirmed</label>
+            </section>
+          }
+          @if (unconfirmedEnvironment()) { <p class="warning-box" role="status">Confirm safe test data for every listed environment before reviewing.</p> }
+          <button type="button" class="minor" (click)="addEnvironment()" [disabled]="disabled || busy() || q.execution.environments.length >= 20">+ Test environment</button>
+        </section>
+
+
+          </div>
+          <div class="qa-column">
+            <section class="settings-card model-policy" aria-label="Model and Xray policy">
+        <details open><summary>Model and data policy <span class="badge">{{q.model ? 'Configured' : 'Not configured'}}</span></summary>
+          <label class="check"><input type="checkbox" [checked]="!!q.model" (change)="toggleModel(checked($event))" [disabled]="disabled || busy()"> Configure a QA model</label>
+          @if (q.model; as model) {
+            <label>Model endpoint<input type="url" [value]="model.endpoint" (input)="setModel('endpoint',inputValue($event))" [disabled]="disabled || busy()"><small>HTTPS, or HTTP on loopback; no credentials, query, or fragment.</small></label>
+            <label>Credential environment-variable name<input type="text" autocomplete="off" [value]="model.credential_env ?? ''" (input)="setModel('credential_env',inputValue($event))" [disabled]="disabled || busy()"></label>
+            <label class="check"><input type="checkbox" [checked]="model.external_data_policy?.allow_source_data === true" (change)="setDataSharing(checked($event))" [disabled]="disabled || busy()"> Allow QA source data to be sent to this model</label>
+            <p class="help">Remote models require this explicit opt-in. Changing destination while it is enabled requires a reviewed confirmation.</p>
+          }
         </details>
 
-        <details><summary>Limits and retention</summary>
+        <details><summary>Xray Cloud references <span class="badge">{{q.xray?.enabled ? 'Enabled' : 'Disabled'}}</span></summary>
+          <label class="check"><input type="checkbox" [checked]="!!q.xray" (change)="toggleXray(checked($event))" [disabled]="disabled || busy()"> Configure Xray</label>
+          @if (q.xray; as xray) {
+            <label class="check"><input type="checkbox" [checked]="xray.enabled" (change)="setXrayEnabled(checked($event))" [disabled]="disabled || busy()"> Enable Xray reference</label>
+            <label>Xray endpoint<input type="url" [value]="xray.endpoint" (input)="setXray('endpoint',inputValue($event))" [disabled]="disabled || busy()"><small>Only the supported Xray Cloud global endpoint is accepted.</small></label>
+            <label>Client ID environment-variable name<input type="text" autocomplete="off" [value]="xray.client_id_env ?? ''" (input)="setXray('client_id_env',inputValue($event))" [disabled]="disabled || busy()"></label>
+            <label>API key environment-variable name<input type="text" autocomplete="off" [value]="xray.api_key_env ?? ''" (input)="setXray('api_key_env',inputValue($event))" [disabled]="disabled || busy()"></label>
+          }
+        </details>
+
+
+            </section>
+            <section class="settings-card limits-overview">
+              <h3>Run limits</h3>
+              <dl class="limit-grid">
+                <div><dt>Max active runs</dt><dd>{{q.limits.max_active_runs}}</dd></div>
+                <div><dt>Run deadline</dt><dd>{{q.limits.per_run_deadline_ms / 1000}} s</dd></div>
+                <div><dt>Result retention</dt><dd>{{q.retention_days}} days</dd></div>
+                <div><dt>Max input tokens</dt><dd>{{q.limits.max_input_tokens_per_run}}</dd></div>
+              </dl>
+        <details class="settings-card"><summary>Run limits and retention</summary>
           <div class="grid">
             <label>Concurrent QA runs<input type="number" min="1" max="64" [value]="q.limits.max_active_runs" (input)="setLimit('max_active_runs',inputValue($event))" [disabled]="disabled || busy()"></label>
             <label>Run deadline (ms)<input type="number" min="1000" max="900000" [value]="q.limits.per_run_deadline_ms" (input)="setLimit('per_run_deadline_ms',inputValue($event))" [disabled]="disabled || busy()"></label>
@@ -96,53 +163,23 @@ const providerDefaults: Record<ProviderId, string> = { jira: 'https://your-domai
           </div>
         </details>
 
-        <details><summary>Model and data policy</summary>
-          <label class="check"><input type="checkbox" [checked]="!!q.model" (change)="toggleModel(checked($event))" [disabled]="disabled || busy()"> Configure a QA model</label>
-          @if (q.model; as model) {
-            <label>Model endpoint<input type="url" [value]="model.endpoint" (input)="setModel('endpoint',inputValue($event))" [disabled]="disabled || busy()"><small>HTTPS, or HTTP on loopback; no credentials, query, or fragment.</small></label>
-            <label>Credential environment-variable name<input type="text" autocomplete="off" [value]="model.credential_env ?? ''" (input)="setModel('credential_env',inputValue($event))" [disabled]="disabled || busy()"></label>
-            <label class="check"><input type="checkbox" [checked]="model.external_data_policy?.allow_source_data === true" (change)="setDataSharing(checked($event))" [disabled]="disabled || busy()"> Allow QA source data to be sent to this model</label>
-            <p class="help">Remote models require this explicit opt-in. Changing destination while it is enabled requires a reviewed confirmation.</p>
-          }
-        </details>
 
-        <details><summary>Xray Cloud references</summary>
-          <label class="check"><input type="checkbox" [checked]="!!q.xray" (change)="toggleXray(checked($event))" [disabled]="disabled || busy()"> Configure Xray</label>
-          @if (q.xray; as xray) {
-            <label class="check"><input type="checkbox" [checked]="xray.enabled" (change)="setXrayEnabled(checked($event))" [disabled]="disabled || busy()"> Enable Xray reference</label>
-            <label>Xray endpoint<input type="url" [value]="xray.endpoint" (input)="setXray('endpoint',inputValue($event))" [disabled]="disabled || busy()"><small>Only the supported Xray Cloud global endpoint is accepted.</small></label>
-            <label>Client ID environment-variable name<input type="text" autocomplete="off" [value]="xray.client_id_env ?? ''" (input)="setXray('client_id_env',inputValue($event))" [disabled]="disabled || busy()"></label>
-            <label>API key environment-variable name<input type="text" autocomplete="off" [value]="xray.api_key_env ?? ''" (input)="setXray('api_key_env',inputValue($event))" [disabled]="disabled || busy()"></label>
-          }
-        </details>
-
-        <details><summary>Test environments ({{q.execution.environments.length}})</summary>
-          <p class="help">Production-named environments are rejected. Each entry must explicitly confirm safe test data.</p>
-          @for (environment of q.execution.environments; track $index; let ei = $index) {
-            <section class="record grid"><header><b>Environment {{ei + 1}}</b><button type="button" class="remove" (click)="removeEnvironment(ei)" [disabled]="disabled || busy()">Remove</button></header>
-              <label>ID<input [value]="environment.id" (input)="setEnvironment(ei,'id',inputValue($event))" [disabled]="disabled || busy()"></label>
-              <label>Base URL<input type="url" [value]="environment.base_url" (input)="setEnvironment(ei,'base_url',inputValue($event))" [disabled]="disabled || busy()"></label>
-              <label>Classification<select [value]="environment.classification" (change)="setEnvironment(ei,'classification',inputValue($event))" [disabled]="disabled || busy()"><option value="local">Local</option><option value="test">Test</option><option value="staging">Staging</option></select></label>
-              <label class="check"><input type="checkbox" checked (change)="safeDataAck(checked($event))" [disabled]="disabled || busy()"> Safe test data confirmed</label>
+              <p>Approval gates are unchanged by this policy.</p>
             </section>
-          }
-          <button type="button" class="minor" (click)="addEnvironment()" [disabled]="disabled || busy() || q.execution.environments.length >= 20">+ Test environment</button>
-        </details>
-
-        @if (hasChanges() && !review()) { <div class="footer"><span>{{changeSummary()}} · nothing written</span><button uiButton type="button" (click)="review.set(true)" [disabled]="disabled || busy() || draftBlocking()">Review impact</button></div> }
+        @if (!review()) { <div class="footer settings-card"><span>{{hasChanges() ? changeSummary() + ' · Nothing written' : 'No changes to review'}}</span><button uiButton type="button" class="primary" (click)="showReview()" [disabled]="!hasChanges() || disabled || busy() || draftBlocking() || unconfirmedEnvironment()">Review impact</button></div> }
         @if (review()) {
-          <section class="review"><h4>Review QA policy changes</h4><p>Changes write validated YAML only. They do not fetch provider data, test credentials, start QA runs, or change approval gates.</p>
+          <section class="review settings-card" aria-labelledby="qa-impact-title"><h4 id="qa-impact-title" tabindex="-1">Review QA policy changes</h4><p><strong>{{changeSummary()}}</strong></p><p>Changes write validated YAML only. They do not fetch provider data, test credentials, start QA runs, or change approval gates.</p>
             <ul><li>QA providers and limits activate only after an intentional UMB restart.</li><li>Every provider, mapping, model, Xray reference, and execution environment remains project-scoped.</li><li>Credential references are environment-variable names; their values never enter Studio or YAML.</li></ul>
             @if (broadening()) { <label class="check"><input type="checkbox" [checked]="confirmImpact()" (change)="confirmImpact.set(checked($event))"><span>I reviewed the added/changed external provider, repository, model data destination, Xray, or execution environment scope.</span></label> }
-            <div class="footer"><button type="button" class="minor" (click)="review.set(false)">Back to edit</button><button uiButton type="button" (click)="apply()" [disabled]="disabled || busy() || draftBlocking() || (broadening() && !confirmImpact())">{{busy() ? 'Saving…' : 'Save reviewed QA settings'}}</button></div>
+            <div class="footer"><button type="button" class="minor" (click)="review.set(false)">Back to edit</button><button uiButton type="button" class="primary" (click)="apply()" [disabled]="disabled || busy() || draftBlocking() || unconfirmedEnvironment() || (broadening() && !confirmImpact())">{{busy() ? 'Saving…' : 'Save reviewed QA settings'}}</button></div>
           </section>
         }
+          </div>
+        </div>
       }
     </section>
   `,
-  styles: [`
-    :host{display:block;color:#e8eeeb;font:inherit}.qa-panel{padding:13px 0}.qa-panel>header,.record>header,.footer{display:flex;align-items:center;justify-content:space-between;gap:10px}.qa-panel h3{margin:0;font-size:12px}.qa-panel p{margin:4px 0;color:#a6b8ba;font-size:9px;line-height:1.5}.meta{padding:8px;margin:9px 0;border:1px solid #30464d;border-radius:4px;color:#b5c5c5;font-size:9px}.meta code{color:#e8aa7c}.check,.picker label{display:flex;align-items:center;gap:7px;color:#cfdbd8;font-size:10px}.check input,.picker input{accent-color:#e8a171}.help{color:#94a9ad!important}.qa-panel details{margin-top:8px;border:1px solid #30464d;border-radius:4px;background:#142630}.qa-panel summary{padding:9px 10px;color:#e1e9e5;font-size:10px;font-weight:650;cursor:pointer}.qa-panel details>label,.qa-panel details>.help,.qa-panel details>.picker,.qa-panel details>.minor,.qa-panel details>.grid,.qa-panel details>.record{margin:8px 10px}.qa-panel label:not(.check){display:grid;gap:4px;color:#c9d5d3;font-size:9px;font-weight:550}.qa-panel input:not([type=checkbox]),.qa-panel select,.qa-panel textarea{min-width:0;min-height:28px;padding:5px 7px;border:1px solid #405861;border-radius:4px;background:#172c36;color:#edf2ee;font:inherit;font-size:10px}.qa-panel small{color:#91a8aa;font-size:8px;font-weight:400}.qa-panel input:focus-visible,.qa-panel select:focus-visible,.qa-panel textarea:focus-visible,.qa-panel button:focus-visible{outline:2px solid #f0aa7c;outline-offset:2px}.picker{display:flex;flex-wrap:wrap;gap:12px;padding:5px 10px}.record{display:grid;gap:7px;margin:9px;padding:9px;border:1px solid #354b52;border-radius:4px;background:#162a33}.record>header{grid-column:1/-1;padding-bottom:6px;border-bottom:1px solid #30434a;color:#e0e9e5;font-size:9px}.repo{display:grid;grid-template-columns:1fr 1.2fr 1.2fr auto;gap:6px;align-items:end;padding:7px 0;border-bottom:1px solid #2a3f47}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.minor,.remove{border:1px solid #405760;border-radius:4px;background:#1a303a;color:#e6b08b;padding:5px 8px;font-size:9px;cursor:pointer}.remove:hover,.minor:hover{border-color:#e6a075}.remove:disabled,.minor:disabled,.qa-panel button:disabled{opacity:.55;cursor:not-allowed}.footer{margin-top:10px;padding-top:9px;border-top:1px solid #30434c;color:#a0b3b5;font-size:9px}.review{margin-top:10px;padding:11px;border:1px solid #52665d;border-radius:4px;background:#172c32}.review h4{margin:0;font-size:11px}.review ul{padding-left:18px;color:#a9bbbb;font-size:9px;line-height:1.5}.alert,.notice{padding:8px;border:1px solid #8d5550;border-radius:4px;background:#382b2d;color:#ffc1b5!important;font-size:10px}.notice{border-color:#47725e;background:#18342d;color:#a9e3c5!important}@media(max-width:700px){.repo{grid-template-columns:1fr 1fr}.repo .remove{grid-column:2}}
-  `],
+  styleUrl: './qa-configuration.css',
 })
 export class QaConfigurationComponent implements OnChanges {
   @Input({ required: true }) projectId = '';
@@ -157,7 +194,10 @@ export class QaConfigurationComponent implements OnChanges {
   readonly error = signal('');
   readonly notice = signal('');
   readonly review = signal(false);
+  readonly sourcePanel = signal<'jira' | 'github'>('jira');
   readonly confirmImpact = signal(false);
+
+  private loadedProject = '';
 
   ngOnChanges(): void { void this.reload(); }
   async reload(): Promise<void> {
@@ -169,6 +209,8 @@ export class QaConfigurationComponent implements OnChanges {
       if (!response.ok) throw new Error(result.message ?? 'Could not load QA settings.');
       if (result.project_id !== this.projectId) throw new Error('The selected project changed. Refresh Studio before editing.');
       const value = result.qa ? structuredClone(result.qa) : emptyQa();
+      if (!this.baseline() || result.project_id !== this.loadedProject) this.sourcePanel.set(value.github_projects && !value.sources?.allowed_providers.includes('jira') ? 'github' : 'jira');
+      this.loadedProject=result.project_id;
       this.qa.set(value); this.baseline.set(structuredClone(value)); this.sourceRevision.set(result.source_revision); this.draftBlocking.set(result.draft_blocking);
     } catch (error) { this.qa.set(null); this.error.set(error instanceof Error ? error.message : 'Could not load QA settings.'); }
     finally { this.busy.set(false); }
@@ -255,10 +297,12 @@ export class QaConfigurationComponent implements OnChanges {
   toggleXray(enabled: boolean): void { this.mutate(q => { if (enabled) q.xray ??= { enabled: false, endpoint: 'https://xray.cloud.getxray.app' }; else delete q.xray; }); }
   setXrayEnabled(enabled: boolean): void { this.mutate(q => { if (q.xray) q.xray.enabled = enabled; }); }
   setXray(key: 'endpoint' | 'client_id_env' | 'api_key_env', value: string): void { this.mutate(q => { if (!q.xray) return; if (key !== 'endpoint' && !value) delete q.xray[key]; else q.xray[key] = value; }); }
-  addEnvironment(): void { this.mutate(q => { q.execution.environments.push({ id: '', base_url: '', classification: 'test', safe_test_data: true }); }); }
+  addEnvironment(): void { this.mutate(q => { q.execution.environments.push({ id: '', base_url: '', classification: 'test', safe_test_data: false }); }); }
   removeEnvironment(index: number): void { this.mutate(q => { q.execution.environments.splice(index, 1); }); }
   setEnvironment(index: number, key: 'id' | 'base_url' | 'classification', value: string): void { this.mutate(q => { const env = q.execution.environments[index]; if (!env) return; if (key === 'classification') { if (value === 'local' || value === 'test' || value === 'staging') env.classification = value; } else env[key] = value; }); }
-  safeDataAck(accepted: boolean): void { this.error.set(accepted ? '' : 'QA environments must use safe test data. Remove this environment or confirm it is safe.'); }
+  safeDataAck(index: number, accepted: boolean): void { this.mutate(q => { const environment = q.execution.environments[index]; if (environment) environment.safe_test_data = accepted; }); }
+  unconfirmedEnvironment(): boolean { return this.qa()?.execution.environments.some(env => !env.safe_test_data) ?? false; }
+  showReview(): void { this.review.set(true); this.error.set(''); requestAnimationFrame(() => document.getElementById('qa-impact-title')?.focus()); }
   private original(): Qa { return this.baseline() ?? emptyQa(); }
   hasChanges(): boolean { return JSON.stringify(this.qa()) !== JSON.stringify(this.baseline()); }
   broadening(): boolean {
@@ -294,7 +338,7 @@ export class QaConfigurationComponent implements OnChanges {
     return changes.join(' · ') || 'No changes';
   }
   async apply(): Promise<void> {
-    const value = this.qa(); if (!value || !this.review() || !this.hasChanges()) return;
+    const value = this.qa(); if (!value || !this.review() || !this.hasChanges() || this.unconfirmedEnvironment() || this.busy() || this.disabled || this.draftBlocking() || (this.broadening() && !this.confirmImpact())) return;
     this.busy.set(true); this.error.set(''); this.notice.set('');
     try {
       const response = await fetch('/studio/api/runtime-config/apply', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ project_id: this.projectId, source_revision: this.sourceRevision(), changes: { qa: value }, confirm_qa_impact: this.confirmImpact() }) });
