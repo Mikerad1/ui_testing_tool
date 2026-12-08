@@ -219,14 +219,28 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await page.getByLabel('No, go to').inputValue(), 'create-invoice');
         await nav.getByRole('link',{name:'Project knowledge',exact:true}).click();
         await knowledge.getByRole('heading',{name:'Project knowledge'}).waitFor();
-        await knowledge.getByRole('button',{name:/Home\s+home/}).click();
+        const homeRecord=knowledge.getByRole('button',{name:/Home\s+home/});
+        await homeRecord.press('Enter');
+        await page.waitForFunction(()=>Boolean(document.querySelector('umb-knowledge-studio .record.active[aria-pressed="true"]')?.textContent?.includes('Home')));
+        const recordEditor=knowledge.getByRole('region',{name:'Knowledge record form'});
+        await recordEditor.getByRole('heading',{name:'Elements and locators'}).waitFor();
+        await recordEditor.getByRole('heading',{name:'Actions',exact:true}).waitFor();
+        if(screenshots){
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'knowledge-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'knowledge editing stays in the narrow viewport');
+        assert.equal(await recordEditor.getByLabel('Record ID').inputValue(),'home');
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'knowledge-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
         assert.equal(await knowledge.getByLabel('Record ID').inputValue(),'home');
         await knowledge.getByLabel('Record ID').fill('dashboard');
         await knowledge.locator('details').filter({hasText:'Submit · submit'}).locator('summary').click();
         await knowledge.getByLabel('Element ID').fill('save_button');
         await knowledge.locator('.impact').waitFor();
         assert.match(await knowledge.locator('.impact').innerText(),/application\.yaml|navigation\.yaml/,'rename impact lists the source records that will be rewritten');
-        await knowledge.locator('main footer').getByRole('button',{name:'Save draft'}).click();
+        await knowledge.locator('.record-editor footer').getByRole('button',{name:'Save draft'}).click();
         try{await knowledge.getByText('Draft saved and validated. Publish when ready.').waitFor({timeout:8000});}catch{const state=await page.evaluate(async()=>await(await fetch('/studio/api/draft')).json() as any);throw new Error(`Knowledge save did not validate: ${await knowledge.innerText()}\n${JSON.stringify(state.validation)}\n${JSON.stringify(state.files.filter((file:any)=>['knowledge/application.yaml','knowledge/home.yaml','knowledge/navigation.yaml'].includes(file.path)).map((file:any)=>[file.path,file.content]))}`);}
         const knowledgeDraft=await page.evaluate(async()=>{const response=await fetch('/studio/api/draft');if(!response.ok)throw new Error(`Could not read knowledge draft: ${response.status}`);return await response.json() as {files:Array<{path:string;content:string;is_draft:boolean}>};});
         const draftContent=(name:string)=>parse(knowledgeDraft.files.find(file=>file.path===`knowledge/${name}`)!.content) as any;
@@ -243,7 +257,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await knowledge.getByLabel('Stable ID').fill('finance-operator');
         await knowledge.getByRole('button',{name:'Create draft'}).click();
         await knowledge.getByLabel('Permissions').fill('["read","manage_invoices"]');
-        await knowledge.locator('main footer').getByRole('button',{name:'Save draft'}).click();
+        await knowledge.locator('.record-editor footer').getByRole('button',{name:'Save draft'}).click();
         await knowledge.getByText('Draft saved and validated. Publish when ready.').waitFor();
         const roleDraft=await page.evaluate(async()=>await(await fetch('/studio/api/draft')).json() as {files:Array<{path:string;content:string;is_draft:boolean}>});
         const roleFile=roleDraft.files.find(file=>file.path==='knowledge/studio/finance-operator.yaml');
@@ -257,7 +271,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await knowledge.getByLabel('Pattern (optional)').inputValue(),'/next');
         await knowledge.getByLabel('Expected value').fill('signed-in');
         await knowledge.getByLabel('Pattern (optional)').fill('/invoices');
-        await knowledge.locator('main footer').getByRole('button',{name:'Save draft'}).click();
+        await knowledge.locator('.record-editor footer').getByRole('button',{name:'Save draft'}).click();
         await knowledge.getByText('Draft saved and validated. Publish when ready.').waitFor();
         const navDraft=await page.evaluate(async()=>await(await fetch('/studio/api/draft')).json() as {files:Array<{path:string;content:string}>});
         const savedRule=parse(navDraft.files.find(file=>file.path==='knowledge/navigation.yaml')!.content) as any;
