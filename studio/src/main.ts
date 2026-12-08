@@ -11,9 +11,10 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
   standalone: true,
   imports: [Button, WorkflowStudioComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  styleUrl: './studio-sign-in.css',
   template: `
-    <main class="shell" [class.workspace-shell]="!!session()?.selected_project_id">
-      @if (!session()?.selected_project_id) {
+    <main class="shell" [class.workspace-shell]="!!session()?.selected_project_id" [class.sign-in-shell]="!authenticated()">
+      @if (authenticated() && !session()?.selected_project_id) {
       <header class="topbar">
         <a class="brand" href="/studio/" aria-label="UMB Studio home"><span class="brand-mark" aria-hidden="true">U</span><span>UMB <b>STUDIO</b></span></a>
         <span class="local"><i></i> LOCAL SESSION</span>
@@ -21,16 +22,47 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
       }
 
       @if (!authenticated()) {
-        <section class="login-card" aria-labelledby="welcome-title">
-          <h1 id="welcome-title">Make the next<br>step clearer.</h1>
-          <p class="intro">Edit and share your UMB workflows locally. Your project files stay on this machine.</p>
-          <form (submit)="signIn($event)">
-            <label for="operator-code">Operator code</label>
-            <input id="operator-code" name="operator-code" type="password" autocomplete="off" spellcheck="false" required [value]="code()" (input)="code.set(inputValue($event))" placeholder="Enter the code from your UMB terminal">
-            @if (error()) { <p class="error" role="alert">{{error()}}</p> }
-            <button uiButton class="primary" type="submit" [disabled]="busy()">{{busy() ? 'Connecting…' : 'Open Studio'}} <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></button>
-          </form>
-          <p class="security-note"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8" rx="1.5"/><path d="M6.5 9V6.5a3.5 3.5 0 0 1 7 0V9"/></svg> Private to this computer · No account or cloud connection</p>
+        <section class="sign-in-hero" aria-label="UMB QA Studio">
+          <a class="sign-in-brand" href="/studio/" aria-label="UMB Studio home"><span aria-hidden="true">U</span><b>UMB <small>QA STUDIO</small></b></a>
+          <div class="sign-in-story">
+            <p class="sign-in-promise">Keep every workflow <span>on course.</span></p>
+            <p>Build reliable browser workflows, review observed screens, and trace QA outcomes back to their source.</p>
+            <svg class="sign-in-course" viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+              <g fill="none" stroke="#a385c7" stroke-width="1" opacity=".58">
+                <path d="M0 168C42 102 80 95 125 96s65-33 105-44 74-4 127-25 87-28 123-20"/>
+                <path d="M0 150C46 84 78 83 127 85s60-40 105-43 79 8 129-14 88-27 119-21"/>
+                <path d="M12 168C39 132 89 110 128 108s75-31 113-32 74 4 126-17 73-23 113-16"/>
+              </g>
+              <path d="M48 112L122 82 194 97 270 44 334 61 392 32" fill="none" stroke="#d9c4f3" stroke-width="3" />
+              <g fill="#fff" stroke="#d9c4f3" stroke-width="2">
+                <circle cx="48" cy="112" r="7"/><circle cx="122" cy="82" r="7"/><circle cx="194" cy="97" r="7"/><circle cx="270" cy="44" r="7"/><circle cx="392" cy="32" r="7"/>
+              </g>
+            </svg>
+          </div>
+          <div class="sign-in-local"><span>Project-scoped workspace</span><span>Local access</span></div>
+        </section>
+        <section class="sign-in-access" aria-labelledby="welcome-title">
+          <div class="sign-in-content">
+            <h1 id="welcome-title">Connect to your local session</h1>
+            <p class="sign-in-intro">Enter the one-time operator code printed when UMB starts.</p>
+            <div class="sign-in-terminal" id="operator-code-help">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 6 4 4-4 4m6 0h5"/></svg>
+              <div><b>From your terminal</b><p>Run <code>umb serve</code></p>
+                <div class="sign-in-terminal-example"><span>Printed once at startup</span><code>UMB Studio operator code: <span aria-hidden="true">••••••••••••••••</span></code></div>
+                <small>Each UMB start generates a fresh code. Keep the terminal output private.</small>
+              </div>
+            </div>
+            <form (submit)="signIn($event)" [attr.aria-busy]="busy()">
+              <label for="operator-code">Operator code</label>
+              <input id="operator-code" name="operator-code" type="password" autocomplete="off" spellcheck="false" required [value]="code()" [disabled]="busy()" [attr.aria-invalid]="error() ? 'true' : null" [attr.aria-describedby]="error() ? 'operator-code-help sign-in-error' : 'operator-code-help'" (input)="code.set(inputValue($event))" placeholder="Paste the code from your terminal">
+              @if (error()) { <p id="sign-in-error" class="sign-in-error" role="alert">{{error()}}</p> }
+              <button uiButton class="sign-in-submit" type="submit" [disabled]="busy()">{{busy() ? 'Connecting…' : 'Open Studio'}}</button>
+            </form>
+            <div class="sign-in-security">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m6.5 10 2.2 2.2 4.8-4.8"/></svg>
+              <div><b>Private local session</b><p>UMB uses a short-lived, HTTP-only session cookie. No email or password is needed.</p></div>
+            </div>
+          </div>
         </section>
       } @else if (!session()?.selected_project_id) {
         <section class="login-card project-card" aria-labelledby="project-title">
@@ -48,7 +80,7 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
           <umb-workflow-studio [projectId]="selectedProject()?.project_id ?? ''" [projectName]="selectedProject()?.name ?? 'Workspace'" [instanceMode]="session()?.instance_mode ?? false" (switchProject)="switchProject()"></umb-workflow-studio>
         </section>
       }
-      @if (!session()?.selected_project_id) {
+      @if (authenticated() && !session()?.selected_project_id) {
       <footer><span>UMB <b>STUDIO</b> <span class="dot">·</span> RUNNING ON YOUR MACHINE</span><span>v1.0</span></footer>
       }
     </main>
@@ -83,10 +115,13 @@ class StudioApp {
     } catch { this.error.set('Could not reach the local UMB server. Check that it is still running.'); }
   }
   async signIn(event: Event): Promise<void> {
-    event.preventDefault(); this.busy.set(true); this.error.set('');
+    event.preventDefault();
+    if (this.busy()) return;
+    this.busy.set(true); this.error.set('');
+    const operatorCode = this.code();
+    this.code.set('');
     try {
-      const response = await fetch('/studio/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ operator_code: this.code() }) });
-      this.code.set('');
+      const response = await fetch('/studio/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ operator_code: operatorCode }) });
       if (!response.ok) throw new Error(response.status === 401 ? 'That code didn’t match. Check your UMB terminal and try again.' : 'Could not start a secure session.');
       const state = await response.json() as StudioSession; this.session.set(state); this.authenticated.set(true);
       this.selectedProject.set(state.projects.find(project => project.project_id === state.selected_project_id) ?? null);

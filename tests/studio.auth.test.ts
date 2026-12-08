@@ -79,6 +79,23 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
       await page.goto(studio);const loginInput=page.locator('#operator-code');
       if(process.env.UMB_REQUIRE_STUDIO_BROWSER==='1')assert.equal(await loginInput.count(),1,'CI must load the real Angular Studio bundle, not the placeholder fixture.');
       if(await loginInput.count()){
+        const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
+        await page.getByRole('heading',{name:'Connect to your local session'}).waitFor();
+        assert.equal(await loginInput.getAttribute('type'),'password');
+        if(screenshots){
+          await mkdir(screenshots,{recursive:true});
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'sign-in-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'sign-in fits a narrow viewport');
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'sign-in-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
+        await loginInput.fill('wrong-ui-code');
+        await loginInput.press('Enter');
+        await page.getByRole('alert').filter({hasText:/didn’t match/}).waitFor();
+        assert.equal(await loginInput.inputValue(),'','a rejected operator code is cleared');
+        assert.equal(await loginInput.getAttribute('aria-invalid'),'true');
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
         await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
@@ -97,7 +114,6 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await more.getByRole('button',{name:'+ Choice',exact:true}).waitFor();
         await more.locator('summary').press('Escape');
         assert.equal(await more.evaluate(el=>el.open),false,'grouped step menu is keyboard dismissible');
-        const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
         if(screenshots){
           await mkdir(screenshots,{recursive:true});
           await page.setViewportSize({width:1760,height:1120});
