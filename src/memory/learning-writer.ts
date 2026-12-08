@@ -13,6 +13,8 @@ export type NlpProcessor = {
   health(): Promise<HealthResponse>;
   analyze(text: string): Promise<AnalyzeResponse>;
   shutdown?(): Promise<void>;
+  reset?(): boolean;
+  isAvailable?(): boolean;
 };
 
 export type YamlPreparationContext={sourcePath:string;documentKind:string;documentId:string;rawHash:string;projectionVersion:string};
@@ -37,6 +39,8 @@ export class LearningWriter {
   private ready = false;
   private closed = false;
   private checking?: Promise<void>;
+  private unavailable = false;
+  private checkedAt: string | null = null;
   private healthResponse:HealthResponse|undefined;
 
   constructor(
@@ -50,15 +54,27 @@ export class LearningWriter {
   async ensureReady(): Promise<void> {
     if (!this.canWrite() && !this.analysisOnly) throw new Error(NLP_GENERIC_ERROR);
     if (this.closed) throw new Error(NLP_GENERIC_ERROR);
-    if (this.ready) return;
+    if (this.ready && this.nlp?.isAvailable?.() !== false) return;
+    this.ready = false;
     if (!this.nlp) throw new Error(NLP_GENERIC_ERROR);
     this.checking ??= this.nlp.health().then(response => {
       this.validateHealthResponse(response);
       if (this.closed) throw new Error(NLP_GENERIC_ERROR);
       this.healthResponse=response;
-      this.ready=true;
-    }).catch(() => { throw new Error(NLP_GENERIC_ERROR); }).finally(() => { this.checking=undefined; });
+      this.ready=true; this.unavailable=false; this.checkedAt=new Date().toISOString();
+    }).catch(() => { this.unavailable=true; this.checkedAt=new Date().toISOString(); throw new Error(NLP_GENERIC_ERROR); }).finally(() => { this.checking=undefined; });
     await this.checking;
+  }
+
+  helperStatus() {
+    const state = this.closed || !this.canWrite() ? 'disabled' : this.checking ? 'starting' : this.ready ? (this.nlp?.isAvailable?.() === false ? 'unavailable' : 'ready') : this.unavailable ? 'unavailable' : 'not_checked';
+    return { state, checked_at: this.checkedAt, can_restart: !this.closed && this.canWrite() && typeof this.nlp?.reset === 'function' };
+  }
+
+  resetHelper(): boolean {
+    if (!this.helperStatus().can_restart || this.checking || !this.nlp?.reset?.()) return false;
+    this.ready=false;this.unavailable=false;this.healthResponse=undefined;this.checkedAt=null;
+    return true;
   }
 
   private validateHealthResponse(response:HealthResponse):void{
@@ -254,7 +270,7 @@ export class LearningWriter {
       const response=await this.nlp!.analyze(text);
       this.validateAnalyzeResponse(response,text);
       return response;
-    }catch{this.ready=false;throw new Error(NLP_GENERIC_ERROR);}
+    }catch{this.ready=false;this.unavailable=true;this.checkedAt=new Date().toISOString();throw new Error(NLP_GENERIC_ERROR);}
   }
 
   private validateAnalyzeResponse(response:AnalyzeResponse,text:string):void{

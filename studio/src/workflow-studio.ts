@@ -1,3 +1,4 @@
+import { HelperStatusComponent } from './helper-status';
 import { QaHistoryComponent } from './qa-history';
 import { ChangeDetectionStrategy, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, Output, signal, viewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
@@ -23,6 +24,7 @@ const pages = [
   { id: 'sharing', label: 'Import / export', description: 'Share reviewed flow bundles with teammates' },
   { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
   { id: 'knowledge', label: 'Project knowledge', description: 'Maintain applications, screens and navigation rules' },
+  { id: 'helper-status', label: 'Helper status', description: 'Check project helpers and restart the knowledge helper' },
   { id: 'runtime', label: 'Runtime config', description: 'Compare saved settings with the effective runtime' },
   { id: 'qa-history', label: 'QA history', description: 'Review tested issues, pull requests and available Xray links' },
   { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
@@ -35,7 +37,7 @@ type StudioPage = (typeof pages)[number]['id'];
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, QaHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, HelperStatusComponent, QaHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="studio" aria-label="Workflow studio">
@@ -45,6 +47,7 @@ type StudioPage = (typeof pages)[number]['id'];
           <p>{{projectName}} <span>·</span> {{pageDetails().description}}</p>
         </div>
         <div class="head-actions">
+          <button uiButton class="quiet-button" type="button" (click)="showHelperStatus()">Helper status</button>
           @if (page() === 'flows') {
           <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
           <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
@@ -350,6 +353,11 @@ type StudioPage = (typeof pages)[number]['id'];
       <section class="studio-page feature-page" [hidden]="page() !== 'knowledge'" aria-labelledby="studio-page-title">
         <umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio>
       </section>
+      @if (page() === 'helper-status') {
+        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
+          <umb-helper-status [projectId]="projectId"></umb-helper-status>
+        </section>
+      }
       <section class="studio-page feature-page" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
         <umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration>
       </section>
@@ -431,6 +439,7 @@ export class WorkflowStudioComponent implements OnChanges {
 
   visiblePages() { return pages.filter(item => item.id !== 'instance' || this.instanceMode); }
   pageDetails() { return pages.find(item => item.id === this.page()) ?? pages[0]; }
+  showHelperStatus(): void { this.openPage('helper-status'); }
   private openPage(page: StudioPage): void {
     this.pageMenu()?.nativeElement.removeAttribute('open');
     if (page !== this.page()) {

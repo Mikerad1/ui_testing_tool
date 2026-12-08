@@ -119,6 +119,8 @@ export class NlpClient {
     if (!response.ok || response.op !== 'analyze') throw new Error(NLP_GENERIC_ERROR);
     return response;
   }
+  isAvailable(): boolean { return !this.closed && this.child.exitCode === null && this.child.signalCode === null; }
+
   async shutdown(): Promise<void> {
     if (this.closed) return;
     try { await this.request({ version: NLP_PROTOCOL_VERSION, id: randomUUID(), op: 'shutdown' }); } catch { /* teardown remains best-effort */ }
