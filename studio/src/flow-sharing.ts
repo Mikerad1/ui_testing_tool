@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, Input, Output, inject } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, Input, OnChanges, Output, inject } from '@angular/core';
 import { Button } from '@ui-sdk/angular/button';
 import type { StudioDraftSnapshot } from './draft-validation';
 
@@ -65,7 +65,7 @@ type PreviewResponse = { preview: BundlePreview; requires_choices: boolean; mess
     :host{display:block}.sharing{margin:4px 0 10px;border:1px solid #344851;border-radius:7px;background:#14252d;color:#edf3f5}.sharing>summary{display:flex;align-items:center;gap:12px;padding:10px 13px;cursor:pointer;font-size:12px;font-weight:650}.sharing>summary span{color:#aebfc1;font-size:10px;font-weight:400}.sharing-body{padding:0 13px 14px}.sharing-actions,.preview-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.layout-option{display:flex;align-items:center;gap:5px;color:#bdcaca;font-size:10px}.layout-option input{accent-color:#e8a277}.share-button,.share-primary{min-height:32px;padding:0 11px;border:1px solid #465c65;border-radius:4px;background:#203740;color:#e7f0f0;font-size:11px;font-weight:600;cursor:pointer}.share-primary{border-color:#e8a277;background:#d78b5c;color:#17242a}.share-button:hover:not(:disabled),.share-primary:hover:not(:disabled){filter:brightness(1.12)}.share-button:focus-visible,.share-primary:focus-visible,.clear-review:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #f0ad7d;outline-offset:2px}.share-button:disabled,.share-primary:disabled{opacity:.55;cursor:not-allowed}.file-input{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}.share-note{max-width:76ch;margin:9px 0 0;color:#aebfc1;font-size:10px;line-height:1.55}.share-error,.share-errors{color:#ffc0b4;font-size:11px}.share-notice,.share-valid{color:#a7e5c5;font-size:11px}.bundle-preview{margin-top:13px;border-top:1px solid #344851;padding-top:11px}.preview-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.preview-heading h3{margin:0;font-size:13px;font-weight:650}.preview-heading p{margin:4px 0 0;color:#aebfc1;font-size:10px}.clear-review{border:0;background:transparent;color:#c8d4d4;text-decoration:underline;text-underline-offset:3px;cursor:pointer}.bundle-items,.export-inventory{display:grid;gap:5px;max-height:250px;overflow:auto;margin:10px 0;padding:0;list-style:none}.bundle-items li{display:grid;grid-template-columns:minmax(120px,.7fr) minmax(230px,1.3fr);align-items:start;gap:12px;padding:8px 0;border-bottom:1px solid #2b4048}.export-inventory li{display:grid;grid-template-columns:120px 1fr;gap:10px;padding:6px 0;border-bottom:1px solid #2b4048;font-size:10px}.export-inventory b{color:#c8d4d4}.export-inventory span{overflow-wrap:anywhere;color:#aebfc1}.item-ident{display:grid;gap:3px;min-width:0}.item-ident strong{overflow-wrap:anywhere;font-size:11px}.item-ident span{color:#aebfc1;font-size:9px;text-transform:capitalize}.item-choice{display:grid;grid-template-columns:76px minmax(90px,1fr);align-items:center;gap:6px;font-size:10px;color:#becbcb}.item-choice input,.item-choice select{width:100%;min-width:0;min-height:28px;padding:4px 7px;border:1px solid #475d65;border-radius:3px;background:#102129;color:#edf3f5;font:inherit}.same-content{grid-column:2;color:#aebfc1}.share-errors{display:grid;gap:6px;padding-left:16px}.share-errors li{padding-left:2px}.share-errors b{margin-right:8px}.preview-actions{justify-content:flex-end;margin-top:10px}@media(max-width:600px){.sharing>summary{align-items:flex-start;flex-direction:column;gap:4px}.bundle-items li{grid-template-columns:1fr;gap:7px}.item-choice{grid-template-columns:100px minmax(90px,1fr)}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
   `],
 })
-export class FlowSharingComponent {
+export class FlowSharingComponent implements OnChanges {
   private readonly changeDetector=inject(ChangeDetectorRef);
   @Input() projectId = '';
   @Input() workflowId = '';
@@ -85,6 +85,10 @@ export class FlowSharingComponent {
   requiresChoices = false;
   choiceMessage = '';
   choices: Record<string, Choice> = {};
+
+  ngOnChanges(): void {
+    if (this.bundle && this.snapshot && !this.preview && !this.busy) void this.refreshPreview();
+  }
 
   value(event: Event): string { return (event.target as HTMLInputElement | HTMLSelectElement).value; }
   key(item: BundleItem): string { return `${item.kind}:${item.id}`; }
