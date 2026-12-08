@@ -27,9 +27,9 @@ class FakeChild extends EventEmitter {
   send(response: unknown): void { this.stdout.write(`${JSON.stringify(response)}\n`); }
 }
 
-function makeClient(respond: ConstructorParameters<typeof FakeChild>[0], timeoutMs = 100) {
+function makeClient(respond: ConstructorParameters<typeof FakeChild>[0], timeoutMs = 100, healthTimeoutMs?: number) {
   let child: FakeChild;
-  const client = new NlpClient({ executable: '/explicit/python', args: ['worker.py'], timeoutMs,
+  const client = new NlpClient({ executable: '/explicit/python', args: ['worker.py'], timeoutMs, healthTimeoutMs,
     spawnProcess: ((file: string, args: string[], options: import('node:child_process').SpawnOptions) => {
       assert.equal(file, '/explicit/python'); assert.deepEqual(args, ['worker.py']);
       assert.equal(options.shell, false); assert.equal(options.cwd, '/explicit');
@@ -148,6 +148,18 @@ test('timeout and oversized input reject without including request text', async 
   await assert.rejects(fixture.client.analyze('private sentinel'), /NLP sidecar request failed/);
   await assert.rejects(fixture.client.analyze('x'.repeat(64 * 1024 + 1)), error => !String(error).includes('x'.repeat(100)));
   await fixture.client.shutdown();
+});
+
+test('cold health probe has a separate startup timeout without extending analysis', async () => {
+  const fixture = makeClient((request, child) => {
+    if (request.op === 'health') setTimeout(() => child.send({version:3,id:request.id,ok:true,op:'health',health:{
+      protocol:3,python:'3',spacy:'3',model:'fixture',model_version:'1.0.0',rules:'1',
+      patterns_schema_version:1,patterns_digest:'a'.repeat(64),pattern_count:0,patterns_ready:false,ready:true,
+    }}), 25);
+  }, 5, 250);
+  await fixture.client.health();
+  await assert.rejects(fixture.client.analyze('test-only'), /NLP sidecar request failed/);
+  fixture.client.abort();
 });
 
 test('outstanding request saturation rejects without sending an extra request', async () => {
