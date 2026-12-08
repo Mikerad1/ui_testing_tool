@@ -87,6 +87,7 @@ export const githubProjectsConfigSchema = z.object({
   owner: z.string().regex(/^[a-z0-9][a-z0-9-]{0,38}$/i),
   owner_type: z.enum(['organization', 'user']),
   number: z.number().int().min(1).max(2_147_483_647),
+  report_credential_env: envName.optional(),
   repositories: z.array(githubRepositoryName).min(1).max(25)
     .refine(items => new Set(items.map(item => item.toLowerCase())).size === items.length, 'Repository names must be unique'),
 }).strict();
@@ -203,6 +204,9 @@ const qaSchema = z.object({
     if (!provider?.credential_env || !sources?.allowed_providers.includes('github') || parseEndpoint(provider.endpoint)?.href !== 'https://api.github.com/') {
       ctx.addIssue({ code: 'custom', path: ['github_projects'], message: 'GitHub Projects requires an allowlisted https://api.github.com provider with credential_env' });
     }
+  }
+  if (qa.github_projects?.report_credential_env && qa.github_projects.report_credential_env === sources?.providers.find(provider => provider.id === 'github')?.credential_env) {
+    ctx.addIssue({ code: 'custom', path: ['github_projects', 'report_credential_env'], message: 'Use a separate environment variable for the GitHub Issues write credential' });
   }
   if (qa.enabled && sources?.allowed_providers.includes('jira') && !sources.project_repository_mappings.length && !qa.github_projects) {
     ctx.addIssue({ code: 'custom', path: ['sources', 'project_repository_mappings'], message: 'Jira QA needs at least one repository mapping' });

@@ -29,6 +29,8 @@ test('GitHub-only QA accepts no Jira config; project additions and scope widenin
   assert(!qaConfigSchema.safeParse({ ...config, sources: { ...config.sources, providers: [{ id: 'github', endpoint: 'https://example.com', credential_env: 'GITHUB_TOKEN' }] } }).success);
   assert(broadensQaAccess(qa, { ...qa, github_projects: { ...board, owner_type: 'user' } }));
   assert(broadensQaAccess(qa, { ...qa, github_projects: { ...board, repositories: [...board.repositories, 'Acme/Admin'] } }));
+  assert(!qaConfigSchema.safeParse({ ...config, github_projects: { ...board, report_credential_env: 'GITHUB_TOKEN' } }).success);
+  assert(broadensQaAccess(qa, { ...qa, github_projects: { ...board, report_credential_env: 'GITHUB_WRITE_TOKEN' } }));
   assert(!broadensQaAccess(qa, qa));
 });
 

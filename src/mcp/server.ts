@@ -48,6 +48,7 @@ import {
   AzureDevOpsWorkItemIdSchema,
   type QaProjectIdentity,
 } from '../qa/contracts/index.js';
+import { GitHubPublicationArguments } from '../qa/github-report-publisher.js';
 import { QaMcpError, qaMcpAuthorizationScopeHash, qaMcpFeedbackHash, type QaMcpHostAuthorization, type QaMcpHostAuthorizationRequest, type QaMcpOperationContext, type QaMcpWorkflowPort } from '../qa/mcp.js';
 import { QaProjectRuntime, QaRuntimeError, type QaRuntimeOverrides } from '../qa/runtime.js';
 import { QA_REPORT_PUBLICATION_OPERATION } from '../qa/jira-report-publisher.js';
@@ -326,6 +327,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(request.action==='publish_report'&&authorization.report_publication_authorization?.scope_hash!==scope_hash)return undefined;
             if(request.action==='create_xray_tests'&&authorization.xray_creation_authorization?.scope_hash!==scope_hash)return undefined;
             if(request.action==='recover_pass'&&authorization.pass_recovery_authorization?.scope_hash!==scope_hash)return undefined;
+            if(request.action==='publish_github_report'&&authorization.github_publication_authorization?.scope_hash!==scope_hash)return undefined;
             if(request.action==='context_read'&&authorization.context_read_authorized)contextAuthorizationCache.set(scope_hash,authorization);
             return authorization;
           }catch{return undefined;}
@@ -336,6 +338,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             ? `Evidence page cursor: ${request.evidence!.cursor ?? '(first page)'}\nEvidence page limit: ${request.evidence!.limit}`
             : request.action==='context_read'
               ? `Context revision: ${request.context!.context_revision}\nSource context will be returned in bounded pages for this run.`
+              : request.action==='publish_github_report'
+              ? 'Post one GitHub issue comment. This issue may be public.\nDestination: '+request.github_publication!.issue_url+'\nAttempt: '+request.github_publication!.execution_id+'\n\nExact comment:\n'+request.github_publication!.markdown
               : request.action==='recover_pass'
               ? `Restore a PASS without replaying browser actions.\nAttempt: ${request.recovery!.execution_id}\nScenario: ${request.recovery!.scenario_id}\nSaved assertion run / evidence IDs: ${request.recovery!.assertions.map(ref=>ref.assertion_run_id+' / '+ref.evidence_id).join(', ')}\nConfirm these assertions cover this specific scenario. Nothing will be published to Jira or Xray.`
               : request.action==='create_xray_tests'
@@ -363,6 +367,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             contextAuthorizationCache.set(scope_hash,authorization);
             return authorization;
           }
+          if(request.action==='publish_github_report')return{review_authorized:false,evidence_read_authorized:false,github_publication_authorization:{scope_hash,authorization_id:authorizationId}} satisfies QaMcpHostAuthorization;
           if(request.action==='recover_pass')return{review_authorized:false,evidence_read_authorized:false,pass_recovery_authorization:{scope_hash,authorization_id:authorizationId}} satisfies QaMcpHostAuthorization;
           if(request.action==='create_xray_tests')return{
             review_authorized:false,
@@ -486,6 +491,18 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(!runtime)qaError('provider_unavailable','QA reporting is not wired for this project.');
           const result=await runtime.exportReport(qaIdentity(project),a.run_id,a.overwrite);
           return{project:result.document.project,run_id:result.document.run_id,reused:result.reused,artifact_refs:result.artifact_refs};
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_publish_github_report','Preview QA evidence locally or publish one comment to the exact linked GitHub issue. Publish requires the preview SHA-256 and fresh human confirmation. Reconcile checks an ambiguous write without resending.',GitHubPublicationArguments,async raw=>{
+          const a=GitHubPublicationArguments.parse(raw),project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
+          if(!runtime)qaError('provider_unavailable','GitHub QA publication is not wired for this project.');
+          const identity=qaIdentity(project),sessionId=session.id;
+          const isActive=()=>!session.closed&&session.id===sessionId&&selected()===project;
+          return runtime.publishGitHubReport(identity,a,async preview=>{
+            const request={action:'publish_github_report' as const,github_publication:{...preview,execution_id:a.execution_id}};
+            const auth=await qaHostAuthorization(project,a.run_id,request);
+            const expected=qaMcpAuthorizationScopeHash({project:identity,session_id:sessionId,run_id:a.run_id,...request});
+            return Boolean(auth?.github_publication_authorization?.authorization_id&&auth.github_publication_authorization.scope_hash===expected);
+          },isActive);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_publish_report','Prepare a Jira QA report publication. Dry-run is the default; a write requires fresh trusted-host authorization for the exact issue, Jira site, and publish_qa_report operation.',z.object({run_id:z.string().min(1).max(128),issue_key:z.string().regex(/^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*$/),site:z.string().url().max(300),write:z.boolean().default(false)}).strict(),async a=>{
           const project=requireQaProject(),runtime=qaRuntimes.get(project.config.project.id);
