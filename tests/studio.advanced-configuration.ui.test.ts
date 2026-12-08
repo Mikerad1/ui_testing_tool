@@ -299,6 +299,10 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     const originalManifest = await readFile(manifestPath, 'utf8');
     const instanceView = async () => page.evaluate(async () => (await fetch('/studio/api/instance-config')).json());
     const beforeInstance = await instanceView();
+    const metrics = instance.getByRole('complementary', {name: 'Running instance status'});
+    assert(beforeInstance.active_sessions >= 2);
+    const sessionCount = metrics.locator('dt').filter({hasText: 'Active sessions'}).locator('..').locator('dd').first();
+    assert.equal(await sessionCount.textContent(), String(beforeInstance.active_sessions), 'opening Shared Instance loads current counts');
     assert.equal(await instance.getByLabel('Token environment-variable name').inputValue(), 'STUDIO_UI_JIRA_TOKEN');
     assert.equal((await instance.innerHTML()).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(beforeInstance).includes('test-secret-never-returned'), false);

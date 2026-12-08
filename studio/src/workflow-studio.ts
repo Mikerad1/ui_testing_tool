@@ -394,7 +394,7 @@ const pageGroups = [
       </section>
       @if (instanceMode) {
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'instance'" aria-labelledby="studio-page-title">
-        <umb-instance-configuration [disabled]="dirty()"></umb-instance-configuration>
+        <umb-instance-configuration [active]="page() === 'instance'" [disabled]="dirty()"></umb-instance-configuration>
       </section>
       }
     </section>

@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, Input, OnChanges, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Input, OnChanges, SimpleChanges, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
 
@@ -77,6 +77,7 @@ type Changes = { host: string; port: number; authMode: 'token' | 'none'; tokenEn
 })
 export class InstanceConfigurationComponent implements OnChanges {
   @Input() disabled = false;
+  @Input() active = false;
   readonly view = signal<InstanceView | null>(null);
   readonly host = signal('');
   readonly port = signal(7317);
@@ -93,7 +94,9 @@ export class InstanceConfigurationComponent implements OnChanges {
   readonly review = signal(false);
   readonly confirmSecurity = signal(false);
   readonly confirmScope = signal(false);
-  ngOnChanges(): void { void this.reload(); }
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['active'] && this.active && !this.busy() && (!this.view() || !this.hasChanges())) void this.reload();
+  }
   checked(event: Event): boolean { return (event.target as HTMLInputElement).checked; }
   inputValue(event: Event): string { return (event.target as HTMLInputElement | HTMLSelectElement).value; }
   setNumber(key: 'port' | 'max', value: string): void { if(key==='port')this.port.set(Number(value));else this.maxContexts.set(Number(value));this.resetReview(); }
