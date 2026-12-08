@@ -21,6 +21,7 @@ import type { LearningWriter } from '../memory/learning-writer.js';
 import { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
+import { isDeferredKnowledgeLoad, retryDeferredKnowledge } from '../knowledge/recovery.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
@@ -94,7 +95,7 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
@@ -636,6 +637,30 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     return session;
   }
 
+  const knowledgeStatus = new Map<string, 'loaded' | 'deferred' | 'invalid'>();
+  const restartingHelpers = new Set<string>();
+  for(const project of projects){
+    if(options.deferredKnowledge && project.config.memory.persistent_learning_writes){
+      const id=project.config.project.id;
+      knowledgeStatus.set(id,options.deferredKnowledge.has(id)?'deferred':'loaded');
+    }
+  }
+  const startDeferredRecovery = () => projects.filter(project => options.deferredKnowledge?.has(project.config.project.id) && project.learningWriter).map(project => {
+    const id = project.config.project.id;
+    let recovered = false;
+    const stopRecovery = retryDeferredKnowledge(async () => {
+      if (closing || !project.config.memory.persistent_learning_writes) return;
+      const manager = studioDraftManagers.get(id);
+      const reload = async () => {
+        if (closing || !project.config.memory.persistent_learning_writes) return;
+        await reconcile(project.knowledgeRoot, project.store, project.learningWriter!);
+        recovered = true; knowledgeStatus.set(id,'loaded');
+      };
+      if (manager) await manager.runExclusive(reload); else await reload();
+    }, () => { if (recovered) console.error(`Knowledge recovered for project ${id}; persistent learning writes are available.`); },
+    () => { knowledgeStatus.set(id,'invalid'); console.error(`Knowledge retry stopped for project ${id}; validate the project YAML before reloading. The last valid graph remains active.`); });
+    return stopRecovery;
+  });
   if (options.stdio) {
     const session = createSession();
     session.id = randomUUID();
@@ -643,11 +668,13 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     const transport = new StdioServerTransport();
     session.transport = transport;
     await session.server.connect(transport);
+    const recoveryStops = startDeferredRecovery();
     let stopped = false;
     return async () => {
       if (stopped) return;
       stopped = true;
       closing = true;
+      await Promise.all(recoveryStops.map(stop => stop()));
       await transport.close();
       if (activeToolCalls > 0) await new Promise<void>(resolve => { toolDrain = resolve; });
       for (;;) { const queued = browserQueue; await queued; if (queued === browserQueue) break; }
@@ -1156,6 +1183,55 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               studioJson(res,200,{source_revision:saved.source_revision,applied:true,apply_point:'listener_restart',active_sessions_unchanged:true,message:'Shared settings were saved. The running listener, browser capacity, sessions, and leases were not changed; restart UMB deliberately to apply them.'});
             }catch(error){studioJson(res,400,{error:'manifest_apply_failed',message:error instanceof Error?error.message:'Shared instance settings were not applied.'});}return;
           }
+          if(requestPath==='/studio/api/helper-status' || requestPath==='/studio/api/helper-status/restart'){
+            const restart=requestPath.endsWith('/restart');
+            if(req.method!==(restart?'POST':'GET')){studioJson(res,405,{error:'method_not_allowed'});return;}
+            if(restart&&!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const id=auth.selectedProjectId, project=id?projectById.get(id):undefined;
+            if(!id||!project){studioJson(res,409,{error:'project_selection_required',message:'Select a project before checking its helpers.'});return;}
+            const writer=project.learningWriter;
+            const view=()=>{
+              const qa=project.config.qa;
+              const providers=new Set(qa?.sources?.allowed_providers??[]);
+              const knowledge=project.config.memory.persistent_learning_writes ? knowledgeStatus.get(id)??'not_checked' : 'disabled';
+              const nlp=writer?.helperStatus()??{state:project.config.memory.persistent_learning_writes?'unavailable':'disabled',checked_at:null,can_restart:false};
+              const operator=auth.recordingBrowser;
+              return {project_id:id,knowledge,nlp,restarting:restartingHelpers.has(id),
+                operator_browser:!!operator && operator.selectedProject===project && !operator.closed && !operator.sessionBrowser.page.isClosed(),
+                agent_sessions:[...sessions.values()].filter(session=>!session.closed&&session.selectedProject===project&&session.sessionBrowser).length,
+                integrations:{qa:qa?.enabled===true,jira:providers.has('jira'),azure_devops:providers.has('azure_devops'),github:providers.has('github'),github_projects:!!qa?.github_projects,xray:qa?.xray?.enabled===true,qa_model:!!qa?.model}};
+            };
+            if(!restart){studioJson(res,200,view());return;}
+            const revision=auth.projectRevision, authId=studioCookie(req);
+            let body:any;try{body=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>key!=='project_id')||body.project_id!==id){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Helper status and try again.'});return;}
+            if(!writer?.helperStatus().can_restart){studioJson(res,409,{error:'helper_disabled',message:'Persistent learning must be enabled and a managed knowledge helper must be available to restart.'});return;}
+            if(restartingHelpers.has(id)){studioJson(res,409,{error:'helper_busy',message:'The knowledge helper is already restarting.'});return;}
+            restartingHelpers.add(id);
+            try{
+              const action=async()=>{
+                if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==id)return {status:409,error:'project_changed',message:'The selected project changed. Refresh Helper status and try again.'};
+                if(!writer.resetHelper())return {status:409,error:'helper_busy',message:'The helper is processing a request. Try again when it finishes.'};
+                try{
+                  await reconcile(project.knowledgeRoot,project.store,writer);
+                  knowledgeStatus.set(id,'loaded');
+                  return {status:200,message:'Knowledge helper is ready and project knowledge is reloaded.'};
+                }catch(error){
+                  const helperUnavailable=isDeferredKnowledgeLoad(error);
+                  knowledgeStatus.set(id,helperUnavailable?'deferred':'invalid');
+                  return {status:503,error:'helper_recovery_failed',message:helperUnavailable?'The helper did not become ready. The last valid graph is still active.':'The helper started but knowledge validation failed. The last valid graph is still active.'};
+                }
+              };
+              const manager=studioDraftManagers.get(id);
+              const result=manager?await manager.runExclusive(action):await action();
+              restartingHelpers.delete(id);
+              if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==id){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Reopen Helper status.'});return;}
+              const {status,...feedback}=result;
+              studioJson(res,status,{...view(),...feedback});
+            }finally{restartingHelpers.delete(id);}
+            return;
+          }
           if(req.method==='GET'&&requestPath==='/studio/api/runtime-config'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
             const selectedProjectId=session.selectedProjectId,project=selectedProjectId?projectById.get(selectedProjectId):undefined;
@@ -1374,7 +1450,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           await runBrowserGlobal(async()=>{
             try{
               if(!options.learningWriter)throw new Error('NLP sidecar request failed');
-              const reload=()=>reconcile(watcherRoot,store,options.learningWriter!);
+              const reload=async()=>{await reconcile(watcherRoot,store,options.learningWriter!);knowledgeStatus.set(projects[0]!.config.project.id,'loaded');};
               if(manager)await manager.runExclusive(reload);else await reload();
             }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
@@ -1388,7 +1464,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const manager=studioDraftManagers.get(project.config.project.id);
             try{
               if(!project.learningWriter)throw new Error('NLP sidecar request failed');
-              const reload=()=>reconcile(watcherRoot,project.store,project.learningWriter!);
+              const reload=async()=>{await reconcile(watcherRoot,project.store,project.learningWriter!);knowledgeStatus.set(project.config.project.id,'loaded');};
               if(manager)await manager.runExclusive(reload);else await reload();
             }
             catch{console.error('Knowledge reload failed; the last valid graph remains active.');}
@@ -1397,10 +1473,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       }
     }catch{closing=true;await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));await new Promise<void>(resolve=>http.close(()=>resolve()));throw Error('Knowledge watcher could not start safely');}
   }
+  const recoveryStops = startDeferredRecovery();
   return async () => {
     closing = true;
     const listenerClosed = new Promise<void>((resolve, reject) => http.close(e => e ? reject(e) : resolve()));
-    await Promise.all(knowledgeWatchers.map(watcher=>watcher.close()));
+    await Promise.all([...knowledgeWatchers.map(watcher=>watcher.close()), ...recoveryStops.map(stop=>stop())]);
     if (pendingInitializers > 0) await new Promise<void>(resolve => { initializationDrain = resolve; });
     if(activePosts>0)await new Promise<void>(resolve=>{postDrain=resolve;});
     for (;;) { const queued=browserQueue; await queued; if(queued===browserQueue)break; }
