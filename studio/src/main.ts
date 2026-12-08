@@ -1,4 +1,4 @@
-import { Component, ChangeDetectionStrategy, signal } from '@angular/core';
+import { Component, ChangeDetectionStrategy, computed, signal } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Button } from '@ui-sdk/angular/button';
 import { WorkflowStudioComponent } from './workflow-studio';
@@ -11,16 +11,9 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
   standalone: true,
   imports: [Button, WorkflowStudioComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  styleUrl: './studio-sign-in.css',
+  styleUrls: ['./studio-sign-in.css', './studio-project-selector.css'],
   template: `
-    <main class="shell" [class.workspace-shell]="!!session()?.selected_project_id" [class.sign-in-shell]="!authenticated()">
-      @if (authenticated() && !session()?.selected_project_id) {
-      <header class="topbar">
-        <a class="brand" href="/studio/" aria-label="UMB Studio home"><span class="brand-mark" aria-hidden="true">U</span><span>UMB <b>STUDIO</b></span></a>
-        <span class="local"><i></i> LOCAL SESSION</span>
-      </header>
-      }
-
+    <main class="shell" [class.workspace-shell]="!!session()?.selected_project_id" [class.sign-in-shell]="!authenticated()" [class.project-selector-shell]="authenticated() && !session()?.selected_project_id">
       @if (!authenticated()) {
         <section class="sign-in-hero" aria-label="UMB QA Studio">
           <a class="sign-in-brand" href="/studio/" aria-label="UMB Studio home"><span aria-hidden="true">U</span><b>UMB <small>QA STUDIO</small></b></a>
@@ -65,34 +58,58 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
           </div>
         </section>
       } @else if (!session()?.selected_project_id) {
-        <section class="login-card project-card" aria-labelledby="project-title">
-          <h1 id="project-title">Choose a<br>workspace.</h1>
-          <p class="intro">Select the project whose local workflow files you want to work with.</p>
-          <div class="project-list">
-            @for (project of session()?.projects ?? []; track project.project_id) {
-              <button class="project-row" type="button" (click)="selectProject(project.project_id)"><span><b>{{project.name}}</b><small>{{project.project_id}}</small></span><svg class="arrow" aria-hidden="true" viewBox="0 0 20 20"><path d="M4 10h11M10 5l5 5-5 5"/></svg></button>
-            }
+        <header class="selector-topbar">
+          <div class="selector-identity"><span class="selector-mark" aria-hidden="true">U</span><b>UMB <small>QA STUDIO</small></b><span class="selector-breadcrumb">Projects</span></div>
+          <div class="selector-session"><span class="selector-local">Local session</span><button uiButton type="button" (click)="endSession()" [disabled]="busy()">{{endingSession() ? 'Ending…' : 'End session'}}</button></div>
+        </header>
+        <section class="project-selector" aria-labelledby="project-title" [attr.aria-busy]="busy()">
+          <div class="selector-heading"><h1 id="project-title">Choose a project</h1><p>Workflows, screen knowledge, and QA history stay with the selected project.</p></div>
+          @if (error()) { <p class="selector-error" role="alert">{{error()}}</p> }
+          <div class="selector-grid">
+            <section class="selector-list" aria-labelledby="projects-title">
+              <div class="selector-list-head"><h2 id="projects-title">Available projects</h2><span>{{filteredProjects().length}} of {{session()?.projects?.length ?? 0}}</span></div>
+              <label class="selector-search" for="search-projects">Search projects<input id="search-projects" type="search" maxlength="120" placeholder="Name or project ID" [value]="projectQuery()" (input)="projectQuery.set(inputValue($event))"></label>
+              <div class="project-list">
+                @for (project of filteredProjects(); track project.project_id) {
+                  <button uiButton class="project-row" type="button" [attr.aria-pressed]="projectPreview()?.project_id === project.project_id" (click)="previewProjectId.set(project.project_id)" [disabled]="busy()">
+                    <span><b>{{project.name}}</b><small>{{project.project_id}}</small></span>
+                    @if (project.project_id === lastProjectId()) { <span class="selector-badge">Last opened</span> }
+                  </button>
+                } @empty {
+                  @if (session()?.projects?.length) { <p class="selector-empty">No projects match that search.</p> }
+                  @else { <p class="selector-empty">No projects are loaded in this local instance.</p> }
+                }
+              </div>
+            </section>
+            <section class="selector-preview" aria-labelledby="selected-project-title">
+              @if (projectPreview(); as project) {
+                <header class="selector-preview-head"><div><h2 id="selected-project-title">{{project.name}}</h2><p>{{project.project_id}} · Local project</p></div><span class="selector-badge">Ready</span></header>
+                <h3>Project scope</h3>
+                <dl class="selector-scope">
+                  <div><dt>Flows</dt><dd>Design, validate, and publish browser workflows.</dd></div>
+                  <div><dt>Screen discovery</dt><dd>Review observed screens and locator suggestions.</dd></div>
+                  <div><dt>Project knowledge</dt><dd>Maintain screens, actions, and navigation rules.</dd></div>
+                  <div><dt>QA history</dt><dd>Review issue-linked runs and attempts.</dd></div>
+                </dl>
+                <footer class="selector-footer"><span>You can switch projects from the Studio sidebar.</span><button uiButton class="selector-open" type="button" (click)="selectProject(project.project_id)" [disabled]="busy()">{{busy() && !endingSession() ? 'Opening…' : 'Open project'}}</button></footer>
+              } @else {
+                <div class="selector-empty"><h2 id="selected-project-title">No project selected</h2><p>Choose a loaded project to see what’s in scope.</p></div>
+              }
+            </section>
           </div>
-          @if (error()) { <p class="error" role="alert">{{error()}}</p> }
         </section>
       } @else {
         <section class="editor-workspace" aria-label="Project workflow workspace">
           <umb-workflow-studio [projectId]="selectedProject()?.project_id ?? ''" [projectName]="selectedProject()?.name ?? 'Workspace'" [instanceMode]="session()?.instance_mode ?? false" (switchProject)="switchProject()"></umb-workflow-studio>
         </section>
       }
-      @if (authenticated() && !session()?.selected_project_id) {
-      <footer><span>UMB <b>STUDIO</b> <span class="dot">·</span> RUNNING ON YOUR MACHINE</span><span>v1.0</span></footer>
-      }
     </main>
   `,
   styles: [`
-    :host{display:block;min-height:100vh;color:#edf3f5;font-family:"IBM Plex Sans",sans-serif}
-    *{box-sizing:border-box}::selection{background:#e9a376;color:#14232a}button,input{font:inherit}button:focus-visible,input:focus-visible{outline:3px solid #f2b185;outline-offset:3px}
-    .shell{min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:0 28px 26px;background:#101b28}
-    .topbar,footer{width:min(1120px,100%);display:flex;align-items:center;justify-content:space-between}.topbar{height:76px;border-bottom:1px solid #263741}.brand{text-decoration:none;color:#f2f3ec;display:inline-flex;align-items:center;gap:11px;font-size:14px;font-weight:680;letter-spacing:.08em}.brand b,footer b{font-size:10px;letter-spacing:.2em;color:#b2c1c3;margin-left:4px}.brand-mark{display:grid;place-items:center;width:30px;height:30px;border-radius:9px 9px 9px 3px;color:#10242b;background:#f4a56f;font-size:17px;font-weight:800}.local,.status{font-size:10px;font-weight:700;letter-spacing:.16em;color:#b0c0c2;display:flex;gap:9px;align-items:center}.local i,.status i{width:7px;height:7px;background:#6bd0a3;border-radius:50%}
-    .login-card{width:min(448px,100%);margin:auto;padding:48px 0 40px}.login-card h1,.workspace h1{font-size:clamp(40px,7vw,57px);letter-spacing:-.03em;line-height:.99;font-weight:520;margin:0 0 17px;color:#f3f1e8}.intro{font-size:15px;line-height:1.7;color:#b2c0c2;max-width:405px;margin:0 0 36px}.login-card form{display:flex;flex-direction:column}.login-card label{font-size:12px;color:#d5dedc;font-weight:650;margin-bottom:9px}.login-card input{height:52px;border:1px solid #40535c;background:#142430;border-radius:7px;color:#f3f1e8;padding:0 15px;font-size:14px;caret-color:#f0a172;transition:border-color .18s,box-shadow .18s}.login-card input:focus{border-color:#e9a376;box-shadow:0 0 0 3px rgba(233,163,118,.13)}.login-card input::placeholder{color:#a0b2b5}.primary{margin-top:16px;width:100%;height:49px;display:flex;align-items:center;justify-content:space-between;padding:0 17px;border:0;border-radius:7px;background:#f0a172;color:#18252c;font-weight:720;font-size:13px;cursor:pointer;transition:transform .15s,background .15s}.primary:hover:not(:disabled){background:#ffc092;transform:translateY(-1px)}.primary:disabled{opacity:.65;cursor:wait}.primary svg,.switch-project svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}.security-note{font-size:11px;color:#b0c0c2;display:flex;align-items:center;gap:8px;margin-top:19px}.security-note svg{width:15px;height:15px;flex:none;fill:none;stroke:#73d0a8;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.error{border:1px solid #8d5550;background:#392a2b;border-radius:6px;color:#ffc0b4;padding:10px 12px;font-size:12px;margin:13px 0 0}.project-list{display:grid;gap:8px}.project-row{width:100%;display:flex;align-items:center;justify-content:space-between;text-align:left;padding:15px 14px;border-radius:6px;border:1px solid #40535c;background:#142430;color:#edf3f5;cursor:pointer}.project-row:hover{border-color:#e9a376;background:#192c37}.project-row b,.project-row small{display:block}.project-row b{font-size:13px;margin-bottom:5px}.project-row small{font-size:11px;color:#b4c3c5}.arrow{width:18px;height:18px;fill:none;stroke:#e9a376;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.workspace{width:min(870px,100%);margin:auto;padding:75px 0 65px}.editor-workspace{width:min(1600px,100%);margin:0 auto;padding:23px 0 34px;flex:1;display:flex;flex-direction:column}.workspace-kicker{display:flex;justify-content:space-between;align-items:center}.project-id{color:#f1a576;font-size:12px;font-weight:650;letter-spacing:.06em}.workspace h1{font-size:clamp(42px,7vw,66px);margin:25px 0 16px}.workspace .intro{margin-bottom:42px}.empty-state{display:flex;align-items:center;gap:18px;padding:22px 0;border-top:1px solid #40535c;border-bottom:1px solid #40535c}.empty-icon{width:40px;height:40px;flex:none;fill:none;stroke:#f3a575;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}.empty-state b{font-size:13px}.empty-state p{color:#b8c6c8;font-size:12px;margin:7px 0 0;line-height:1.6}.soon{margin-left:auto;color:#b2c1c3;font-size:9px;letter-spacing:.14em;white-space:nowrap}.switch-project{margin-top:24px;background:none;border:0;color:#d2dcda;font-size:12px;padding:8px 0;cursor:pointer}.switch-project:hover{color:#f4a56f}.switch-project svg{margin-left:7px;color:#e9a376;vertical-align:middle}footer{color:#afbdc0;font-size:9px;letter-spacing:.12em;border-top:1px solid #263741;padding-top:19px}
-    @media(max-width:600px){.shell{padding:0 14px 20px}.topbar{height:64px}.login-card{padding:36px 0}.login-card h1{font-size:45px}.editor-workspace{padding:14px 0 24px}footer{font-size:8px}}
-    .shell.workspace-shell{display:block;background:var(--studio-paper);padding:0}.workspace-shell .editor-workspace{width:100%;max-width:none;padding:0}
+    :host { display: block; min-height: 100vh; font-family: var(--studio-font); }
+    * { box-sizing: border-box; }
+    .shell.workspace-shell { min-height: 100vh; background: var(--studio-paper); }
+    .editor-workspace { width: 100%; padding: 0; }
   `]
 })
 class StudioApp {
@@ -102,6 +119,19 @@ class StudioApp {
   readonly session = signal<StudioSession | null>(null);
   readonly authenticated = signal(false);
   selectedProject = signal<Project | null>(null);
+  readonly projectQuery = signal('');
+  readonly previewProjectId = signal('');
+  readonly lastProjectId = signal('');
+  readonly endingSession = signal(false);
+  readonly filteredProjects = computed(() => {
+    const query = this.projectQuery().trim().toLowerCase();
+    return (this.session()?.projects ?? []).filter(project =>
+      !query || project.name.toLowerCase().includes(query) || project.project_id.toLowerCase().includes(query));
+  });
+  readonly projectPreview = computed(() => {
+    const projects = this.filteredProjects();
+    return projects.find(project => project.project_id === this.previewProjectId()) ?? projects[0];
+  });
   constructor() { void this.refresh(); }
   inputValue(event: Event): string { return (event.target as HTMLInputElement).value; }
   async refresh(): Promise<void> {
@@ -129,19 +159,51 @@ class StudioApp {
     finally { this.busy.set(false); }
   }
   async selectProject(projectId: string): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true);
     this.error.set('');
     try {
       const response = await fetch('/studio/api/project', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ project_id: projectId }) });
-      if (!response.ok) throw new Error('Could not select that project. Refresh Studio and try again.');
-      const state = await response.json() as StudioSession; this.session.set(state);
+      if (!response.ok) throw new Error('Could not select that project. Try again or refresh Studio.');
+      const state = await response.json() as StudioSession;
+      this.session.set(state);
       this.selectedProject.set(state.projects.find(project => project.project_id === state.selected_project_id) ?? null);
-    } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not select project.'); }
+      if (state.selected_project_id) this.lastProjectId.set(state.selected_project_id);
+    } catch (error) {
+      this.error.set(error instanceof Error ? error.message : 'Could not select project.');
+    } finally { this.busy.set(false); }
   }
   async switchProject(): Promise<void> {
-    const state = this.session(); if (!state) return;
-    this.selectedProject.set(null); this.session.set({ ...state, selected_project_id: null });
-    // Session selection is reset by posting a blank ID, which the server treats as deselection.
+    const current = this.selectedProject();
+    if (!current) return;
+    this.lastProjectId.set(current.project_id);
+    this.projectQuery.set('');
+    this.previewProjectId.set(current.project_id);
     await this.selectProject('');
+  }
+  async endSession(): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true);
+    this.endingSession.set(true);
+    this.error.set('');
+    try {
+      const response = await fetch('/studio/api/logout', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: '{}',
+      });
+      if (!response.ok) throw new Error('Could not end this local session. Try again.');
+      this.code.set('');
+      this.selectedProject.set(null);
+      this.session.set(null);
+      this.projectQuery.set('');
+      this.previewProjectId.set('');
+      this.lastProjectId.set('');
+      this.authenticated.set(false);
+    } catch (error) {
+      this.error.set(error instanceof Error ? error.message : 'Could not end this local session.');
+    } finally {
+      this.endingSession.set(false);
+      this.busy.set(false);
+    }
   }
 }
 
