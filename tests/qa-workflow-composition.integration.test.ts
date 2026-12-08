@@ -247,6 +247,13 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     assert.equal(claimRetry.structuredContent.data.created, false, 'a repeated handoff request cannot replay browser work');
     assert.equal(claimRetry.structuredContent.data.execution_id, claim.structuredContent.data.execution_id);
 
+    const playwright = { run_id: runId, execution_id: claim.structuredContent.data.execution_id,
+      report: { status: 'generated', verification: 'discovered', files: [
+        { path: 'e2e/checkout.spec.ts', change: 'added', scenario_ids: [revisedScenario.scenario_id] },
+      ] } };
+    const earlyPlaywright = await call('qa_record_playwright_followup', playwright);
+    assert.equal(earlyPlaywright.structuredContent.error.code, 'invalid_state');
+
     const navigation = await call('browser_navigate', { url: config.project.base_url, wait_until: 'domcontentloaded' });
     assert.equal(navigation.structuredContent.ok, true, 'the existing browser tool performs the authorized host handoff');
     const assertion = await call('test_assert', { condition: 'text', target: { by: 'text', value: 'Checkout complete' }, expected: 'Checkout complete', match: 'exact' });
@@ -276,6 +283,21 @@ test('default HTTP composition collects Jira and ADO evidence, revises, approves
     assert.equal(recorded.structuredContent.data.outcome, 'passed');
     const recordedRetry = await call('qa_execution_record', { ...recordArgs, evidence_refs: evidenceRefs });
     assert.equal(recordedRetry.structuredContent.data.created, false);
+
+    const scoped = { project_id: config.project.id, environment_id: QA_ENVIRONMENT };
+    const missingScenario = await call('qa_record_playwright_followup', { ...playwright, report: {
+      ...playwright.report, files: [{ ...playwright.report.files[0], scenario_ids: ['not-passed-here'] }],
+    } });
+    assert.equal(missingScenario.structuredContent.error.code, 'invalid_reference');
+    const unsafe = await call('qa_record_playwright_followup', { ...playwright, report: {
+      ...playwright.report, files: [{ ...playwright.report.files[0], path: '../outside.spec.ts' }],
+    } });
+    assert.equal(unsafe.isError, true);
+    const followup = await call('qa_record_playwright_followup', playwright);
+    assert.deepEqual(followup.structuredContent.data, { reused: false });
+    assert.deepEqual((await call('qa_record_playwright_followup', playwright)).structuredContent.data, { reused: true });
+    assert.deepEqual(store.qa.getStudioHistoryRun(scoped, runId).attempts[0]?.playwright, playwright.report);
+    assert.throws(() => store.qa.recordPlaywrightFollowup(scoped, playwright as Parameters<typeof store.qa.recordPlaywrightFollowup>[1], 'unrelated-session'), { code: 'unauthorized' });
 
     const report = await call('qa_report', { run_id: runId, limit: 1 });
     assert.equal(report.structuredContent.data.scenarios[0].status, 'passed');
@@ -576,6 +598,11 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
         outcome: 'blocked', request_id: 'fixture-blocked-' + scenario.scenario_id, reason: 'private test value at /workspace/never-publish.png' });
       assert.equal(recorded.structuredContent.ok, true, JSON.stringify(recorded));
     }
+
+    const skip = await call('qa_record_playwright_followup', { run_id, execution_id, report: { status: 'skipped', reason: 'no_passing_scenarios' } });
+    assert.deepEqual(skip.structuredContent.data, { reused: false });
+    assert.deepEqual(store.qa.getStudioHistoryRun({ project_id: config.project.id, environment_id: QA_ENVIRONMENT }, run_id).attempts[0]?.playwright,
+      { status: 'skipped', reason: 'no_passing_scenarios' });
 
     const wrong = await call('qa_publish_github_report', { ...params, github_issue: { ...params.github_issue, number: 43 } });
     assert.equal(wrong.structuredContent.error.code, 'invalid_request');

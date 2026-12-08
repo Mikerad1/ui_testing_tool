@@ -120,6 +120,12 @@ The default tool profile is the one expected by `umb-qa-workflow`:
 
 Context and evidence pages require trusted-host authorization. Provider payloads are not exposed; the bounded context-pack batches are returned only through the one-time authorized `context` section. The report view caps each scenario page at 25, uses configured response-byte limits, and returns artifact refs only for existing managed exports. Xray and Jira publication never happen from report retrieval, skill execution, or local export.
 
+## Playwright follow-up in QA History
+
+After an approved QA attempt finishes, the installed QA skill asks the agent to reuse the application's existing Playwright setup to author regressions for safely reproducible, recorded passing scenarios. It does not install Playwright, change dependencies, use the UMB server's own browser dependencies, or replay the approved QA run. The target checkout is the app repository, not the UMB checkout; if the target is ambiguous or unavailable, the agent skips instead. An existing runner's [test discovery](https://playwright.dev/docs/test-cli) is distinct from running the resulting tests.
+
+The same executing MCP session saves one follow-up via `qa_record_playwright_followup({run_id, execution_id, report})`. The report either lists added/updated repository-relative paths with exact passing scenario IDs and a verification state (`not_run`, `discovered`, `passed`, `failed`), or a structured skip reason. This metadata is agent-reported, not a filesystem operation or UMB-verified Playwright result. Studio shows it under each attempt in **QA History**. It does not change the UMB result or publish anything externally.
+
 ## Runtime composition and verification boundary
 
 The default per-project runtime composes configured Jira, Azure DevOps/GitHub, same-project linked Jira context, changed-code analysis, local UMB knowledge retrieval, context batching, host-scenario validation, SQLite QA persistence, report rendering/export, and separately authorized Jira/Xray publishers. The caller's model generates scenarios; UMB has no generation endpoint dependency. `qaWorkflowProvider` remains an injection point for host adapters and fixtures; the CLI path no longer depends on it to register the expected tool profile.

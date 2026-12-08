@@ -96,7 +96,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=23;
+export const CURRENT_SCHEMA_VERSION=24;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -419,6 +419,10 @@ export class Store {
       if(this.#database.prepare('PRAGMA foreign_key_check').all().length)throw Error('Cannot migrate v22: workflow step attempt foreign-key validation failed');
     })();
     if(!has(23))migrateQaPersistenceV23(this.#database);
+    if(!has(24))this.#database.transaction(()=>{
+      this.#database.exec('ALTER TABLE qa_execution_attempts ADD COLUMN playwright_followup_json TEXT');
+      this.#database.prepare('INSERT INTO schema_migrations VALUES(24,?)').run(new Date().toISOString());
+    }).immediate();
   }
   close(){this.#database.close();}
   #yamlNodeOwnedSql(alias:string):string{return `EXISTS(SELECT 1 FROM yaml_ownership y JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path WHERE y.project_id=${alias}.project_id AND y.environment=${alias}.environment AND y.entity_id=${alias}.id AND y.entity_type=${alias}.type AND y.entity_key=${alias}.canonical_key AND y.tombstone=0 AND y.conflict_status='none' AND y.hash=${alias}.content_hash AND ys.active=1 AND ys.hash=y.hash)`;}

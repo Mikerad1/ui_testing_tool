@@ -1,3 +1,4 @@
+import { PlaywrightFollowupInput, PlaywrightFollowupReport, type PlaywrightFollowup } from './playwright-followup.js';
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
@@ -488,6 +489,45 @@ export class QaPersistence {
       has_more: rows.length > 25 };
   }
 
+  recordPlaywrightFollowup(projectInput: unknown, input: z.infer<typeof PlaywrightFollowupInput>, sessionId: string): { reused: boolean } {
+    const project = this.#assertProject(projectInput);
+    const parsed = PlaywrightFollowupInput.safeParse(input);
+    if (!parsed.success) throw new QaPersistenceError('invalid_request', 'Playwright follow-up metadata is invalid.');
+    const { run_id, execution_id, report } = parsed.data;
+    return this.#database.transaction(() => {
+      const scope = [project.project_id, project.environment_id, run_id, execution_id];
+      const row = this.#database.prepare('SELECT owner_id,status,finished_at,playwright_followup_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?')
+        .get(...scope) as { owner_id: string; status: string; finished_at: string | null; playwright_followup_json: string | null } | undefined;
+      if (!row) throw new QaPersistenceError('not_found', 'This QA attempt does not belong to the selected project, environment and run.');
+      if (row.owner_id !== sessionId) throw new QaPersistenceError('unauthorized', 'Record Playwright follow-up from the MCP session that executed this attempt.');
+      if (!row.finished_at || !['completed', 'partial', 'blocked'].includes(row.status)) {
+        throw new QaPersistenceError('invalid_state', 'Record Playwright follow-up only after this QA attempt finishes.');
+      }
+      const resultRows = this.#database.prepare('SELECT result_json FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?')
+        .all(...scope) as { result_json: string }[];
+      const passed = new Set(resultRows.map(item => QaExecutionResultInputSchema.parse(JSON.parse(item.result_json))).filter(item => item.outcome === 'passed').map(item => item.scenario_id));
+      if (report.status === 'generated') {
+        const paths = new Set<string>();
+        for (const file of report.files) {
+          if (paths.has(file.path.toLowerCase()) || new Set(file.scenario_ids).size !== file.scenario_ids.length) {
+            throw new QaPersistenceError('invalid_request', 'List each Playwright file and its scenario IDs only once.');
+          }
+          paths.add(file.path.toLowerCase());
+          if (file.scenario_ids.some(id => !passed.has(id))) throw new QaPersistenceError('invalid_reference', 'Playwright files may cite only scenarios recorded as passed in this attempt.');
+        }
+        report.files = report.files.map(file => ({ ...file, scenario_ids: [...file.scenario_ids].sort() })).sort((a, b) => a.path.localeCompare(b.path));
+      } else if (report.reason === 'no_passing_scenarios' && passed.size) {
+        throw new QaPersistenceError('invalid_request', 'This attempt does have passing scenarios.');
+      }
+      const json = boundedJson(report, 32_000, 'Playwright follow-up');
+      if (row.playwright_followup_json === json) return { reused: true };
+      if (row.playwright_followup_json !== null) throw new QaPersistenceError('conflict', 'A different Playwright follow-up is already recorded for this attempt.');
+      this.#database.prepare('UPDATE qa_execution_attempts SET playwright_followup_json=? WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?')
+        .run(json, ...scope);
+      return { reused: false };
+    }).immediate();
+  }
+
   getStudioHistoryRun(projectInput: unknown, runId: string) {
     const project = this.#assertProject(projectInput);
     const scope = [project.project_id, project.environment_id, runId];
@@ -497,9 +537,9 @@ export class QaPersistence {
       const sourceRows = this.#database.prepare(`SELECT source_ref_json FROM qa_run_sources
         WHERE project_id=? AND environment_id=? AND run_id=? AND source_type='implementation'
         ORDER BY recorded_at DESC, source_id LIMIT 250`).all(...scope) as { source_ref_json: string }[];
-      const owners = this.#database.prepare(`SELECT attempt_id, owner_id FROM qa_execution_attempts
-        WHERE project_id=? AND environment_id=? AND run_id=?`).all(...scope) as { attempt_id: string; owner_id: string }[];
-      const ownerByAttempt = new Map(owners.map(row => [row.attempt_id, row.owner_id]));
+      const owners = this.#database.prepare(`SELECT attempt_id, owner_id, playwright_followup_json FROM qa_execution_attempts
+        WHERE project_id=? AND environment_id=? AND run_id=?`).all(...scope) as { attempt_id: string; owner_id: string; playwright_followup_json: string | null }[];
+      const ownerByAttempt = new Map(owners.map(row => [row.attempt_id, row]));
       const scenarioTitle = this.#database.prepare(`SELECT json_extract(scenario_json, '$.title') AS title FROM qa_scenarios
         WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_id=? AND revision=?`);
       const imports = this.#database.prepare(`SELECT status, result_json, updated_at FROM qa_xray_imports
@@ -516,7 +556,8 @@ export class QaPersistence {
           return {
             attempt_id: attempt.attempt_id, attempt_number: attempt.attempt_number, status: attempt.status,
             started_at: attempt.started_at, finished_at: attempt.finished_at,
-            owner_id: ownerByAttempt.get(attempt.attempt_id),
+            owner_id: ownerByAttempt.get(attempt.attempt_id)?.owner_id,
+            playwright: readPlaywrightFollowup(ownerByAttempt.get(attempt.attempt_id)?.playwright_followup_json),
             scenarios: attempt.selected_scenario_revisions.map(scenario => ({
               scenario_id: scenario.scenario_id,
               title: (scenarioTitle.get(...scope, scenario.scenario_id, scenario.revision) as { title: string } | undefined)?.title ?? scenario.scenario_id,
@@ -1531,4 +1572,10 @@ export class QaPersistence {
     }).immediate();
   }
 
+}
+
+function readPlaywrightFollowup(raw: string | null | undefined): PlaywrightFollowup | undefined {
+  if (!raw) return undefined;
+  const parsed = PlaywrightFollowupReport.safeParse(parseJson(raw, 'Playwright follow-up'));
+  return parsed.success ? parsed.data : undefined;
 }

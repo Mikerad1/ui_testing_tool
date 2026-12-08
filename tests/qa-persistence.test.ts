@@ -69,7 +69,7 @@ function dropQaTables(database: Database.Database): void {
     'qa_runs',
   ];
   for (const table of tables) database.exec('DROP TABLE IF EXISTS ' + table);
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23)').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24)').run();
 }
 
 function decisionFor(runId: string, scenarios: readonly Scenario[], suffix: string): Decision {
@@ -157,7 +157,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
   let store: Store | undefined;
   try {
     store = new Store(f.filename, 'storefront');
-    assert.equal(CURRENT_SCHEMA_VERSION, 23);
+    assert.equal(CURRENT_SCHEMA_VERSION, 24);
     store.createRun('memory-run');
     const nodeCount = (store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count;
     store.close();
@@ -175,7 +175,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
     native.close();
 
     store = await Store.open(f.filename, 'storefront');
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 23);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 24);
     assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
     assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_runs'").get());
   } finally {
@@ -204,11 +204,28 @@ test('schema v20 host-generation and Xray migration is atomic and restart-safe',
     store = await Store.open(f.filename, 'storefront');
     assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_xray_imports'").get() !== undefined, true);
     assert.equal((store.db.prepare("SELECT count(*) count FROM pragma_table_info('qa_runs') WHERE name='host_generation_pending'").get() as { count: number }).count, 1);
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 23);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 24);
   } finally {
     store?.close();
     await rm(f.directory, { recursive: true, force: true });
   }
+});
+
+test('schema v24 adds Playwright history to an existing v23 database', async () => {
+  const { filename, directory } = await fixture();
+  try {
+    const store = new Store(filename, project.project_id, project.environment_id);
+    const { runId } = await prepareApprovedRun(store, 'playwright-v23');
+    store.close();
+    const old = new Database(filename);
+    old.exec('ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DELETE FROM schema_migrations WHERE version=24');
+    old.close();
+    const upgraded = await Store.open(filename, project.project_id, project.environment_id);
+    try {
+      assert.equal(upgraded.qa.getRun(project, runId).run_id, runId);
+      assert(upgraded.db.prepare("SELECT 1 FROM pragma_table_info('qa_execution_attempts') WHERE name='playwright_followup_json'").get());
+    } finally { upgraded.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
 test('start and stage writes are idempotent, source revisions invalidate dependent stages, and ContextPack evidence stays in QA storage', async () => {
