@@ -1,0 +1,68 @@
+.shell.sign-in-shell {
+  display: grid;
+  grid-template-columns: minmax(270px, 37%) minmax(0, 1fr);
+  align-items: stretch;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 0;
+  background: var(--studio-canvas);
+  color: var(--studio-ink);
+  font-family: var(--studio-font);
+}
+.sign-in-hero {
+  --sign-in-ink: #f9f6ff;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 16px;
+  min-width: 0;
+  padding: clamp(24px, 4vw, 56px) clamp(24px, 3vw, 48px);
+  background: #30164f;
+  color: var(--sign-in-ink);
+}
+.sign-in-brand { display: flex; align-items: center; gap: 10px; width: fit-content; text-decoration: none; color: inherit; }
+.sign-in-brand > span { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 8px; background: var(--studio-course); font-size: 19px; font-weight: 750; }
+.sign-in-brand b { font-size: 14px; line-height: 1.2; }
+.sign-in-brand small { display: block; letter-spacing: .095em; font-size: 9px; color: #e2d5ef; }
+.sign-in-story { display: grid; align-content: center; gap: 14px; padding: 24px 0; }
+.sign-in-story p, .sign-in-access p { margin: 0; }
+.sign-in-story p:not(.sign-in-promise) { max-width: 47ch; color: #f0e8fa; font-size: 14px; line-height: 1.6; }
+.sign-in-promise { font-size: clamp(27px, 3vw, 42px); font-weight: 760; letter-spacing: -.025em; line-height: 1.12; }
+.sign-in-promise span { display: block; color: #d9c4f3; }
+.sign-in-course { width: 100%; max-width: 475px; height: auto; }
+.sign-in-local { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 10px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: #e1d5ed; }
+.sign-in-access { display: grid; min-width: 0; place-items: center; padding: clamp(24px, 5vw, 64px); }
+.sign-in-content { width: min(100%, 480px); }
+.sign-in-content h1 { margin: 0 0 8px; color: var(--studio-ink); font-size: clamp(25px, 2.6vw, 34px); font-weight: 760; letter-spacing: -.025em; line-height: 1.15; }
+.sign-in-content .sign-in-intro { margin-bottom: 20px; color: var(--studio-muted); font-size: 14px; line-height: 1.55; }
+.sign-in-terminal, .sign-in-security { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--studio-line); border-radius: var(--studio-radius); color: var(--studio-ink); font-size: 12px; line-height: 1.5; }
+.sign-in-terminal { background: var(--studio-course-pale); border-color: #d9c7ed; }
+.sign-in-terminal svg, .sign-in-security svg { width: 21px; height: 21px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.sign-in-terminal svg { width: 27px; height: 27px; padding: 4px; color: #fff; background: var(--studio-course); border-radius: 5px; }
+.sign-in-terminal b, .sign-in-terminal-example > span, .sign-in-security b { display: block; color: var(--studio-course-hover); font-size: 10px; font-weight: 740; text-transform: uppercase; letter-spacing: .055em; }
+.sign-in-terminal-example { max-width: 100%; margin: 8px 0; padding: 7px 8px; border: 1px solid var(--studio-line); border-radius: 5px; background: var(--studio-surface); overflow-wrap: anywhere; }
+.sign-in-terminal-example code { color: var(--studio-ink); font-size: 11px; }
+.sign-in-terminal small { color: var(--studio-muted); font-size: 11px; }
+.sign-in-content form { display: grid; margin: 16px 0; gap: 7px; }
+.sign-in-content label { color: var(--studio-ink); font-size: 12px; font-weight: 700; }
+.sign-in-content input, .sign-in-submit { width: 100%; min-height: 46px; padding: 8px 12px; border-radius: 6px; }
+.sign-in-content input { border: 1px solid var(--studio-control-line); background: var(--studio-surface); color: var(--studio-ink); caret-color: var(--studio-course); font-size: 14px; }
+.sign-in-content input::placeholder { color: var(--studio-muted); }
+.sign-in-content input[aria-invalid=true] { border-color: var(--studio-danger); }
+.sign-in-content .sign-in-error { padding: 8px; background: var(--studio-danger-pale); color: var(--studio-danger); border-radius: 6px; }
+.sign-in-content .sign-in-submit { background: var(--studio-course); border: 1px solid var(--studio-course); color: #fff; font-size: 14px; font-weight: 710; cursor: pointer; text-align: center; justify-content: center; }
+.sign-in-content .sign-in-submit:hover:not(:disabled) { background: var(--studio-course-hover); }
+.sign-in-submit:disabled { cursor: wait; opacity: .65; }
+.sign-in-content :is(button,input):focus-visible { outline: 2px solid var(--studio-course); outline-offset: 2px; }
+.sign-in-brand:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+.sign-in-security { background: var(--studio-positive-pale); color: var(--studio-positive); }
+.sign-in-security b { color: inherit; }
+@media (max-width: 767px) {
+  .shell.sign-in-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .sign-in-hero { grid-template-rows: auto auto; padding: 16px; gap: 12px; }
+  .sign-in-story { padding: 0; gap: 5px; }
+  .sign-in-promise { font-size: clamp(21px, 6vw, 28px); }
+  .sign-in-promise span { display: inline; }
+  .sign-in-story p:not(.sign-in-promise) { font-size: 12px; }
+  .sign-in-course, .sign-in-local { display: none; }
+  .sign-in-access { align-items: start; padding: 22px 16px 32px; }
+}
