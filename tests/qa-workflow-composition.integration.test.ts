@@ -516,7 +516,13 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
   const destination = 'https://github.com/acme/shop/issues/42';
   const apiDestination = 'https://api.github.com/repos/acme/shop/issues/42';
   let writes = 0, publicationRequests = 0, acceptPublication = false, elicitedComment = '', postedComment = '';
+  let commentText = 'Product clarification: use the receipt heading.', commentReads = 0, contextPrompts = 0;
+  let acceptRefreshedContext = false;
   client.setRequestHandler(ElicitRequestSchema, async request => {
+    if (request.params.message.includes('Action: context_read')) {
+      contextPrompts += 1;
+      if (contextPrompts > 1 && !acceptRefreshedContext) return { action: 'decline' };
+    }
     if (request.params.message.includes('Action: publish_github_report')) {
       elicitedComment = request.params.message;
       if (!acceptPublication) return { action: 'decline' };
@@ -550,7 +556,15 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
         }
         assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer test-gh-secret');
         if (url.pathname === '/graphql') {
-          assert.equal(JSON.parse(String(init?.body)).variables.issue, 42);
+          const { query, variables } = JSON.parse(String(init?.body));
+          assert.equal(variables.issue, 42);
+          if (query.includes('UmbProjectIssueDiscussion')) {
+            commentReads += 1;
+            return Response.json({ data: { repository: { nameWithOwner: 'acme/shop', issue: { number: 42, comments: {
+              pageInfo: { hasPreviousPage: false },
+              nodes: [{ url: 'https://github.com/acme/shop/issues/42#issuecomment-14', body: commentText, isMinimized: false }],
+            } } } } });
+          }
           return Response.json({ data:{repository:{nameWithOwner:'acme/shop',issue:{
             number:42, title:'Checkout', state:'CLOSED', body:'## Acceptance criteria\n- Checkout shows a receipt.',
             projectItems:{pageInfo:pages,nodes:[{isArchived:false,project:{number:7,owner:{__typename:'User',login:'acme'}}}]},
@@ -578,13 +592,36 @@ test('default HTTP MCP accepts a GitHub Projects issue without Jira or Xray cred
     assert.equal(mixed.structuredContent.error.code, 'invalid_request');
     const run_id = started.structuredContent.data.run_id;
     const view = await call('qa_result', { run_id, section: 'summary' });
-    const context_revision = view.structuredContent.data.context_revision;
+    const oldRevision = view.structuredContent.data.context_revision;
+    const firstContext = await call('qa_result', { run_id, section: 'context', context_revision: oldRevision });
+    assert.match(JSON.stringify(firstContext.structuredContent.data.context_batches), /use the receipt heading/);
+    commentText = 'Edited product clarification: use the receipt number.';
+    const refreshArgs = { run_id, request_id: 'refresh-after-ticket-edit' };
+    const queued = await call('qa_refresh_context', refreshArgs);
+    assert.equal(queued.structuredContent.data.run_id, run_id);
+    assert.equal(queued.structuredContent.data.lifecycle.generation_status, 'generating');
+    assert.equal(queued.structuredContent.data.context_revision, undefined);
+    const refreshed = await waitForStatus(call, run_id, 'awaiting_generation');
+    const context_revision = refreshed.structuredContent.data.context_revision;
+    assert.notEqual(context_revision, oldRevision);
+    assert.equal((await call('qa_refresh_context', refreshArgs)).structuredContent.data.context_revision, context_revision);
+    assert.equal(commentReads, 2, 'the refresh collects comments again, but its duplicate does not');
+    const oldPage = await call('qa_result', { run_id, section: 'context', context_revision: oldRevision });
+    assert.equal(oldPage.structuredContent.error.code, 'stale_revision');
+    const denied = await call('qa_result', { run_id, section: 'context', context_revision });
+    assert.equal(denied.structuredContent.error.code, 'unauthorized', 'the old approval does not authorize the new revision');
+    acceptRefreshedContext = true;
     const context = await call('qa_result', { run_id, section: 'context', context_revision });
+    assert.equal(publicationRequests, 0, 'collecting issue discussion uses only the read credential');
+    assert.match(JSON.stringify(context.structuredContent.data.context_batches), /use the receipt number/);
+    assert.doesNotMatch(JSON.stringify(context.structuredContent.data.context_batches), /use the receipt heading/);
     const requirements = context.structuredContent.data.context_batches.flatMap((batch: any) => batch.context.requirements);
     const scenarios = requirements.map((req: any, i: number) => hostScenario(req, i, [], ' private scenario detail'));
     const revision = 'github-projects-report-v1';
     const validated = await call('qa_validate', { run_id, context_revision, scenario_set_revision: revision, scenarios });
     assert.equal(validated.structuredContent.data.valid, true, JSON.stringify(validated));
+    const tooLate = await call('qa_refresh_context', { run_id, request_id: 'refresh-after-validation' });
+    assert.equal(tooLate.structuredContent.error.code, 'invalid_state');
     const approved = await call('qa_review', { run_id, revision, decision: 'approve_and_execute', request_id: 'fixture-review', scenario_ids: scenarios.map((scenario: any) => scenario.scenario_id) });
     assert.equal(approved.structuredContent.ok, true, JSON.stringify(approved));
     const handoff = await call('qa_execution_start', { run_id, revision, request_id: 'fixture-claim' });

@@ -131,3 +131,19 @@ The same executing MCP session saves one follow-up via `qa_record_playwright_fol
 The default per-project runtime composes configured Jira, Azure DevOps/GitHub, same-project linked Jira context, changed-code analysis, local UMB knowledge retrieval, context batching, host-scenario validation, SQLite QA persistence, report rendering/export, and separately authorized Jira/Xray publishers. The caller's model generates scenarios; UMB has no generation endpoint dependency. `qaWorkflowProvider` remains an injection point for host adapters and fixtures; the CLI path no longer depends on it to register the expected tool profile.
 
 The repository tests can prove the logical workflow with fixture providers, a loopback application, MCP elicitation fixtures, and the ordinary UMB browser/assertion tools. They cannot prove that a user's Codex or Copilot client recognizes the installed `umb-qa-workflow` skill; install it with the steps above, confirm that the client exposes the QA tools and invokes the skill, then perform one fixture or non-production client smoke check. No GitHub issue/project state or live Jira write is part of this code audit.
+
+### Ticket discussion
+
+For QA runs, UMB reads up to five recent comments per explicitly selected Jira
+issue or verified GitHub Projects issue using the existing read credentials.
+Comments are bounded, cited, optional context for scenario generation; they
+do not replace acceptance criteria or authorize actions. UMB skips its own
+published QA report comments. Unavailable or truncated discussion is reported
+in retrieval warnings and does not by itself block generation. Comments use
+the same host approval as the rest of the QA context.
+
+Before scenarios are validated, use `qa_refresh_context({ run_id, request_id })`
+on a blocked or context-ready run to re-read its pinned sources under the same
+run ID. Poll `qa_status` and request the new context revision with fresh
+approval; old revisions and cursors are no longer usable. Use a fresh request ID
+for a new refresh. Active runs and runs with validated scenarios are unchanged.

@@ -132,6 +132,7 @@ export type QaMcpOperationContext = {
  */
 export interface QaMcpWorkflowPort {
   start(request: McpQaStartRequest, context: QaMcpOperationContext): Promise<McpQaStartResponse>;
+  refreshContext?(request: McpQaStatusRequest & { request_id: string }, context: QaMcpOperationContext): Promise<McpQaStatusResponse>;
   status(request: McpQaStatusRequest, context: QaMcpOperationContext): Promise<McpQaStatusResponse>;
   result(request: McpQaResultRequest, context: QaMcpOperationContext): Promise<McpQaResultResponse>;
   cancel(request: McpQaCancelRequest, context: QaMcpOperationContext): Promise<McpQaCancelResponse>;

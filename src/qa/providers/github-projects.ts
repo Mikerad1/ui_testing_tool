@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { GitHubProjectsConfig } from '../../config/qa.js';
+import { QA_TICKET_COMMENT_LIMIT, type TicketDiscussion } from '../ticket-comments.js';
 import type { GithubProjectRunSource, SourceRef } from '../contracts/index.js';
 
 // A fixed, read-only GraphQL query. Issue data is not used as query text or a URL.
@@ -40,6 +41,36 @@ const envelope = z.object({
   errors: z.array(z.unknown()).optional(),
   data: z.object({ repository: z.object({ nameWithOwner: z.string(), issue: issueSchema.nullable() }).nullable() }).optional(),
 });
+const commentQuery = `query UmbProjectIssueDiscussion($owner:String!, $repo:String!, $issue:Int!, $limit:Int!) {
+  repository(owner:$owner,name:$repo) {
+    nameWithOwner
+    issue(number:$issue) {
+      number
+      comments(last:$limit) {
+        pageInfo { hasPreviousPage }
+        nodes { url body isMinimized }
+      }
+    }
+  }
+}`;
+const discussionEnvelope = z.object({
+  errors: z.array(z.unknown()).optional(),
+  data: z.object({ repository: z.object({
+    nameWithOwner: z.string(),
+    issue: z.object({
+      number: z.number().int(),
+      comments: z.object({
+        pageInfo: z.object({ hasPreviousPage: z.boolean() }),
+        nodes: z.array(z.object({
+          url: z.string().max(2048),
+          body: z.string(),
+          isMinimized: z.boolean(),
+        }).nullable()).max(QA_TICKET_COMMENT_LIMIT),
+      }),
+    }),
+  }) }).optional(),
+});
+
 export class GitHubProjectsReadError extends Error {
   constructor(readonly code: 'missing_source' | 'provider_failure' | 'incomplete_evidence' | 'out_of_scope_pull_request', message: string) {
     super(message);
@@ -57,7 +88,7 @@ export class GitHubProjectsReader {
     return this.config.repositories.some(repo => repo.toLowerCase() === issue.repository.toLowerCase());
   }
 
-  async read(source: GithubProjectRunSource) {
+  async read(source: GithubProjectRunSource, options: { includeComments?: boolean } = {}) {
     if (!this.accepts(source) || source.board_owner.toLowerCase() !== this.config.owner.toLowerCase()
       || source.board_number !== this.config.number || source.board_owner_type !== this.config.owner_type) {
       throw new GitHubProjectsReadError('missing_source', 'The stored board or issue repository is outside the configured GitHub Projects scope.');
@@ -123,7 +154,45 @@ export class GitHubProjectsReader {
     const revision = 'sha256:' + createHash('sha256').update(JSON.stringify([issue.title, issue.body, issue.state])).digest('hex');
     const sourceRef: SourceRef = { source_id: githubProjectRequirementId(source), source_type: 'requirement', revision,
       locator: `https://github.com/${source.repository}/issues/${source.number}` };
-    return { sourceRef, body: issue.body, pullRequests };
+    const discussion = options.includeComments && pullRequests.length && issue.body.trim()
+      ? await this.readDiscussion(source, sourceRef)
+      : undefined;
+    return { sourceRef, body: issue.body, pullRequests, discussion };
+  }
+
+  private async readDiscussion(source: GithubProjectRunSource, sourceRef: SourceRef): Promise<TicketDiscussion> {
+    const unavailable: TicketDiscussion = { source: sourceRef, comments: [], unavailable: true };
+    const [owner, repo] = source.repository.split('/');
+    try {
+      const response = await this.fetcher('https://api.github.com/graphql', {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8_000),
+        headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: commentQuery, variables: { owner, repo, issue: source.number, limit: QA_TICKET_COMMENT_LIMIT } }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return unavailable;
+      }
+      const parsed = discussionEnvelope.safeParse(await readJson(response));
+      if (!parsed.success || parsed.data.errors?.length) return unavailable;
+      const repository = parsed.data.data?.repository;
+      if (repository?.nameWithOwner.toLowerCase() !== source.repository.toLowerCase() || repository.issue.number !== source.number) return unavailable;
+      const { pageInfo, nodes } = repository.issue.comments;
+      let truncated = pageInfo.hasPreviousPage;
+      const comments = [...nodes].reverse().flatMap(item => {
+        if (item?.isMinimized) return [];
+        const [issueUrl, fragment, extra] = item?.url.split('#') ?? [];
+        const id = /^issuecomment-([1-9][0-9]{0,19})$/.exec(fragment ?? '')?.[1];
+        if (!item || issueUrl?.toLowerCase() !== sourceRef.locator?.toLowerCase() || !id || extra !== undefined) {
+          truncated = true;
+          return [];
+        }
+        return [{ id, text: item.body, locator: `${sourceRef.locator}#issuecomment-${id}` }];
+      });
+      return { source: sourceRef, truncated, comments };
+    } catch {
+      return unavailable;
+    }
   }
 }
 
