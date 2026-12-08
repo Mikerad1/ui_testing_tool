@@ -64,6 +64,8 @@ test('Studio drafts round-trip application, role, screen, and navigation YAML wi
     assert.equal(publication.knowledge_apply, 'live_current_project_root');
 
     const current = await knowledgeFiles(knowledgeRoot);
+    current.push({path:'workflows/create.json',content:await readFile(path.join(knowledgeRoot,'workflows/create.json'),'utf8')});
+    await assert.rejects(() => readFile(path.join(knowledgeRoot,'workflow.yaml')), {code:'ENOENT'});
     assert.equal(await validateKnowledgeContents(current), 6, 'the same strict validator used by the CLI reads the published records');
     const reloaded = new Store(path.join(root, '.umb', 'memory.sqlite'), 'demo');
     try {

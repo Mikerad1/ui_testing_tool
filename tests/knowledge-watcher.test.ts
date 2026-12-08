@@ -27,6 +27,15 @@ test('watcher coalesces bursts, schedules later work, filters names, contains fa
  emit!('change','notes.txt');emit!('change','.~backup.yaml');emit!('change','one.yaml');emit!('rename','two.yml');await delay(40);assert.equal(count,1,'YAML bursts coalesce and irrelevant files are ignored');emit!('change',null);await delay(40);assert.equal(count,2,'null filename schedules a full-tree reload');assert.equal(errors,1,'reload failure is contained and reported once');await delay(40);assert.equal(count,2,'failure does not create a retry loop');await watcher.close();assert.equal(closed,true);
 });
 
+test('watcher reloads for workflow JSON, not unrelated project JSON',async()=>{
+ let emit!:KnowledgeWatchEvent,count=0;
+ const watcher=startKnowledgeWatcher(os.tmpdir(),async()=>{count++;},{debounceMs:10,factory:(_r,cb)=>{emit=cb;return{close(){}};}});
+ try{
+   emit('change','settings.json');await delay(30);assert.equal(count,0);
+   emit('change','workflows/check-out.json');await until(()=>count===1);
+ }finally{await watcher.close();}
+});
+
 test('watcher close cancels a pending debounce and waits for active reload',async()=>{
  let emit:KnowledgeWatchEvent|undefined,closed=false,pendingCount=0;const pending=startKnowledgeWatcher(os.tmpdir(),async()=>{pendingCount++;},{debounceMs:40,factory:(_r,cb)=>{emit=cb;return{close(){closed=true;}};}});emit!('change','later.yaml');await pending.close();await delay(60);assert.equal(pendingCount,0);assert.equal(closed,true);
   let activeEmit:KnowledgeWatchEvent|undefined,entered!:()=>void,release!:()=>void;const began=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);let didClose=false;const active=startKnowledgeWatcher(os.tmpdir(),async()=>{entered();await gate;},{debounceMs:1,factory:(_r,cb)=>{activeEmit=cb;return{close(){didClose=true;}};}});const keepAlive=setInterval(()=>undefined,1000);try{activeEmit!('rename','active.yaml');await began;let finished=false;const closing=active.close().then(()=>{finished=true;});assert.equal(didClose,true);await delay(10);assert.equal(finished,false,'close awaits active reload');release();await closing;assert.equal(finished,true);}finally{clearInterval(keepAlive);release();await active.close();}

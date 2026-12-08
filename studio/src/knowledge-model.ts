@@ -1,4 +1,5 @@
-import { parse, stringify } from 'yaml';
+import { dumpWorkflow, parseKnowledgeFile, type WorkflowDoc } from './flow-model';
+import { stringify } from 'yaml';
 
 export type KnowledgeFile = { path: string; content: string; is_draft: boolean };
 export type KnowledgeRecord = { path: string; doc: any; isDraft: boolean };
@@ -22,7 +23,7 @@ export function readKnowledgeRecords(files: KnowledgeFile[]): KnowledgeRecord[] 
   for (const file of files) {
     if (!file.path.startsWith('knowledge/')) continue;
     try {
-      const doc = parse(file.content, { uniqueKeys: true }) as unknown;
+      const doc = parseKnowledgeFile(file.path, file.content) as unknown;
       if (!doc || typeof doc !== 'object' || Array.isArray(doc)) continue;
       const record = doc as any;
       if (!['application', 'role', 'screen', 'workflow', 'navigation_rules'].includes(record.kind) || typeof record.id !== 'string') continue;
@@ -118,7 +119,7 @@ export function rewriteKnowledgeReferences(records: KnowledgeRecord[], kind: 'sc
         for (const step of d.steps ?? []) target(step.target);
       }
     }
-    if (JSON.stringify(d) !== JSON.stringify(row.doc)) changed.set(row.path, stringify(d, { indent: 2, lineWidth: 108 }));
+    if (JSON.stringify(d) !== JSON.stringify(row.doc)) changed.set(row.path, d.kind === 'workflow' ? dumpWorkflow(d as WorkflowDoc, row.path) : stringify(d, { indent: 2, lineWidth: 108 }));
   }
   return changed;
 }

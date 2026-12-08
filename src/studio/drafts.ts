@@ -1,3 +1,4 @@
+import { formatWorkflowJson, isKnowledgeSource, isWorkflowJson, parseKnowledgeSource } from '../knowledge/source-format.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -8,6 +9,12 @@ import { parseConfigYaml } from '../config/config.js';
 import { KnowledgeContentValidationError, validateKnowledgeContents } from '../knowledge/reconcile.js';
 
 const DRAFT_SCHEMA = 1;
+const DRAFT_INDEX_SCHEMA = 2;
+const DRAFT_GENERATION = /^files-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function draftFilename(logical: string, index: number): string {
+  const basename = logical === 'config' ? 'config.yaml' : logical.split('/').at(-1)!;
+  return `${index}-${basename.replace(/[^a-z0-9_.-]/gi, '_').slice(-150)}`;
+}
 const MAX_FILES = 512;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 768 * 1024;
@@ -28,9 +35,9 @@ export class StudioRecoveryRestartError extends Error {
 }
 
 function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
-function workflowIdentity(content: string): { id: string; name: string } | undefined {
+function workflowIdentity(content: string, filename: string): { id: string; name: string } | undefined {
   try {
-    const doc: unknown = parse(content, { uniqueKeys: true, maxAliasCount: 25 });
+    const doc: unknown = parseKnowledgeSource(filename, content);
     if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
     const row = doc as Record<string, unknown>;
     if (row.kind === 'workflow' && typeof row.id === 'string' && typeof row.name === 'string') {
@@ -81,13 +88,13 @@ async function assertNoSymlinkPath(root: string, target: string, allowMissing = 
 
 function logicalPath(pathname: unknown): string {
   if (typeof pathname !== 'string' || pathname.length > 1024 || pathname.includes('\\') || pathname.startsWith('/')) {
-    throw new StudioDraftError(400, 'invalid_path', 'Use a project-relative YAML path.');
+    throw new StudioDraftError(400, 'invalid_path', 'Use a project-relative file path.');
   }
   if (pathname === 'config') return pathname;
-  if (!pathname.startsWith('knowledge/')) throw new StudioDraftError(400, 'invalid_path', 'Only the project config and knowledge YAML may be drafted.');
+  if (!pathname.startsWith('knowledge/')) throw new StudioDraftError(400, 'invalid_path', 'Only the project config and knowledge files may be drafted.');
   const rel = pathname.slice('knowledge/'.length);
-  if (!rel || rel.split('/').some(part => !part || part === '.' || part === '..') || !/\.ya?ml$/i.test(rel)) {
-    throw new StudioDraftError(400, 'invalid_path', 'Knowledge draft paths must name a project-relative YAML file.');
+  if (!rel || rel.split('/').some(part => !part || part === '.' || part === '..') || !isKnowledgeSource(rel)) {
+    throw new StudioDraftError(400, 'invalid_path', 'Knowledge draft paths must name a project-relative YAML or JSON file.');
   }
   return `knowledge/${rel}`;
 }
@@ -100,16 +107,16 @@ async function walkKnowledge(root: string, directory: string, files: SourceFiles
     const absolute = path.join(directory, entry.name);
     if (entry.isSymbolicLink()) throw new StudioDraftError(409, 'unsafe_source', 'Knowledge tree contains a symbolic link; remove it before editing in Studio.');
     if (entry.isDirectory()) await walkKnowledge(root, absolute, files, budget);
-    else if (/\.ya?ml$/i.test(entry.name)) {
-      if (!entry.isFile()) continue;
+    else if (entry.isFile()) {
       const rel = path.relative(root, absolute).split(path.sep).join('/');
+      if (!isKnowledgeSource(rel)) continue;
       const info = await lstat(absolute);
       if (info.size > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', `knowledge/${rel} is larger than the Studio draft limit.`);
       budget.bytes += info.size;
-      if (budget.bytes > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'source_too_large', 'Project YAML exceeds the 768 KiB Studio limit.');
+      if (budget.bytes > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'source_too_large', 'Project files exceed the 768 KiB Studio limit.');
       files.set(`knowledge/${rel}`, { absolute, content: await readFile(absolute, 'utf8'), mode: info.mode & 0o777 });
     }
-    if (files.size > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', 'Studio supports at most 512 YAML files per project.');
+    if (files.size > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', 'Studio supports at most 512 files per project.');
   }
 }
 
@@ -160,7 +167,33 @@ export class StudioDraftManager {
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
     try {
-      const value = JSON.parse(text) as SavedDraft;
+      const index = JSON.parse(text);
+      let value: SavedDraft;
+      if (index?.schema_version === DRAFT_INDEX_SCHEMA) {
+        if (typeof index.generation !== 'string' || !DRAFT_GENERATION.test(index.generation)
+          || !Array.isArray(index.changes) || index.changes.length > MAX_FILES
+          || Object.keys(index).some(key => !['schema_version', 'base_revision', 'generation', 'changes'].includes(key))) throw new Error('index');
+        const changes: Change[] = [];
+        let bytes = 0;
+        for (const [number, entry] of index.changes.entries()) {
+          if (!entry || typeof entry !== 'object' || typeof entry.deleted !== 'boolean'
+            || Object.keys(entry).some(key => !['path', 'deleted'].includes(key))) throw new Error('index entry');
+          const logical = logicalPath(entry.path);
+          let content: string | null = null;
+          if (!entry.deleted) {
+            const file = await assertNoSymlinkPath(this.projectRoot, `.umb/studio-drafts/${index.generation}/${draftFilename(logical, number)}`, false);
+            const stat = await lstat(file);
+            bytes += stat.size;
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES || bytes > MAX_TOTAL_BYTES) throw new Error('draft file');
+            content = await readFile(file, 'utf8');
+          }
+          changes.push({ path: logical, content });
+        }
+        value = {schema_version: DRAFT_SCHEMA, base_revision: index.base_revision, changes};
+      } else {
+        // Existing inline draft indexes remain readable and convert on the next save.
+        value = index as SavedDraft;
+      }
       if (!value || value.schema_version !== DRAFT_SCHEMA || typeof value.base_revision !== 'string' || !/^[a-f0-9]{64}$/.test(value.base_revision)
         || !Array.isArray(value.changes) || value.changes.length > MAX_FILES || Object.keys(value).some(key => !['schema_version','base_revision','changes'].includes(key))) throw new Error('shape');
       const seen = new Set<string>(); let total = 0;
@@ -202,10 +235,14 @@ export class StudioDraftManager {
       else {
         try {
           const parsed = parseConfigYaml(config.content);
+          const remainingWorkflowIds = new Set([...files].flatMap(([key, file]) => {
+            const identity = key.startsWith('knowledge/') && workflowIdentity(file.content, key);
+            return identity ? [identity.id] : [];
+          }));
           const deletedWorkflows = baseline ? [...baseline].flatMap(([key, previous]) => {
             if (!key.startsWith('knowledge/') || files.has(key)) return [];
-            const workflow = workflowIdentity(previous.content);
-            return workflow ? [workflow.id] : [];
+            const workflow = workflowIdentity(previous.content, key);
+            return workflow && !remainingWorkflowIds.has(workflow.id) ? [workflow.id] : [];
           }) : [];
           if (deletedWorkflows.length) {
             const active = this.options.activeCoordinationWorkflows?.();
@@ -267,8 +304,8 @@ export class StudioDraftManager {
       const knowledge = [...files].filter(([key]) => key.startsWith('knowledge/')).map(([key, value]) => ({ path: key.slice('knowledge/'.length), content: value.content }));
       try { await validateKnowledgeContents(knowledge); }
       catch (error) {
-        if (error instanceof KnowledgeContentValidationError) diagnostics.push({ path: error.sourcePath === 'knowledge' ? 'knowledge' : `knowledge/${error.sourcePath}`, code: error.code, message: 'Knowledge YAML has invalid syntax, fields, IDs, or references.' });
-        else diagnostics.push({ path: 'knowledge', code: 'invalid_knowledge', message: 'Knowledge YAML has invalid syntax, fields, IDs, or references.' });
+        if (error instanceof KnowledgeContentValidationError) diagnostics.push({ path: error.sourcePath === 'knowledge' ? 'knowledge' : `knowledge/${error.sourcePath}`, code: error.code, message: 'Knowledge files have invalid syntax, fields, IDs, or references.' });
+        else diagnostics.push({ path: 'knowledge', code: 'invalid_knowledge', message: 'Knowledge files have invalid syntax, fields, IDs, or references.' });
       }
       return { valid: diagnostics.length === 0, diagnostics, effects, document_count: knowledge.length, knowledge_scope: 'currently_configured_root' };
     })();
@@ -282,12 +319,35 @@ export class StudioDraftManager {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await assertNoSymlinkPath(this.projectRoot, '.umb/studio-drafts');
     const target = await assertNoSymlinkPath(this.projectRoot, '.umb/studio-drafts/current.json');
-    if (!draft) { await rm(target, { force: true }); return; }
-    const temp = `${target}.${randomUUID()}.tmp`;
+    let previous: string | undefined;
     try {
-      await writeFile(temp, JSON.stringify(draft), { flag: 'wx', mode: 0o600 });
-      await rename(temp, target);
-    } finally { await rm(temp, { force: true }).catch(() => {}); }
+      const prior = JSON.parse(await readFile(target, 'utf8'));
+      if (prior?.schema_version === DRAFT_INDEX_SCHEMA && typeof prior.generation === 'string' && DRAFT_GENERATION.test(prior.generation)) previous = prior.generation;
+    } catch { /* An unreadable or legacy index has no known generation to remove. */ }
+    if (!draft) {
+      await rm(target, { force: true });
+    } else {
+      const token = randomUUID();
+      const generation = `files-${token}`;
+      const files = await assertNoSymlinkPath(this.projectRoot, path.join(directory, generation));
+      const temp = `${target}.${token}.tmp`;
+      let committed = false, created = false;
+      try {
+        await mkdir(files, { mode: 0o700 });
+        created = true;
+        for (const [index, change] of draft.changes.entries()) {
+          if (change.content !== null) await writeFile(path.join(files, draftFilename(change.path, index)), change.content, { flag: 'wx', mode: 0o600 });
+        }
+        const index = { schema_version: DRAFT_INDEX_SCHEMA, base_revision: draft.base_revision, generation, changes: draft.changes.map(change => ({ path: change.path, deleted: change.content === null })) };
+        await writeFile(temp, JSON.stringify(index), { flag: 'wx', mode: 0o600 });
+        await rename(temp, target);
+        committed = true;
+      } finally {
+        await rm(temp, { force: true }).catch(() => {});
+        if (created && !committed) await rm(files, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    if (previous) await rm(path.join(directory, previous), { recursive: true, force: true }).catch(() => {});
   }
 
   private async targetFor(logical: string): Promise<string> {
@@ -542,7 +602,7 @@ export class StudioDraftManager {
         deletions: changes.filter(change => change.content === null).map(change => change.path),
         workflow_deletions: changes.flatMap(change => {
           const original = change.content === null ? source.files.get(change.path) : undefined;
-          const workflow = original ? workflowIdentity(original.content) : undefined;
+          const workflow = original ? workflowIdentity(original.content, change.path) : undefined;
           return workflow ? [{ path: change.path, ...workflow }] : [];
         }),
         validation: await this.validate(files, source.files, changes.some(change => change.path.startsWith('knowledge/'))),
@@ -622,10 +682,10 @@ export class StudioDraftManager {
       const published = source.files.get(pathname);
       const effective = changes.has(pathname) ? changes.get(pathname) : published?.content;
       const target = input.action === 'restore' ? (changes.get(pathname) === null ? published?.content : undefined) : effective;
-      if (!target || workflowIdentity(target)?.id !== input.workflow_id) {
+      if (!target || workflowIdentity(target, pathname)?.id !== input.workflow_id) {
         throw new StudioDraftError(409, 'workflow_changed', 'That workflow is no longer available in the requested state. Reload Studio.');
       }
-      if (input.action === 'delete' && published && workflowIdentity(published.content)?.id !== input.workflow_id) {
+      if (input.action === 'delete' && published && workflowIdentity(published.content, pathname)?.id !== input.workflow_id) {
         throw new StudioDraftError(409, 'workflow_changed', 'This draft replaces a different published record. Restore or publish that edit before deleting the workflow.');
       }
       if (input.action === 'delete' && published) changes.set(pathname, null);
@@ -636,7 +696,7 @@ export class StudioDraftManager {
         const issue = validation.diagnostics[0];
         throw new StudioDraftError(422, 'workflow_deletion_invalid', issue?.path === 'config.coordination'
           ? issue.message
-          : `This deletion would leave invalid project YAML. Remove any references to this workflow and resolve diagnostics in ${issue?.path ?? 'Project YAML'} first.`, validation.diagnostics);
+          : `This deletion would leave invalid project knowledge. Remove any references to this workflow and resolve diagnostics in ${issue?.path ?? 'Project knowledge'} first.`, validation.diagnostics);
       }
       if (!guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed. No workflow was modified.');
       // Recheck the source after validating so a concurrent external edit cannot stage a stale deletion.
@@ -695,10 +755,30 @@ export class StudioDraftManager {
       if (body.base_revision !== source.revision || draft.base_revision !== source.revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed since this draft began. Reload before publishing.', { source_revision: source.revision });
       if (body.draft_revision !== this.draftRevision(draft)) throw new StudioDraftError(409, 'draft_changed', 'Draft changed since it was loaded. Reload before publishing.');
       if (draft.changes.some(change => change.content === null && !source.files.has(change.path))) throw new StudioDraftError(500, 'draft_corrupt', 'Saved Studio draft contains a deletion for a missing source file.');
-      const candidate = this.merged(source.files, draft.changes), validation = await this.validate(candidate, source.files, draft.changes.some(change => change.path.startsWith('knowledge/')));
-      if (!validation.valid) throw new StudioDraftError(422, 'validation_failed', 'Draft has validation errors and was not published.', validation.diagnostics);
       const knowledgeChanges = draft.changes.some(change => change.path.startsWith('knowledge/'));
       const configChanged = draft.changes.some(change => change.path === 'config');
+      const reviewed = this.merged(source.files, draft.changes);
+      const validation = await this.validate(reviewed, source.files, knowledgeChanges);
+      if (!validation.valid) throw new StudioDraftError(422, 'validation_failed', 'Draft has validation errors and was not published.', validation.diagnostics);
+      const changes = draft.changes.flatMap((change): Change[] => {
+        if (!change.path.startsWith('knowledge/') || change.content === null || isWorkflowJson(change.path)) return [change];
+        const workflow = workflowIdentity(change.content, change.path);
+        if (!workflow) return [change];
+        const target = `knowledge/workflows/${workflow.id}.json`;
+        if (source.files.has(target) || reviewed.has(target)) {
+          throw new StudioDraftError(409, 'workflow_path_conflict', `Cannot convert workflow ${workflow.id}: ${target} already exists.`);
+        }
+        const content = formatWorkflowJson(parseKnowledgeSource(change.path, change.content));
+        if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', `JSON workflow ${workflow.id} exceeds the Studio file limit.`);
+        return [...(source.files.has(change.path) ? [{ path: change.path, content: null }] : []), { path: target, content }];
+      });
+      if (changes.length > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', 'Publish fewer workflow changes at a time.');
+      const candidate = this.merged(source.files, changes);
+      if ([...candidate.values()].reduce((bytes, file) => bytes + Buffer.byteLength(file.content, 'utf8'), 0) > MAX_TOTAL_BYTES) {
+        throw new StudioDraftError(413, 'source_too_large', 'The resulting project exceeds the Studio total file size limit.');
+      }
+      const finalValidation = await this.validate(candidate, source.files, knowledgeChanges);
+      if (!finalValidation.valid) throw new StudioDraftError(422, 'validation_failed', 'The resulting project did not validate and was not published.', finalValidation.diagnostics);
       if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while this draft was being prepared. Reload Studio before publishing.');
       if (knowledgeChanges && !this.options.activateKnowledge) throw new StudioDraftError(503, 'activation_unavailable', 'Knowledge changes cannot be activated safely in this UMB session.');
       const staged = new Map<string, { target: string; temp?: string; backup?: string }>();
@@ -710,7 +790,7 @@ export class StudioDraftManager {
         project_root_realpath: rootReal,
         config_target: path.relative(rootReal, configTarget).split(path.sep).join('/'),
         knowledge_root: path.relative(rootReal, knowledgeRootTarget).split(path.sep).join('/'),
-        changes: draft.changes.map(change => ({
+        changes: changes.map(change => ({
           path: change.path,
           existed: source.files.has(change.path),
           old_hash: source.files.has(change.path) ? createHash('sha256').update(source.files.get(change.path)!.content).digest('hex') : null,
@@ -732,7 +812,7 @@ export class StudioDraftManager {
         manifestTemp = undefined;
         transactionRecorded = true;
         this.recovered = false;
-        for (const change of draft.changes) {
+        for (const change of changes) {
           if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while this draft was being prepared. Reload Studio before publishing.');
           const safeTarget = await this.targetFor(change.path);
           await mkdir(path.dirname(safeTarget), { recursive: true, mode: 0o755 });
@@ -753,7 +833,7 @@ export class StudioDraftManager {
         }
         const beforeCommit = await this.source(false);
         if (beforeCommit.revision !== source.revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed while publishing. Nothing was applied.', { source_revision: beforeCommit.revision });
-        for (const change of draft.changes) {
+        for (const change of changes) {
           if (guard && !guard()) throw new StudioDraftError(409, 'project_changed', 'The selected project changed while this draft was being applied.');
           const record = staged.get(change.path)!;
           const current = await this.readTarget(change.path);
@@ -776,7 +856,7 @@ export class StudioDraftManager {
         return {
           published: true, base_revision: source.revision, published_revision: sourceRevision(candidate),
           config_apply: configChanged ? 'restart_required' : 'unchanged',
-          knowledge_apply: knowledgeChanges ? 'live_current_project_root' : 'unchanged', files: draft.changes.length,
+          knowledge_apply: knowledgeChanges ? 'live_current_project_root' : 'unchanged', files: changes.length,
         };
       } catch (error) {
         if (manifestTemp) await rm(manifestTemp, { force: true }).catch(() => {});

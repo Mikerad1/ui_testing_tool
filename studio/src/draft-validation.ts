@@ -63,7 +63,7 @@ export class StudioDraftApi {
   private async write<T>(path: string, body: unknown): Promise<T> {
     const response = await fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
     const result = await response.json() as T & { message?: string };
-    if (!response.ok) throw new Error(result.message ?? 'Studio could not save the YAML draft.');
+    if (!response.ok) throw new Error(result.message ?? 'Studio could not save the project draft.');
     return result;
   }
 }

@@ -134,7 +134,7 @@ const pageGroups = [
                 <span class="flow-copy"><b>{{flow.doc.name}}</b><small>{{flow.doc.id}}</small></span>
                 @if (flow.isDraft) { <span class="flow-version">Draft</span> }
               </button>
-            } @empty { <p class="rail-empty">{{snapshot()?.workflow_deletions?.length ? 'No workflows available to edit.' : 'No YAML workflows in this project yet.'}}</p> }
+            } @empty { <p class="rail-empty">{{snapshot()?.workflow_deletions?.length ? 'No workflows available to edit.' : 'No workflows in this project yet.'}}</p> }
           </div>
           <section class="run-attention" aria-labelledby="run-attention-title">
             <div class="run-attention-heading"><h2 id="run-attention-title">Needs attention</h2><span>{{blockedRuns().length}}</span></div>
@@ -199,7 +199,7 @@ const pageGroups = [
             </div>
             <div class="canvas-foot"><span><i class="course-key" aria-hidden="true"></i> Workflow path <span class="canvas-hint">· every step also appears in the list</span></span><b>{{current.steps.length}} {{current.steps.length === 1 ? 'step' : 'steps'}} · {{edges().length}} {{edges().length === 1 ? 'connection' : 'connections'}}</b></div>
           } @else {
-            <div class="no-flow"><span class="no-flow-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 18 18 6M8 6h10v10" /></svg></span><h2>Choose a flow to begin.</h2><p>YAML workflows in this project appear in the left rail. New diagrams save back as canonical YAML drafts.</p><button uiButton class="primary-button" type="button" (click)="newFlow()">Create a flow</button></div>
+            <div class="no-flow"><span class="no-flow-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 18 18 6M8 6h10v10" /></svg></span><h2>Choose a flow to begin.</h2><p>Project workflows appear in the left rail. New diagrams save as individual JSON drafts.</p><button uiButton class="primary-button" type="button" (click)="newFlow()">Create a flow</button></div>
           }
         </section>
 
@@ -566,7 +566,7 @@ export class WorkflowStudioComponent implements OnChanges {
   async load(): Promise<void> {
     this.error.set(''); this.notice.set('');
     try { const [data, runs] = await Promise.all([this.api.get(), this.api.getWorkflowRuns().catch(() => [])]); this.blockedRuns.set(runs); this.snapshot.set(data); this.validation.set(data.validation); this.flowFiles.set(readWorkflowFiles(data.files));
-      const selected = this.flowFiles().find(flow => flow.path === this.selectedPath()) ?? this.flowFiles()[0];
+      const selected = this.flowFiles().find(flow => flow.path === this.selectedPath()) ?? this.flowFiles().find(flow => flow.doc.id === this.doc()?.id) ?? this.flowFiles()[0];
       if (selected) this.openFlow(selected); else { this.selectedPath.set(''); this.doc.set(null); this.selectedStepId.set(''); }
       this.dirty.set(false);
     } catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not load workflow drafts.'); }
@@ -656,7 +656,7 @@ export class WorkflowStudioComponent implements OnChanges {
       }
       if(recorded)this.openFlow(recorded);this.openPage('flows');this.error.set('The suffix was recorded as a draft but could not be attached to its original branch. Connect it manually after checking the parent flow.');return;
     }
-    if(recorded){this.openFlow(recorded);this.notice.set('Recorded YAML draft is selected under Flows. It remains unpublished and has not been run.');}
+    if(recorded){this.openFlow(recorded);this.notice.set('Recorded draft is selected under Flows. It remains unpublished and has not been run.');}
   }
   onKnowledgeUpdated(snapshot: StudioDraftSnapshot): void {
     const previous = this.selectedPath(); this.snapshot.set(snapshot); this.validation.set(snapshot.validation); this.flowFiles.set(readWorkflowFiles(snapshot.files));
@@ -834,16 +834,16 @@ export class WorkflowStudioComponent implements OnChanges {
     if (this.dirty() && !confirm('Discard your unsaved diagram changes and create a new flow?')) return;
     let id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}`, suffix = 1;
     const existing = new Set([...this.flows().map(flow => flow.doc.id), ...(snapshot.workflow_deletions ?? []).map(flow => flow.id)]); while (existing.has(id)) id = `workflow_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}_${suffix++}`;
-    const doc = createWorkflow(id); const filePath = `knowledge/workflows/${id}.yaml`;
+    const doc = createWorkflow(id); const filePath = `knowledge/workflows/${id}.json`;
     this.flowFiles.set([...this.flowFiles(), { path: filePath, doc, isDraft: true }]); this.selectedPath.set(filePath); this.doc.set(doc); this.selectedStepId.set(doc.steps[0]!.id); this.points.set(readLayout(this.projectId, doc.id, doc)); this.dirty.set(true); this.notice.set('New flow created in the editor. Save draft to validate it.');
   }
   async saveDraft(): Promise<void> {
     const current = this.doc(), state = this.snapshot(); if (!current || !state) return;
-    if (state.stale) { this.error.set('Project YAML changed outside Studio. Reload the project before saving.'); return; }
+    if (state.stale) { this.error.set('Project files changed outside Studio. Reload the project before saving.'); return; }
     this.busy.set(true); this.error.set(''); this.notice.set('');
     try {
-      const result = await this.api.save({ base_revision: state.source_revision, draft_revision: state.draft_revision, changes: this.mergedDraftChanges(this.selectedPath(), dumpWorkflow(current)) }, this.projectId);
-      if (result.stale) throw new Error('Project YAML changed outside Studio. Reload before saving.');
+      const result = await this.api.save({ base_revision: state.source_revision, draft_revision: state.draft_revision, changes: this.mergedDraftChanges(this.selectedPath(), dumpWorkflow(current, this.selectedPath())) }, this.projectId);
+      if (result.stale) throw new Error('Project files changed outside Studio. Reload before saving.');
       if (!result.draft_revision) throw new Error('Studio saved the file without creating a draft revision. Reload the project and try again.');
       const valid = await this.api.validate(result.draft_revision);
       const refreshed = await this.api.get(); this.snapshot.set(refreshed); this.validation.set(valid); this.flowFiles.set(readWorkflowFiles(refreshed.files));

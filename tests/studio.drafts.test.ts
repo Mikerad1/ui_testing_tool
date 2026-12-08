@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config/config.js';
@@ -330,6 +330,49 @@ test('workflow deletion respects references and revisions, restores the publishe
     const ready = await f.manager.get();
     await f.manager.publish({ base_revision: ready.source_revision, draft_revision: ready.draft_revision });
     await assert.rejects(() => readFile(path.join(f.knowledgeRoot, 'child.yaml')), { code: 'ENOENT' });
-    assert.equal(await readFile(path.join(f.knowledgeRoot, 'parent.yaml'), 'utf8'), parentEdited);
+    await assert.rejects(() => readFile(path.join(f.knowledgeRoot, 'parent.yaml')), { code: 'ENOENT' });
+    assert.equal(JSON.parse(await readFile(path.join(f.knowledgeRoot, 'workflows/parent.json'), 'utf8')).id, 'parent');
   } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('a legacy inline draft reopens and two workflows persist as separate JSON drafts and published files', async () => {
+  const f = await fixture({activateKnowledge: async () => {}});
+  try {
+    const before = await f.manager.get();
+    const dir = path.join(f.root, '.umb/studio-drafts');
+    await mkdir(dir, {recursive:true});
+    const json = (id: string) => JSON.stringify({schema_version:1,kind:'workflow',id,name:id,steps:[{id:'open',action:'navigate',path:'/home'}]}, null, 2) + '\n';
+    const old = {schema_version:1,base_revision:before.source_revision,changes:[{path:'knowledge/one.yaml',content:json('one')}]};
+    await writeFile(path.join(dir,'current.json'),JSON.stringify(old));
+    const loaded = await f.manager.get();
+    assert.equal(loaded.files.find(file=>file.path==='knowledge/one.yaml')?.content,json('one'));
+    const one = {path:'knowledge/workflows/one.json',content:json('one')};
+    const two = {path:'knowledge/workflows/two.json',content:json('two')};
+    const draft = await save(f.manager,before.source_revision,[one,two],loaded.draft_revision);
+    assert.equal(draft.validation.valid,true);
+    const index = JSON.parse(await readFile(path.join(dir,'current.json'),'utf8'));
+    assert.equal(index.schema_version,2);
+    assert.equal(index.changes.some((change: object)=>'content' in change),false);
+    const data = path.join(dir,index.generation);
+    const files = await readdir(data);
+    assert.equal(files.length,2);
+    assert.deepEqual(await Promise.all(files.sort().map(async file=>JSON.parse(await readFile(path.join(data,file),'utf8')).id)),['one','two']);
+    const restarted = new StudioDraftManager({projectRoot:f.root,knowledgeRoot:f.knowledgeRoot,configPath:f.configPath,activateKnowledge:async()=>{}});
+    assert.equal((await restarted.get()).draft_revision,draft.draft_revision);
+    await assert.rejects(()=>readFile(path.join(f.knowledgeRoot,'workflows/one.json')),{code:'ENOENT'});
+    await restarted.publish({base_revision:before.source_revision,draft_revision:draft.draft_revision});
+    assert.equal(await readFile(path.join(f.knowledgeRoot,'workflows/one.json'),'utf8'),one.content);
+    assert.equal(await readFile(path.join(f.knowledgeRoot,'workflows/two.json'),'utf8'),two.content);
+    assert.deepEqual(await readdir(dir),[]);
+    const published = await restarted.get();
+    const invalid = await save(restarted,published.source_revision,[{...two,content:'kind: workflow'}]);
+    assert.ok(invalid.validation.diagnostics.some(issue=>issue.path===two.path&&issue.code==='invalid_json'));
+    await restarted.discard();
+    await restarted.changeWorkflowDeletion({action:'delete',path:two.path,workflow_id:'two',base_revision:published.source_revision,draft_revision:null},()=>true);
+    const deleting = await restarted.get();
+    assert.deepEqual(deleting.workflow_deletions,[{path:two.path,id:'two',name:'two'}]);
+    await restarted.publish({base_revision:published.source_revision,draft_revision:deleting.draft_revision});
+    await assert.rejects(()=>readFile(path.join(f.knowledgeRoot,'workflows/two.json')),{code:'ENOENT'});
+    assert.equal(await readFile(path.join(f.knowledgeRoot,'workflows/one.json'),'utf8'),one.content);
+  } finally { await rm(f.root,{recursive:true,force:true}); }
 });
