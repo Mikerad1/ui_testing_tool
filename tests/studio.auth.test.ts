@@ -79,35 +79,126 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
       await page.goto(studio);const loginInput=page.locator('#operator-code');
       if(process.env.UMB_REQUIRE_STUDIO_BROWSER==='1')assert.equal(await loginInput.count(),1,'CI must load the real Angular Studio bundle, not the placeholder fixture.');
       if(await loginInput.count()){
+        const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
+        await page.getByRole('heading',{name:'Connect to your local session'}).waitFor();
+        assert.equal(await loginInput.getAttribute('type'),'password');
+        if(screenshots){
+          await mkdir(screenshots,{recursive:true});
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'sign-in-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'sign-in fits a narrow viewport');
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'sign-in-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
+        await loginInput.fill('wrong-ui-code');
+        await loginInput.press('Enter');
+        await page.getByRole('alert').filter({hasText:/didn’t match/}).waitFor();
+        assert.equal(await loginInput.inputValue(),'','a rejected operator code is cleared');
+        assert.equal(await loginInput.getAttribute('aria-invalid'),'true');
         await loginInput.fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();
-        await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();await page.locator('.project-row').first().click();
+        await page.getByRole('heading',{name:'Choose a project',exact:true}).waitFor();
+        const projectSearch=page.getByLabel('Search projects');
+        await projectSearch.fill('not-a-loaded-project');
+        await page.getByText('No projects match that search.').waitFor();
+        assert.equal(await page.getByRole('button',{name:'Open project',exact:true}).count(),0);
+        await projectSearch.fill('');
+        await page.locator('.project-row').first().press('Enter');
+        await page.getByRole('heading',{name:'Choose a project',exact:true}).waitFor();
+        assert.equal((await page.evaluate(async()=>await (await fetch('/studio/api/session')).json() as any)).selected_project_id,null,'preview does not select the project server-side');
+        if(screenshots){
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'project-selector-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'project selection stays within the narrow viewport');
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'project-selector-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
+        await page.getByRole('button',{name:'Open project',exact:true}).click();
         await page.getByRole('heading',{name:'Flows'}).waitFor();
         const nav=page.getByRole('navigation',{name:'Studio pages'});
         assert.equal(await page.locator('.desktop-nav').isVisible(),true,'desktop uses the Studio sidebar');
+        for(const group of ['Build','Knowledge','Operate']) await nav.getByText(group,{exact:true}).waitFor();
+        await page.getByRole('button',{name:/Create invoice/}).click();
+        const steps=page.getByRole('navigation',{name:'Accessible step list'});
+        const chooseStep=steps.getByRole('button',{name:/capture-invoice-number/});
+        await chooseStep.press('Enter');
+        assert.equal(await chooseStep.getAttribute('aria-pressed'),'true');
+        assert.equal(await page.locator('.node-card[aria-label*="capture-invoice-number"]').getAttribute('aria-pressed'),'true');
+        await page.getByLabel('Capture result as').waitFor();
+        const more=page.locator('.more-steps');
+        await more.locator('summary').press('Enter');
+        await more.getByRole('button',{name:'+ Choice',exact:true}).waitFor();
+        await more.locator('summary').press('Escape');
+        assert.equal(await more.evaluate(el=>el.open),false,'grouped step menu is keyboard dismissible');
+        if(screenshots){
+          await mkdir(screenshots,{recursive:true});
+          await page.setViewportSize({width:1760,height:1120});
+          await page.getByRole('button',{name:/Record payment/}).click();
+          await page.locator('.node-card[aria-label*="invoice-choice"]').click();
+          await page.screenshot({path:path.join(screenshots,'workflow-desktop.png'),fullPage:true});
+          await page.getByRole('button',{name:/Create invoice/}).click();
+        }
+        await page.setViewportSize({width:900,height:950});
+        assert.equal(await steps.isVisible(),true);
+        assert.equal(await page.locator('.inspector').isVisible(),true);
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await steps.isVisible(),true,'narrow workflow layout keeps the keyboard-accessible list');
+        assert.equal(await page.locator('.canvas-scroll').isVisible(),false,'narrow graph is opt-in');
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'narrow workflow layout has no page overflow');
+        await page.getByRole('button',{name:'Show diagram'}).click();
+        await page.locator('.canvas-scroll').waitFor({state:'visible'});
+        await page.getByRole('button',{name:'Hide diagram'}).click();
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'workflow-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
         await nav.getByRole('link',{name:'QA history',exact:true}).click();
         await page.getByRole('heading',{name:'QA history',exact:true}).waitFor();
         await page.getByText('No matching QA runs.',{exact:false}).waitFor();
         await page.getByLabel('Issue key or run ID').fill('QA-101');
         await page.getByRole('button',{name:'Search',exact:true}).click();
         await page.getByText('No matching QA runs.',{exact:false}).waitFor();
-        await page.route('**/qa/history?*',route=>route.fulfill({json:{project_id:'one',runs:[{
-          run_id:'fixture-run',issue_keys:['QA-101','QA-102'],created_at:'2026-12-07T10:12:00Z',execution_status:'partial',
-        }],has_more:false}}));
+        await page.route('**/qa/history?*',route=>{
+          const next=new URL(route.request().url()).searchParams.get('offset')==='25';
+          return route.fulfill({json:{project_id:'one',runs:[{
+            run_id:next?'fixture-run-page-two':'fixture-run',issue_keys:next?['QA-103']:['QA-101','QA-102'],
+            created_at:'2026-12-07T10:12:00Z',execution_status:'partial',
+          }],has_more:!next}});
+        });
         await page.route('**/qa/history/run?*',route=>route.fulfill({json:{
           project_id:'one',run_id:'fixture-run',jira_status_available:true,stories:[{key:'QA-101'},{key:'QA-102'}],
           pull_requests:[{label:'web #39',url:'https://github.com/example/web/pull/39',status:'merged'}],
           xray:[{status:'created',updated_at:'2026-12-07T10:12:00Z',tests:[{key:'QA-103',scenario_id:'sc-1'}]}],
           attempts:[{attempt_id:'one',attempt_number:1,status:'partial',started_at:'2026-12-07T10:14:00Z',session_ref:'1a4a80c8f42b',
-            scenarios:[{scenario_id:'sc-1',title:'Create an invoice from checkout',outcome:'passed'}]}],
+            scenarios:[{scenario_id:'sc-1',title:'Create an invoice from checkout',outcome:'passed'}],playwright:{status:'generated',verification:'discovered',files:[{path:'tests/e2e/invoice.spec.ts',change:'added',scenario_ids:['sc-1']}]}}],
         }}));
-        await page.route('**/qa/history/jira-status',route=>route.fulfill({json:{
-          project_id:'one',run_id:'fixture-run',statuses:[{key:'QA-101',status:'In Review'}],has_more:false,
-        }}));
+        let jiraStatusRequests=0;
+        await page.route('**/qa/history/jira-status',route=>{
+          jiraStatusRequests+=1;
+          return route.fulfill({json:{project_id:'one',run_id:'fixture-run',statuses:[{key:'QA-101',status:'In Review'}],has_more:false}});
+        });
         await page.getByRole('button',{name:'Refresh',exact:true}).click();
+        const pageControls=page.getByRole('navigation',{name:'QA history pages'});
+        await pageControls.getByRole('button',{name:'Next',exact:true}).click();
+        await page.getByText('QA-103',{exact:true}).waitFor();
+        assert.equal(await pageControls.getByRole('button',{name:'Next',exact:true}).isDisabled(),true);
+        await pageControls.getByRole('button',{name:'Previous',exact:true}).click();
         await page.getByText('QA-101, QA-102',{exact:true}).click();
         await page.getByText('Create an invoice from checkout',{exact:true}).waitFor();
+        assert.equal(jiraStatusRequests,0,'opening a saved run does not fetch live Jira status');
         await page.getByRole('button',{name:'Check Jira statuses',exact:true}).click();
         await page.getByText('In Review',{exact:true}).waitFor();
+        const runDetail=page.getByRole('region',{name:'QA-101, QA-102'});
+        await runDetail.getByText('tests/e2e/invoice.spec.ts',{exact:true}).waitFor();
+        await runDetail.getByText('Discovery checked, not run',{exact:true}).waitFor();
+        await runDetail.getByText('Passed',{exact:true}).waitFor();
+        if(screenshots){
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'qa-history-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'QA history stays within the narrow viewport');
+        assert.equal(await runDetail.isVisible(),true);
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'qa-history-narrow.png'),fullPage:true});
         await page.setViewportSize({width:390,height:844});
         const menu=page.locator('.page-menu');
         await menu.locator('summary').press('Enter');
@@ -131,8 +222,8 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await consoleErrors.waitFor();
         await consoleErrors.uncheck();
         await page.getByRole('button',{name:'Review diff & impact'}).click();
-        await page.getByRole('region',{name:'Configuration diff and apply impact'}).waitFor();
-        await page.getByText('browser.diagnostics.console_errors',{exact:true}).waitFor();
+        const diff=page.getByRole('region',{name:'Configuration diff and apply impact'});
+        await diff.getByText('browser.diagnostics.console_errors',{exact:true}).waitFor();
         await page.getByRole('button',{name:'Apply reviewed changes'}).click();
         try { await page.getByText('Reviewed settings were saved. Live and next-run values are active; restart-only values remain pending.').waitFor({ timeout: 8000 }); }
         catch { throw new Error(`Runtime config apply did not complete: ${await page.locator('.runtime-panel').innerText()}`); }
@@ -185,14 +276,28 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await page.getByLabel('No, go to').inputValue(), 'create-invoice');
         await nav.getByRole('link',{name:'Project knowledge',exact:true}).click();
         await knowledge.getByRole('heading',{name:'Project knowledge'}).waitFor();
-        await knowledge.getByRole('button',{name:/Home\s+home/}).click();
+        const homeRecord=knowledge.getByRole('button',{name:/Home\s+home/});
+        await homeRecord.press('Enter');
+        await page.waitForFunction(()=>Boolean(document.querySelector('umb-knowledge-studio .record.active[aria-pressed="true"]')?.textContent?.includes('Home')));
+        const recordEditor=knowledge.getByRole('region',{name:'Knowledge record form'});
+        await recordEditor.getByRole('heading',{name:'Elements and locators'}).waitFor();
+        await recordEditor.getByRole('heading',{name:'Actions',exact:true}).waitFor();
+        if(screenshots){
+          await page.setViewportSize({width:1760,height:1120});
+          await page.screenshot({path:path.join(screenshots,'knowledge-desktop.png'),fullPage:true});
+        }
+        await page.setViewportSize({width:390,height:844});
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'knowledge editing stays in the narrow viewport');
+        assert.equal(await recordEditor.getByLabel('Record ID').inputValue(),'home');
+        if(screenshots)await page.screenshot({path:path.join(screenshots,'knowledge-narrow.png'),fullPage:true});
+        await page.setViewportSize({width:1280,height:900});
         assert.equal(await knowledge.getByLabel('Record ID').inputValue(),'home');
         await knowledge.getByLabel('Record ID').fill('dashboard');
         await knowledge.locator('details').filter({hasText:'Submit · submit'}).locator('summary').click();
         await knowledge.getByLabel('Element ID').fill('save_button');
         await knowledge.locator('.impact').waitFor();
         assert.match(await knowledge.locator('.impact').innerText(),/application\.yaml|navigation\.yaml/,'rename impact lists the source records that will be rewritten');
-        await knowledge.locator('main footer').getByRole('button',{name:'Save draft'}).click();
+        await knowledge.locator('.record-editor footer').getByRole('button',{name:'Save draft'}).click();
         try{await knowledge.getByText('Draft saved and validated. Publish when ready.').waitFor({timeout:8000});}catch{const state=await page.evaluate(async()=>await(await fetch('/studio/api/draft')).json() as any);throw new Error(`Knowledge save did not validate: ${await knowledge.innerText()}\n${JSON.stringify(state.validation)}\n${JSON.stringify(state.files.filter((file:any)=>['knowledge/application.yaml','knowledge/home.yaml','knowledge/navigation.yaml'].includes(file.path)).map((file:any)=>[file.path,file.content]))}`);}
         const knowledgeDraft=await page.evaluate(async()=>{const response=await fetch('/studio/api/draft');if(!response.ok)throw new Error(`Could not read knowledge draft: ${response.status}`);return await response.json() as {files:Array<{path:string;content:string;is_draft:boolean}>};});
         const draftContent=(name:string)=>parse(knowledgeDraft.files.find(file=>file.path===`knowledge/${name}`)!.content) as any;
@@ -209,7 +314,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await knowledge.getByLabel('Stable ID').fill('finance-operator');
         await knowledge.getByRole('button',{name:'Create draft'}).click();
         await knowledge.getByLabel('Permissions').fill('["read","manage_invoices"]');
-        await knowledge.locator('main footer').getByRole('button',{name:'Save draft'}).click();
+        await knowledge.locator('.record-editor footer').getByRole('button',{name:'Save draft'}).click();
         await knowledge.getByText('Draft saved and validated. Publish when ready.').waitFor();
         const roleDraft=await page.evaluate(async()=>await(await fetch('/studio/api/draft')).json() as {files:Array<{path:string;content:string;is_draft:boolean}>});
         const roleFile=roleDraft.files.find(file=>file.path==='knowledge/studio/finance-operator.yaml');
@@ -223,7 +328,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await knowledge.getByLabel('Pattern (optional)').inputValue(),'/next');
         await knowledge.getByLabel('Expected value').fill('signed-in');
         await knowledge.getByLabel('Pattern (optional)').fill('/invoices');
-        await knowledge.locator('main footer').getByRole('button',{name:'Save draft'}).click();
+        await knowledge.locator('.record-editor footer').getByRole('button',{name:'Save draft'}).click();
         await knowledge.getByText('Draft saved and validated. Publish when ready.').waitFor();
         const navDraft=await page.evaluate(async()=>await(await fetch('/studio/api/draft')).json() as {files:Array<{path:string;content:string}>});
         const savedRule=parse(navDraft.files.find(file=>file.path==='knowledge/navigation.yaml')!.content) as any;
@@ -238,11 +343,14 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         const screenDeleteImpact=await knowledge.locator('.impact.warning').innerText();
         assert.match(screenDeleteImpact,/application\.yaml/);assert.match(screenDeleteImpact,/navigation\.yaml/);
         await knowledge.locator('.impact.warning').getByRole('button',{name:'Cancel'}).click();
-        await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a workspace/}).waitFor();
+        await page.getByRole('button',{name:/Choose another project/}).click();await page.getByRole('heading',{name:/Choose a project/}).waitFor();
         const browserCredentials=await page.evaluate(()=>({cookie:document.cookie,localStorage:Object.keys(localStorage),sessionStorage:sessionStorage.length,url:location.href}));
         assert.equal(browserCredentials.cookie,'','Studio session credentials remain HttpOnly');
         assert.deepEqual(browserCredentials.localStorage.sort(),['umb-studio-flow-layout:one:create-invoice','umb-studio-flow-layout:one:record-payment'],'only non-executable canvas positions may be stored in the browser');
         assert.equal(browserCredentials.sessionStorage,0);assert.equal(browserCredentials.url,`${studio}#knowledge`);assert.equal(browserCredentials.url.includes(operatorCode),false,'operator code is not placed in the URL');
+        await page.getByRole('button',{name:'End session',exact:true}).click();
+        await page.getByRole('heading',{name:'Connect to your local session'}).waitFor();
+        assert.equal(await page.evaluate(async()=>await fetch('/studio/api/session').then(r=>r.status)),401,'ending the local session revokes the browser session');
         assert.deepEqual([...requests],[origin],'Studio loads no third-party requests');assert.deepEqual(errors,[],'Studio UI runs without browser exceptions');
       }
     }finally{await browser?.close();}

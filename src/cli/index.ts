@@ -7,6 +7,7 @@ import { Store } from '../memory/store.js';
 import { createProjectLearningWriter, createLearningWriter, createMemoryPreviewAnalyzer, memoryBackfillEnabled } from '../memory/runtime.js';
 import { backfillMemory, MemoryBackfillError } from '../memory/backfill.js';
 import { previewMemoryReindex } from '../memory/reindex-preview.js';
+import { isDeferredKnowledgeLoad } from '../knowledge/recovery.js';
 import { reconcile, validateKnowledge } from '../knowledge/reconcile.js';
 import { BrowserController } from '../browser/controller.js';
 import { serve, type ServeProject } from '../mcp/server.js';
@@ -139,6 +140,7 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
    }catch(error){console.error(`Workflow export failed: ${(error as Error).message}`);process.exitCode=1;}finally{await learningWriter?.close();store?.close();await lock?.release().catch(()=>{});}
  });
    cli.command('serve').option('--config <path>', 'Single-project config file').option('--instance <path>','Multi-project instance manifest').option('--watch-knowledge','Watch YAML knowledge and reconcile validated changes').option('--no-update-check','Disable the non-blocking release check').action(async o => {
+  const deferredKnowledge = new Set<string>();
   const resources:Array<{store?:Store;browser?:BrowserController;learningWriter?:ReturnType<typeof createLearningWriter>;lock?:Awaited<ReturnType<typeof acquireProjectLock>>}>=[];
   let stop:(()=>Promise<void>)|undefined;
   const lifecycle=new ShutdownLifecycle(async()=>{try{await stop?.();}finally{for(const resource of resources.reverse()){try{await resource.learningWriter?.close();}finally{try{await resource.browser?.close();}finally{try{resource.store?.close();}finally{await resource.lock?.release().catch(()=>{});}}}}}});
@@ -156,13 +158,13 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
         const config={...project.config,server:loaded.manifest.server};const lock=await acquireProjectLock(project.root,config.project.id,config.memory.database),db=await safePath(project.root,config.memory.database),resource:{store?:Store;learningWriter?:ReturnType<typeof createLearningWriter>;lock?:Awaited<ReturnType<typeof acquireProjectLock>>}={lock};resources.push(resource);
         const knowledgeRoot=await safePath(project.root,config.knowledge.path);await recoverStudioYamlTransaction(project.root,project.configPath,knowledgeRoot);
         await mkdir(path.dirname(db),{recursive:true});resource.store=await Store.open(db,config.project.id,config.memory.environment??'legacy');resource.learningWriter=await createProjectLearningWriter(resource.store,config,project.root);
-        try{await reconcile(knowledgeRoot,resource.store,resource.learningWriter);}catch(error){if(!(error instanceof Error&&error.message==='NLP sidecar request failed'))throw error;console.error(`Knowledge load deferred for project ${config.project.id}; the last valid graph remains active and learning writes are unavailable.`);}
+        if(config.memory.persistent_learning_writes)try{await reconcile(knowledgeRoot,resource.store,resource.learningWriter);}catch(error){if(!isDeferredKnowledgeLoad(error))throw error;deferredKnowledge.add(config.project.id);console.error(`Knowledge load deferred for project ${config.project.id}; keeping the last valid graph and retrying automatically.`);}
         const createBrowser=()=>new BrowserController(config,project.root),probe=createBrowser();try{await probe.start();}finally{await probe.close();}
         runtimeProjects.push({config,store:resource.store,projectRoot:project.root,configPath:project.configPath,knowledgeRoot,...(resource.learningWriter?{learningWriter:resource.learningWriter}:{}),createBrowser});
       }
       if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
       const first=runtimeProjects[0]!;
-      stop=await serve(first.config,first.store,first.createBrowser(),{projects:runtimeProjects,instanceManifestPath:path.resolve(o.instance),instanceProjectPaths:loaded.manifest.projects,maxBrowserContexts:loaded.manifest.max_browser_contexts,watchKnowledge:Boolean(o.watchKnowledge),approver});
+      stop=await serve(first.config,first.store,first.createBrowser(),{projects:runtimeProjects,deferredKnowledge,instanceManifestPath:path.resolve(o.instance),instanceProjectPaths:loaded.manifest.projects,maxBrowserContexts:loaded.manifest.max_browser_contexts,watchKnowledge:Boolean(o.watchKnowledge),approver});
       lifecycle.markReady();console.error(`UMB instance listening at http://${first.config.server.host}:${first.config.server.port}/mcp with ${runtimeProjects.length} project(s)`);
     }else{
       const configPath=path.resolve(o.config??'umb.config.yaml'),{config,root}=await loadConfig(configPath);maybeCheckForUpdate();
@@ -170,9 +172,9 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
       const resource:{store?:Store;browser?:BrowserController;learningWriter?:ReturnType<typeof createLearningWriter>;lock?:Awaited<ReturnType<typeof acquireProjectLock>>}={};resources.push(resource);
       resource.lock=await acquireProjectLock(root,config.project.id,config.memory.database);if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
       const db=await safePath(root,config.memory.database),knowledgeRoot=await safePath(root,config.knowledge.path);await recoverStudioYamlTransaction(root,configPath,knowledgeRoot);
-      await mkdir(path.dirname(db),{recursive:true});resource.store=await Store.open(db,config.project.id,config.memory.environment??'legacy');resource.learningWriter=await createProjectLearningWriter(resource.store,config,root);try{await reconcile(knowledgeRoot,resource.store,resource.learningWriter);}catch(error){if(!(error instanceof Error&&error.message==='NLP sidecar request failed'))throw error;console.error('Knowledge load deferred; the last valid graph remains active and learning writes are unavailable.');}
+      await mkdir(path.dirname(db),{recursive:true});resource.store=await Store.open(db,config.project.id,config.memory.environment??'legacy');resource.learningWriter=await createProjectLearningWriter(resource.store,config,root);if(config.memory.persistent_learning_writes)try{await reconcile(knowledgeRoot,resource.store,resource.learningWriter);}catch(error){if(!isDeferredKnowledgeLoad(error))throw error;deferredKnowledge.add(config.project.id);console.error(`Knowledge load deferred for project ${config.project.id}; keeping the last valid graph and retrying automatically.`);}
       if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');resource.browser=new BrowserController(config,root);await resource.browser.start();let applicationReady=false;try{await resource.browser.navigate(config.project.base_url,'domcontentloaded',2500);applicationReady=true;}catch{}
-      if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');stop=await serve(config,resource.store,resource.browser,{applicationReady,projectRoot:root,configPath,knowledgeRoot,learningWriter:resource.learningWriter,watchKnowledge:Boolean(o.watchKnowledge),approver});
+      if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');stop=await serve(config,resource.store,resource.browser,{applicationReady,projectRoot:root,configPath,knowledgeRoot,deferredKnowledge,learningWriter:resource.learningWriter,watchKnowledge:Boolean(o.watchKnowledge),approver});
       lifecycle.markReady();console.error(`UMB project ${config.project.id} listening at http://${config.server.host}:${config.server.port}/mcp`);
     }
     await lifecycle.waitForStopRequest();
@@ -181,6 +183,7 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
  });
  cli.command('mcp').option('--stdio','Use local subprocess stdio transport').option('--config <path>','Config file','umb.config.yaml').action(async o => {
   if(!o.stdio){console.error('Specify --stdio for the local subprocess transport.');process.exitCode=1;return;}
+   const deferredKnowledge = new Set<string>();
    let store:Store|undefined,browser:BrowserController|undefined,learningWriter:ReturnType<typeof createLearningWriter>|undefined,stop:(()=>Promise<void>)|undefined;
   let lock:Awaited<ReturnType<typeof acquireProjectLock>>|undefined;
    const lifecycle=new ShutdownLifecycle(async()=>{try{await stop?.();}finally{try{await learningWriter?.close();}finally{try{await browser?.close();}finally{try{store?.close();}finally{await lock?.release();}}}}});
@@ -189,12 +192,12 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
    const{config,root}=await loadConfig(o.config);if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
    lock=await acquireProjectLock(root,config.project.id,config.memory.database);const db=await safePath(root,config.memory.database),knowledgeRoot=await safePath(root,config.knowledge.path);await recoverStudioYamlTransaction(root,path.resolve(o.config),knowledgeRoot);
     await mkdir(path.dirname(db),{recursive:true});store=await Store.open(db,config.project.id,config.memory.environment??'legacy');learningWriter=await createProjectLearningWriter(store,config,root);
-    try{await reconcile(knowledgeRoot,store,learningWriter);}catch(error){if(!(error instanceof Error&&error.message==='NLP sidecar request failed'))throw error;console.error('Knowledge load deferred; the last valid graph remains active and learning writes are unavailable.');}if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
+    if(config.memory.persistent_learning_writes)try{await reconcile(knowledgeRoot,store,learningWriter);}catch(error){if(!isDeferredKnowledgeLoad(error))throw error;deferredKnowledge.add(config.project.id);console.error(`Knowledge load deferred for project ${config.project.id}; keeping the last valid graph and retrying automatically.`);}if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
    browser=new BrowserController(config,root);await browser.start();if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
     let applicationReady = false;
     try { await browser.navigate(config.project.base_url, 'domcontentloaded', 2500); applicationReady = true; } catch { /* The configured application may start after UMB. */ }
     if(lifecycle.stopRequested)throw Error('Shutdown requested during startup');
-     const stopServer=await serve(config,store,browser,{stdio:true,applicationReady,projectRoot:root,knowledgeRoot,learningWriter});stop=async()=>{try{await stopServer();}finally{await learningWriter?.close();}};
+     const stopServer=await serve(config,store,browser,{stdio:true,applicationReady,projectRoot:root,knowledgeRoot,learningWriter,deferredKnowledge});stop=async()=>{try{await stopServer();}finally{await learningWriter?.close();}};
    lifecycle.markReady();await lifecycle.waitForStopRequest();
   }catch(e){console.error(`MCP stdio failed: ${(e as Error).message}`);process.exitCode=1;}
    finally{process.off('SIGINT',signal);process.off('SIGTERM',signal);process.stdin.off('end',signal);try{await lifecycle.shutdown();}catch(e){console.error(`Shutdown failed: ${(e as Error).message}`);process.exitCode=1;}finally{await learningWriter?.close();}}

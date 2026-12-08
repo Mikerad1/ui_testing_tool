@@ -1,0 +1,73 @@
+:host { display: block; }
+.runtime-panel { padding-bottom: 18px; color: var(--studio-ink); font-size: 13px; }
+.runtime-panel * { box-sizing: border-box; }
+.runtime-head, .review-head, .runtime-foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.runtime-head h2 { margin: 0; font-size: 22px; letter-spacing: -.025em; }
+.lede, .runtime-status p, .runtime-loading { margin: 5px 0 0; color: var(--studio-muted); font-size: 12px; line-height: 1.5; }
+.runtime-meta, .runtime-alert, .runtime-notice { margin: 12px 0; padding: 9px 10px; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.runtime-meta, .runtime-notice { background: var(--studio-positive-pale); color: var(--studio-positive); }
+.runtime-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.runtime-meta .badge { background: var(--studio-surface); color: var(--studio-positive); }
+.runtime-alert { color: var(--studio-danger); background: var(--studio-danger-pale); }
+.runtime-grid { display: grid; grid-template-columns: minmax(0, .98fr) minmax(0, 1.02fr); align-items: start; gap: 14px; }
+.settings-stack, .advanced-stack { display: grid; gap: 12px; min-width: 0; }
+.settings-group, .runtime-status, .advanced { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--studio-line); border-radius: var(--studio-radius); background: var(--studio-surface); }
+.settings-group legend, .runtime-status h3 { margin: 0; font-size: 14px; font-weight: 700; }
+.settings-group legend { padding: 0 4px; }
+.form-row { display: grid; grid-template-columns: minmax(102px, .7fr) minmax(0, 1fr); gap: 8px; align-items: start; padding: 5px 0; }
+.form-row > label:first-child, .field-label { padding-top: 7px; font-size: 12px; }
+.readonly-value { padding-top: 7px; overflow-wrap: anywhere; }
+.control, .approval-rule label { display: grid; gap: 4px; min-width: 0; }
+.runtime-panel :is(input:not([type=checkbox]), select, textarea) {
+  width: 100%; min-width: 0; min-height: 34px; padding: 5px 7px; border: 1px solid var(--studio-control-line);
+  border-radius: 5px; background: var(--studio-canvas); color: var(--studio-ink); font: inherit;
+}
+.runtime-panel textarea { resize: vertical; }
+.runtime-panel :is(input, select, textarea, button, summary, [tabindex]):focus-visible { outline: 2px solid var(--studio-course); outline-offset: 2px; }
+.runtime-panel :is(input, select, textarea):disabled { color: var(--studio-muted); background: var(--studio-subtle); }
+.runtime-panel input[type=checkbox] { accent-color: var(--studio-course); }
+.control small, .group-note, .approval-apply { color: var(--studio-muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.manifest-note { padding: 8px; border-radius: 5px; color: var(--studio-info); background: var(--studio-info-pale); }
+.input-with-action, .check-control { display: flex; gap: 6px; align-items: center; }
+.check-control { min-height: 32px; }
+.input-with-action input { flex: 1; }
+.runtime-panel button { min-height: 34px; max-width: 100%; padding: 6px 9px; border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-surface); color: var(--studio-course); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.runtime-panel button:hover:not(:disabled) { background: var(--studio-subtle); }
+.runtime-panel .runtime-save { background: var(--studio-course); color: white; border-color: var(--studio-course); }
+.runtime-panel .runtime-save:hover:not(:disabled) { background: var(--studio-course-hover); }
+.runtime-panel button:disabled { color: var(--studio-muted); background: var(--studio-subtle); border-color: var(--studio-line); cursor: not-allowed; }
+.advanced summary { cursor: pointer; font-weight: 650; }
+.advanced-stack { margin-top: 12px; }
+.approval-rule { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; margin: 8px 0; padding: 8px; border: 1px solid var(--studio-line); border-radius: 5px; }
+.approval-title { grid-column: 1/-1; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.approval-apply { display: block; margin-top: 6px; }
+.comparison { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 12px; font-size: 12px; }
+.comparison :is(th,td) { padding: 8px 6px; text-align: start; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--studio-line); }
+.comparison thead { background: var(--studio-subtle); }
+.comparison thead th:first-child { width: 31%; }
+.comparison thead th:last-child { width: 29%; }
+.comparison tbody .is-pending { color: var(--studio-warning); font-weight: 650; }
+.badge { display: inline-block; padding: 4px 7px; border-radius: 9px; background: var(--studio-course-pale); color: var(--studio-course); font-size: 10px; font-weight: 700; line-height: 1.3; }
+.badge.pending, .pending-count { background: var(--studio-warning-pale); color: var(--studio-warning); }
+.pending-count { padding: 4px 7px; border-radius: 5px; }
+.runtime-foot { align-items: center; margin-top: 10px; font-size: 12px; line-height: 1.5; color: var(--studio-muted); }
+.review-ready, .review { background: var(--studio-canvas); padding: 9px; border: 1px solid var(--studio-line); border-radius: 6px; }
+.review { margin-top: 12px; }
+.diff-list { margin-top: 8px; }
+.diff-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,.85fr) 12px minmax(0,.85fr) minmax(0,.8fr); gap: 5px; padding: 7px 0; border-bottom: 1px solid var(--studio-line); font-size: 11px; overflow-wrap: anywhere; }
+.diff-row em { color: var(--studio-course); font-style: normal; }
+.review .impact-note, .confirm-security { padding: 8px; border-radius: 5px; color: var(--studio-warning); background: var(--studio-warning-pale); }
+.confirm-security { display: flex; align-items: flex-start; gap: 6px; margin-top: 8px; }
+@media (max-width: 1050px) { .runtime-grid { grid-template-columns: minmax(0,1fr); } }
+@media (max-width: 520px) {
+  .form-row { grid-template-columns: minmax(0,1fr); gap: 3px; }
+  .approval-rule { grid-template-columns: minmax(0,1fr); }
+  .comparison { font-size: 11px; }
+  .comparison :is(th,td) { padding-inline: 3px; }
+}
+@media (min-width: 680px) {
+  .compact-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px 13px; }
+  .compact-fields .form-row { grid-template-columns: minmax(0,1fr); gap: 4px; }
+  .compact-fields .form-row > label:first-child, .compact-fields .field-label { padding-top: 0; }
+  .compact-fields :is(.full-row,.group-note) { grid-column: 1/-1; }
+}

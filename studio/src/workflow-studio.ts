@@ -1,3 +1,4 @@
+import { HelperStatusComponent } from './helper-status';
 import { QaHistoryComponent } from './qa-history';
 import { ChangeDetectionStrategy, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, Output, signal, viewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
@@ -23,6 +24,7 @@ const pages = [
   { id: 'sharing', label: 'Import / export', description: 'Share reviewed flow bundles with teammates' },
   { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
   { id: 'knowledge', label: 'Project knowledge', description: 'Maintain applications, screens and navigation rules' },
+  { id: 'helper-status', label: 'Helper status', description: 'Check project helpers and restart the knowledge helper' },
   { id: 'runtime', label: 'Runtime config', description: 'Compare saved settings with the effective runtime' },
   { id: 'qa-history', label: 'QA history', description: 'Review tested issues, pull requests and available Xray links' },
   { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
@@ -30,21 +32,30 @@ const pages = [
   { id: 'instance', label: 'Shared instance', description: 'Manage the shared listener and project access' },
 ] as const;
 type StudioPage = (typeof pages)[number]['id'];
+const pageGroups = [
+  { label: 'Build', pages: ['flows', 'recording', 'sharing'] },
+  { label: 'Knowledge', pages: ['discovery', 'knowledge'] },
+  { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-history', 'coordination', 'instance'] },
+] as const;
 
 
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, QaHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, HelperStatusComponent, QaHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  styleUrl: './workflow-orienteering.css',
   template: `
     <section class="studio" aria-label="Workflow studio">
       <header class="workbench-head">
         <div class="heading">
+          <div class="workspace-crumb"><span>Workspace</span><span aria-hidden="true">/</span><b>{{pageDetails().label}}</b></div>
           <div class="heading-line"><h1 #pageHeading id="studio-page-title" tabindex="-1">{{pageDetails().label}}</h1><span class="local-badge"><i></i> LOCAL</span></div>
           <p>{{projectName}} <span>·</span> {{pageDetails().description}}</p>
         </div>
         <div class="head-actions">
+          <button uiButton class="quiet-button" type="button" (click)="showHelperStatus()">Helper status</button>
+          <button uiButton class="quiet-button" type="button" (click)="openProjectBrowser()" [disabled]="browserOpening()">{{browserOpening() ? 'Opening browser…' : 'Open project browser'}}</button>
           @if (page() === 'flows') {
           <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
           <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
@@ -53,11 +64,13 @@ type StudioPage = (typeof pages)[number]['id'];
           } @else if (dirty()) {
             <a class="draft-link" href="#flows" (click)="navigate('flows', $event)">Flow has unsaved changes</a>
           }
-          <button uiButton class="quiet-button project-picker" type="button" (click)="chooseProject()" [disabled]="busy()">Choose another project</button>
+          <button uiButton class="quiet-button project-picker compact-project-picker" type="button" (click)="chooseProject()" [disabled]="busy()">Choose another project</button>
         </div>
       </header>
       <nav class="page-nav desktop-nav" aria-label="Studio pages">
+        <a class="workspace-brand" href="#flows" (click)="navigate('flows', $event)" aria-label="UMB Studio home"><span aria-hidden="true">U</span><b>UMB <small>STUDIO</small></b></a>
         <ng-container *ngTemplateOutlet="pageLinks"></ng-container>
+        <button uiButton class="quiet-button rail-project" type="button" (click)="chooseProject()" [disabled]="busy()" aria-label="Choose another project"><small>Active project</small><strong>{{projectName}}</strong><span>Local · project-scoped</span></button>
       </nav>
       <details #pageMenu class="page-menu" (keydown.escape)="closePageMenu($event, pageMenu, menuSummary)">
         <summary #menuSummary><span>Navigate</span><b>{{pageDetails().label}}</b><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 7 5 5 5-5"/></svg></summary>
@@ -66,11 +79,20 @@ type StudioPage = (typeof pages)[number]['id'];
         </nav>
       </details>
       <ng-template #pageLinks>
-        @for (item of visiblePages(); track item.id) {
-          <a class="page-link" [href]="'#' + item.id" (click)="navigate(item.id, $event)" [attr.aria-current]="page() === item.id ? 'page' : null">{{item.label}}</a>
+        @for (group of navigationGroups(); track group.label) {
+          <div class="page-group">
+            <div class="page-group-label">{{group.label}}</div>
+            @for (item of group.items; track item.id) {
+              <a class="page-link" [href]="'#' + item.id" (click)="navigate(item.id, $event)" [attr.aria-current]="page() === item.id ? 'page' : null">
+                <svg aria-hidden="true" viewBox="0 0 20 20" class="nav-symbol"><path [attr.d]="navIcon(item.id)" /></svg><span>{{item.label}}</span>
+              </a>
+            }
+          </div>
         }
       </ng-template>
-      <div class="workbench-messages" [hidden]="!error() && !notice()">
+      <div class="workbench-messages" [hidden]="!error() && !notice() && !browserError() && !browserNotice()">
+        @if (browserError()) { <div class="banner error-banner" role="alert">{{browserError()}}</div> }
+        @if (browserNotice()) { <div class="banner notice-banner" role="status">{{browserNotice()}}</div> }
         @if (error()) { <div class="banner error-banner" role="alert">{{error()}}</div> }
         @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
       </div>
@@ -110,7 +132,7 @@ type StudioPage = (typeof pages)[number]['id'];
               <button type="button" class="flow-link" [class.active]="flow.path === selectedPath()" (click)="selectFlow(flow.path)" [disabled]="busy()" [attr.aria-current]="flow.path === selectedPath() ? 'page' : null">
                 <span class="flow-icon" aria-hidden="true">{{flow.doc.name.slice(0, 1).toUpperCase()}}</span>
                 <span class="flow-copy"><b>{{flow.doc.name}}</b><small>{{flow.doc.id}}</small></span>
-                @if (flow.isDraft) { <i class="draft-dot" aria-label="Draft"></i> }
+                @if (flow.isDraft) { <span class="flow-version">Draft</span> }
               </button>
             } @empty { <p class="rail-empty">{{snapshot()?.workflow_deletions?.length ? 'No workflows available to edit.' : 'No YAML workflows in this project yet.'}}</p> }
           </div>
@@ -126,11 +148,13 @@ type StudioPage = (typeof pages)[number]['id'];
             </div>
           </section>
           <details class="node-list-details" open>
-            <summary>Steps <span>{{doc()?.steps?.length ?? 0}}</span></summary>
+            <summary>Accessible step list <span>{{doc()?.steps?.length ?? 0}}</span></summary>
             <nav class="node-list" aria-label="Accessible step list">
-              @for (step of doc()?.steps ?? []; track step.id) {
-                <button type="button" [class.active]="step.id === selectedStepId()" (click)="selectStep(step.id)"><span class="node-list-kind">{{nodeKindLabel(step)}}</span><span>{{step.label || step.id}}</span></button>
-              }
+              <ol>
+                @for (step of doc()?.steps ?? []; track step.id; let index = $index) {
+                  <li><button type="button" [class.active]="step.id === selectedStepId()" [attr.aria-pressed]="step.id === selectedStepId()" (click)="selectStep(step.id)"><span class="step-number" aria-hidden="true">{{stepNumber(index)}}</span><span>{{step.label || nodeKindLabel(step)}} <small>· {{step.id}}</small></span></button></li>
+                }
+              </ol>
             </nav>
           </details>
         </aside>
@@ -141,13 +165,19 @@ type StudioPage = (typeof pages)[number]['id'];
               <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span><button uiButton type="button" class="workflow-delete-button" [disabled]="busy() || !snapshot() || snapshot()?.stale" (click)="reviewWorkflowDeletion(deleteDialog)">Delete workflow</button></div>
               <div class="add-actions" aria-label="Add workflow node">
                 <button uiButton class="add-step" type="button" (click)="addNode('action')">+ Action</button>
-                <button uiButton class="add-step" type="button" (click)="addNode('decision')">+ Decision</button>
-                <button uiButton class="add-step" type="button" (click)="addNode('choice')">+ Choice</button>
-                <button uiButton class="add-step" type="button" (click)="addNode('run_flow')">+ Run flow</button>
                 <button uiButton class="add-step" type="button" (click)="addNode('verify')">+ Verify</button>
+                <details #extraSteps class="more-steps" (keydown.escape)="extraSteps.open = false; extraSummary.focus()">
+                  <summary #extraSummary>More types</summary>
+                  <div class="more-step-options">
+                    <button uiButton class="add-step" type="button" (click)="addNode('decision'); extraSteps.open = false; extraSummary.focus()">+ Decision</button>
+                    <button uiButton class="add-step" type="button" (click)="addNode('choice'); extraSteps.open = false; extraSummary.focus()">+ Choice</button>
+                    <button uiButton class="add-step" type="button" (click)="addNode('run_flow'); extraSteps.open = false; extraSummary.focus()">+ Run flow</button>
+                  </div>
+                </details>
               </div>
             </div>
-            <div class="canvas-scroll" aria-label="Flow canvas. Use the step list and details panel to edit connections with a keyboard.">
+            <button uiButton type="button" class="quiet-button diagram-toggle" [attr.aria-expanded]="showSmallDiagram()" aria-controls="workflow-canvas" (click)="showSmallDiagram.set(!showSmallDiagram())">{{showSmallDiagram() ? 'Hide diagram' : 'Show diagram'}}</button>
+            <div id="workflow-canvas" class="canvas-scroll" [class.show-small-diagram]="showSmallDiagram()" aria-label="Flow canvas. Use the step list and details panel to edit connections with a keyboard.">
               <div class="canvas" [style.width.px]="canvasWidth()" [style.height.px]="canvasHeight()">
                 <svg class="wires" [attr.width]="canvasWidth()" [attr.height]="canvasHeight()" [attr.viewBox]="'0 0 ' + canvasWidth() + ' ' + canvasHeight()" aria-hidden="true">
                   <defs><marker id="flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" /></marker></defs>
@@ -156,9 +186,9 @@ type StudioPage = (typeof pages)[number]['id'];
                     @if (edge.label) { <text class="wire-label" [attr.x]="edgeLabelX(edge.from, edge.to)" [attr.y]="edgeLabelY(edge.from, edge.to)">{{edge.label}}</text> }
                   }
                 </svg>
-                @for (node of canvasNodes(); track node.id) {
+                @for (node of canvasNodes(); track node.id; let index = $index) {
                   <button type="button" class="node-card" [class]="'node-card ' + node.kind" [class.selected]="node.selected" [style.left.px]="node.x" [style.top.px]="node.y" [attr.aria-pressed]="node.selected" [attr.aria-label]="node.title + ': ' + node.id" (pointerdown)="beginDrag($event, node.id)" (click)="selectStep(node.id)">
-                    <span class="node-top"><span class="node-type">{{nodeKindLabel(node)}}</span><span class="drag-hint" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="5" cy="4" r="1"/><circle cx="11" cy="4" r="1"/><circle cx="5" cy="8" r="1"/><circle cx="11" cy="8" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="11" cy="12" r="1"/></svg></span></span>
+                    <span class="node-top"><span class="node-type">Step {{stepNumber(index)}} · {{nodeKindLabel(node)}}</span><span class="drag-hint" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="5" cy="4" r="1"/><circle cx="11" cy="4" r="1"/><circle cx="5" cy="8" r="1"/><circle cx="11" cy="8" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="11" cy="12" r="1"/></svg></span></span>
                     <strong>{{node.title}}</strong>
                     <span class="node-summary">{{nodeSummary(node.id)}}</span>
                     @if (node.action === 'decision') { <span class="decision-mark" aria-hidden="true">?</span> }
@@ -167,7 +197,7 @@ type StudioPage = (typeof pages)[number]['id'];
                 @if (!current.steps.length) { <div class="canvas-empty"><b>This flow is empty.</b><span>Add a node to start building its path.</span></div> }
               </div>
             </div>
-            <div class="canvas-foot"><span>{{current.steps.length}} steps <i>·</i> {{edges().length}} connections</span><span>Drag nodes to arrange · details on the right</span></div>
+            <div class="canvas-foot"><span><i class="course-key" aria-hidden="true"></i> Workflow path <span class="canvas-hint">· every step also appears in the list</span></span><b>{{current.steps.length}} {{current.steps.length === 1 ? 'step' : 'steps'}} · {{edges().length}} {{edges().length === 1 ? 'connection' : 'connections'}}</b></div>
           } @else {
             <div class="no-flow"><span class="no-flow-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 18 18 6M8 6h10v10" /></svg></span><h2>Choose a flow to begin.</h2><p>YAML workflows in this project appear in the left rail. New diagrams save back as canonical YAML drafts.</p><button uiButton class="primary-button" type="button" (click)="newFlow()">Create a flow</button></div>
           }
@@ -338,42 +368,50 @@ type StudioPage = (typeof pages)[number]['id'];
       @if (validation()?.diagnostics?.length) { <section class="validation-panel" aria-live="polite"><h2>Needs attention <span>{{validation()!.diagnostics.length}}</span></h2><ul>@for (item of validation()!.diagnostics; track item.path + item.code) { <li><code>{{item.path}}</code><span>{{item.message}}</span></li> }</ul></section> }
       @if (snapshot(); as state) { <details class="project-checks"><summary>Project validation <span>{{state.validation.valid ? 'Valid' : 'Needs attention'}}</span></summary><umb-draft-validation-summary [loading]="busy()" [error]="''" [validation]="state.validation" [sourceRevision]="state.source_revision" [draftRevision]="state.draft_revision" [configApply]="state.config_apply" [knowledgeApply]="state.knowledge_apply" [stale]="state.stale"></umb-draft-validation-summary></details> }
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
         <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
         <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
         <umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)" (currentChoices)="onCurrentChoices($event)"></umb-screen-discovery>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'knowledge'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'knowledge'" aria-labelledby="studio-page-title">
         <umb-knowledge-studio [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)"></umb-knowledge-studio>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
+      @if (page() === 'helper-status') {
+        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
+          <umb-helper-status [projectId]="projectId"></umb-helper-status>
+        </section>
+      }
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'runtime'" aria-labelledby="studio-page-title">
         <umb-runtime-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-runtime-configuration>
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'qa'" aria-labelledby="studio-page-title">
         <umb-qa-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-qa-configuration>
       </section>
       @if (page() === 'qa-history') {
-        <section class="studio-page feature-page" aria-labelledby="studio-page-title">
+        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
           <umb-qa-history [projectId]="projectId"></umb-qa-history>
         </section>
       }
-      <section class="studio-page feature-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
-        <umb-coordination-leases [projectId]="projectId" [active]="page() === 'coordination'"></umb-coordination-leases>
-        <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
+      <section class="studio-page feature-page orienteering-feature coordination-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
+        <div class="coordination-strip"><strong>Project local</strong><span>{{projectId}}</span><span>Rule changes require restart. Current leases are not reset.</span></div>
+        <div class="coordination-grid">
+          <umb-coordination-configuration [projectId]="projectId" [disabled]="dirty()" (updated)="load()"></umb-coordination-configuration>
+          <umb-coordination-leases [projectId]="projectId" [active]="page() === 'coordination'"></umb-coordination-leases>
+        </div>
       </section>
       @if (instanceMode) {
-      <section class="studio-page feature-page" [hidden]="page() !== 'instance'" aria-labelledby="studio-page-title">
-        <umb-instance-configuration [disabled]="dirty()"></umb-instance-configuration>
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'instance'" aria-labelledby="studio-page-title">
+        <umb-instance-configuration [active]="page() === 'instance'" [disabled]="dirty()"></umb-instance-configuration>
       </section>
       }
     </section>
   `,
   styles: [`
-    :host{display:block;width:min(1600px,100%);color:#edf3f5;font:inherit}*{box-sizing:border-box}button,input,select,textarea{font:inherit}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #f2b185;outline-offset:2px}
+    :host{display:block;width:100%;color:var(--studio-ink);font-family:var(--studio-font)}*{box-sizing:border-box}button,input,select,textarea{font:inherit}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #f2b185;outline-offset:2px}
     .studio{display:flex;flex-direction:column;gap:12px;padding:0 0 20px}.workbench-head{min-height:83px;display:flex;align-items:center;justify-content:space-between;gap:18px;border-bottom:1px solid #2a3c48;padding:4px 0 14px}.heading-line{display:flex;align-items:center;gap:11px}.heading h1{margin:0;color:#f2f1e9;font-size:27px;font-weight:560;letter-spacing:-.03em}.heading p{margin:5px 0 0;color:#9fb1b5;font-size:11px}.heading p span{color:#f1a576;margin:0 4px}.local-badge{display:inline-flex;align-items:center;gap:6px;color:#a7e5c5;font-size:9px;font-weight:700;letter-spacing:.13em}.local-badge i{width:6px;height:6px;border-radius:50%;background:#74d0a8}.head-actions{display:flex;align-items:center;gap:8px}.save-state{color:#aebdc0;font-size:10px;min-width:95px}.save-state.dirty{color:#f5bd93}.quiet-button,.primary-button,.publish-button,.add-step{border-radius:5px;min-height:34px;padding:0 12px;font-size:11px;font-weight:650;cursor:pointer}.quiet-button{border:1px solid #425660;background:#142430;color:#d7e0df}.quiet-button:hover{background:#1b303b}.primary-button{border:1px solid #f0a172;background:#f0a172;color:#17252c}.primary-button:hover:not(:disabled){background:#ffc092}.publish-button{border:1px solid #3a6554;background:#26483d;color:#d6f2e3}.publish-button:disabled,.quiet-button:disabled,.primary-button:disabled{opacity:.5;cursor:not-allowed}.banner{padding:9px 12px;border-radius:5px;font-size:11px}.error-banner{border:1px solid #7b4f4b;background:#33292c;color:#ffc0b4}.notice-banner{border:1px solid #435e56;background:#20362f;color:#c4ead5}
     .workbench{display:grid;grid-template-columns:190px minmax(360px,1fr) 304px;min-height:660px;height:min(76vh,840px);border:1px solid #2d414b;border-radius:7px;background:#12212b;overflow:hidden}.flow-rail{display:flex;flex-direction:column;min-height:0;border-right:1px solid #2c3e48;background:#111f29}.rail-heading{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 15px;color:#91a4aa;font-size:9px;font-weight:750;letter-spacing:.14em}.new-flow{width:25px;height:25px;border:1px solid #465c65;border-radius:4px;background:#192b35;color:#e9a376;font-size:17px;line-height:1;cursor:pointer}.new-flow:hover{border-color:#e9a376;background:#223741}.flow-list{display:grid;align-content:start;gap:2px;padding:0 6px;max-height:38%;overflow:auto}.flow-link{display:flex;align-items:center;gap:9px;width:100%;min-height:51px;padding:7px 8px;border:1px solid transparent;border-radius:5px;text-align:left;color:#c8d3d3;background:transparent;cursor:pointer}.flow-link:hover{background:#192c36}.flow-link.active{border-color:#435960;background:#1b303a;color:#f1f1e9}.flow-icon{width:25px;height:25px;display:grid;place-items:center;flex:none;border-radius:5px;background:#273c44;color:#f0a172;font-size:10px;font-weight:750}.flow-copy{min-width:0;display:grid;gap:3px}.flow-copy b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:650}.flow-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#91a5a9;font-size:9px}.draft-dot{width:6px;height:6px;flex:none;border-radius:50%;background:#f0a172}.rail-empty{padding:10px;color:#a4b4b7;font-size:10px;line-height:1.6}.node-list-details{margin-top:10px;border-top:1px solid #293d47;padding:10px 0 0}.node-list-details summary{display:flex;justify-content:space-between;padding:0 14px;color:#c7d2d2;font-size:10px;font-weight:650;list-style:none;cursor:pointer}.node-list-details summary::-webkit-details-marker{display:none}.node-list-details summary span{color:#91a5a9;font-variant-numeric:tabular-nums}.node-list{display:grid;gap:1px;padding:8px 6px 0;max-height:190px;overflow:auto}.node-list button{display:flex;align-items:center;gap:7px;width:100%;min-height:28px;padding:4px 7px;border:0;border-radius:4px;background:transparent;color:#abbabd;text-align:left;font-size:9px;cursor:pointer}.node-list button:hover,.node-list button.active{background:#20343e;color:#f5f1e8}.node-list button span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.node-list-kind{flex:none;color:#e7a77d;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
     .diagram-workspace{display:flex;flex-direction:column;min-width:0;min-height:0;background:#14242e}.diagram-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:53px;padding:8px 13px;border-bottom:1px solid #2e414a;background:#152630}.flow-title{display:grid;gap:3px;min-width:100px}.flow-title strong{font-size:12px;font-weight:650;color:#f2f1e9}.flow-title span{font-size:9px;color:#94a7ab}.add-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px}.add-step{min-height:28px;padding:0 8px;border:1px solid #3b5059;background:#1a2e38;color:#ccd7d6;font-size:9px}.add-step:hover{border-color:#e9a376;color:#ffd0aa}.canvas-scroll{flex:1;min-height:0;overflow:auto;background-color:#162731;background-image:radial-gradient(#3d4e55 .65px,transparent .65px);background-size:19px 19px;scrollbar-color:#40535c #14242e}.canvas{position:relative;min-width:100%;min-height:100%;}.wires{position:absolute;inset:0;overflow:visible;pointer-events:none}.wire{fill:none;stroke:#789096;stroke-width:1.6;opacity:.84}.wires marker path{fill:#91a7ac}.wire-label{fill:#f0b28b;font-family:inherit;font-size:10px;font-weight:650}.node-card{position:absolute;z-index:1;width:232px;min-height:106px;padding:11px 12px 12px;border:1px solid #455b64;border-radius:6px;background:#20343e;color:#edf2ec;text-align:left;box-shadow:0 7px 20px rgba(3,10,16,.22);cursor:grab;touch-action:none;transition:border-color .16s,box-shadow .16s,background .16s}.node-card:hover{border-color:#d0916c;background:#263d47}.node-card.selected{border-color:#f0a172;box-shadow:0 0 0 2px rgba(240,161,114,.14),0 8px 22px rgba(3,10,16,.3)}.node-card:active{cursor:grabbing}.node-card.decision{border-color:#a47a4c;background:#302f2b}.node-card.run_flow{border-color:#537e74;background:#203b38}.node-card.verify{border-color:#5d7890;background:#233645}.node-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px}.node-type{font-size:8px;font-weight:750;letter-spacing:.12em;color:#e6a77d;text-transform:uppercase}.decision .node-type{color:#f1c887}.run_flow .node-type{color:#a9dfc8}.verify .node-type{color:#b6d4e7}.drag-hint{color:#81969b;font-size:13px}.node-card strong{display:block;padding-right:14px;color:#f0f1e9;font-size:11px;font-weight:650}.node-summary{display:block;overflow:hidden;margin-top:6px;color:#aebdc0;font-size:9px;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}.decision-mark{position:absolute;right:11px;bottom:10px;display:grid;place-items:center;width:20px;height:20px;border:1px solid #b68c55;border-radius:3px;transform:rotate(45deg);color:#f0cc8d;font-size:10px}.canvas-empty{position:absolute;left:50%;top:45%;display:grid;gap:8px;transform:translate(-50%,-50%);color:#d4deda;text-align:center;font-size:12px}.canvas-empty span{color:#9fb0b3;font-size:10px}.canvas-foot{height:28px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-top:1px solid #2b404a;color:#91a5a9;font-size:9px}.canvas-foot i{padding:0 4px;color:#e9a376}.no-flow{display:grid;align-content:center;justify-items:center;gap:10px;height:100%;padding:30px;text-align:center}.no-flow-mark{display:grid;place-items:center;width:38px;height:38px;border:1px solid #715d4d;border-radius:9px;color:#efa576;font-size:20px}.no-flow h2{margin:7px 0 0;color:#f2f1e9;font-size:20px;font-weight:550;letter-spacing:-.02em}.no-flow p{max-width:320px;margin:0;color:#aebdc0;font-size:11px;line-height:1.6}
@@ -408,6 +446,11 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly deleteTarget = signal<{ path: string; id: string; name: string; saved: boolean; published: boolean; hasEdits: boolean; callers: string[] } | null>(null);
   readonly dirty = signal(false);
   readonly busy = signal(false);
+  readonly browserOpening = signal(false);
+  readonly browserError = signal('');
+  readonly browserNotice = signal('');
+  private readonly discoverPanel = viewChild(ScreenDiscoveryComponent);
+  private readonly recordPanel = viewChild(FlowRecordingComponent);
   readonly error = signal('');
   readonly notice = signal('');
   readonly inputNameDraft = signal('');
@@ -423,18 +466,62 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly branchCaptureRequest = signal<BranchSuffixRequest | null>(null);
   readonly restoredCheckpoints = signal<Record<string, boolean>>({});
   readonly page = signal<StudioPage>('flows');
+  readonly showSmallDiagram = signal(false);
   private readonly pageHeading = viewChild<ElementRef<HTMLElement>>('pageHeading');
   private readonly pageMenu = viewChild<ElementRef<HTMLDetailsElement>>('pageMenu');
   private drag: { id: string; offsetX: number; offsetY: number; canvas: HTMLElement } | null = null;
   private flowFiles = signal<WorkflowFile[]>([]);
   constructor(private readonly api: StudioDraftApi) {}
 
+  stepNumber(index: number): string { return String(index + 1).padStart(2, '0'); }
+  navigationGroups() {
+    const visible = this.visiblePages();
+    return pageGroups.map(group => ({
+      label: group.label,
+      items: group.pages.flatMap(id => visible.filter(page => page.id === id)),
+    }));
+  }
+  navIcon(page: StudioPage): string {
+    return {
+      flows: 'M4 6h4v4H4z M12 12h4v4h-4z M8 8h6v4',
+      recording: 'M7 3h6l4 4v6l-4 4H7l-4-4V7z M8 8h4v4H8z',
+      sharing: 'M3 7h13m-3-3 3 3-3 3M17 13H4m3-3-3 3 3 3',
+      discovery: 'M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0 M8 10h4m-2-2v4',
+      knowledge: 'M4 4h12v12H4z M7 7h6m-6 3h6m-6 3h4',
+      runtime: 'M3 5h14M3 10h14M3 15h14M7 3v4m6 1v4m-5 1v4',
+      qa: 'M10 3l6 2v5c0 3-2 5-6 7-4-2-6-4-6-7V5z M7 10l2 2 4-4',
+      'helper-status': 'M2 10h4l2-5 4 10 2-5h4',
+      'qa-history': 'M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0 M10 6v4l3 2',
+      coordination: 'M3 4h5v5H3z M12 11h5v5h-5z M8 6h6v5',
+      instance: 'M4 4h12v5H4z M4 11h12v5H4z M7 6.5h1m-1 7h1',
+    }[page];
+  }
   visiblePages() { return pages.filter(item => item.id !== 'instance' || this.instanceMode); }
   pageDetails() { return pages.find(item => item.id === this.page()) ?? pages[0]; }
+  async openProjectBrowser(): Promise<void> {
+    if (!this.projectId || this.browserOpening()) return;
+    const projectId = this.projectId;
+    this.browserOpening.set(true); this.browserError.set(''); this.browserNotice.set('');
+    try {
+      const response = await fetch('/studio/api/browser-session/start', {
+        method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},
+        body:JSON.stringify({project_id:projectId}),
+      });
+      const result = await response.json() as {project_id?:string;open?:boolean;message?:string};
+      if (!response.ok || result.project_id !== projectId || !result.open) throw new Error(result.message ?? 'Could not open the project browser.');
+      if (this.projectId !== projectId) return;
+      this.browserNotice.set('Project browser is open for your Studio work. Agent MCP sessions stay separate.');
+      await Promise.all([this.discoverPanel()?.refresh(false,true),this.recordPanel()?.refresh(false,true)]);
+    } catch (error) {
+      if (this.projectId === projectId) this.browserError.set(error instanceof Error ? error.message : 'Could not open the project browser.');
+    } finally { this.browserOpening.set(false); }
+  }
+  showHelperStatus(): void { this.openPage('helper-status'); }
   private openPage(page: StudioPage): void {
     this.pageMenu()?.nativeElement.removeAttribute('open');
     if (page !== this.page()) {
       this.page.set(page);
+      if (page === 'discovery') void this.discoverPanel()?.refresh();
       window.history.pushState(null, '', `#${page}`);
     }
     this.focusPageHeading();

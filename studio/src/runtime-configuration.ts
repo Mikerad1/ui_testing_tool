@@ -16,56 +16,58 @@ type ApprovalRule = { action: string; target: { by: 'test_id' | 'role'; value?: 
   template: `
     <section class="runtime-panel" aria-label="Runtime configuration">
       <header class="runtime-head">
-        <div><p class="eyebrow">Project settings</p><h2>Runtime configuration</h2><p class="lede">Edit validated project settings. Changes stay local until you review the diff and apply it.</p></div>
+        <div><h2>Runtime configuration</h2><p class="lede">Compare saved project settings with the effective values used by UMB.</p></div>
         <button uiButton type="button" class="runtime-reload" (click)="reload()" [disabled]="busy()">Refresh</button>
       </header>
       @if (error()) { <p class="runtime-alert" role="alert">{{error()}}</p> }
-      @if (notice()) { <p class="runtime-notice" role="status">{{notice()}}</p> }
       @if (snapshot(); as state) {
-        <div class="runtime-meta"><span>Project <b>{{state.project_id}}</b></span><span>Revision <code>{{state.source_revision.slice(0, 12)}}</code></span><span>Listener source <b>{{state.listener_source}}</b></span><span>{{pendingCount()}} pending runtime changes</span></div>
+        <div class="runtime-meta"><span class="badge">{{state.instance_mode ? 'Instance manifest' : 'Local project file'}}</span><span>Listener source: <b>{{state.listener_source}}</b></span><span>Revision <code>{{state.source_revision.slice(0, 12)}}</code></span><span>{{pendingCount()}} pending runtime changes</span></div>
+        @if (notice()) { <p class="runtime-notice" role="status">{{notice()}}</p> }
         @if (state.draft_blocking) { <p class="runtime-alert">A Studio YAML draft is open. Save or discard it before applying settings so unrelated diagram or knowledge edits stay separate.</p> }
         @if (disabled) { <p class="runtime-alert">Save or discard the open diagram edit before changing runtime settings. Applying configuration refreshes the project revision.</p> }
-        <div class="settings-grid">
-          <fieldset class="settings-group"><legend>Project</legend>
+        <div class="runtime-grid"><div class="settings-stack">
+          <fieldset class="settings-group compact-fields" [disabled]="busy()"><legend>Project</legend>
+            <div class="form-row"><span class="field-label">Project ID</span><strong class="readonly-value">{{state.project_id}}</strong></div>
             @for (field of projectFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control"><input [id]="field.path" [type]="field.kind" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))" [attr.aria-describedby]="field.hint ? field.path + '-hint' : null"><small [id]="field.path + '-hint'">{{field.hint || applyLabel(field.path)}}</small></div></div> }
           </fieldset>
-          <fieldset class="settings-group"><legend>Server &amp; access</legend>
+          <fieldset class="settings-group compact-fields" [disabled]="busy()"><legend>Server &amp; access</legend>
             @if (state.instance_mode) { <p class="group-note manifest-note">Effective listener values come from the instance manifest. These read-only controls show this project file's stored values, which do not control the listener.</p> }
             @for (field of serverFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control">
-              @if (field.kind === 'select') { <select [id]="field.path" [value]="fieldValue(field.path)" (change)="setField(field, inputValue($event))" [disabled]="state.instance_mode">@for (option of field.options ?? []; track option) { <option [value]="option">{{option}}</option> }</select> }
+              @if (field.kind === 'select') { <select [id]="field.path" [value]="fieldValue(field.path)" (change)="setField(field, inputValue($event))" [disabled]="state.instance_mode">@for (option of field.options ?? []; track option) { <option [value]="option" [selected]="fieldValue(field.path) === option">{{option}}</option> }</select> }
               @else if (field.kind === 'number') { <input [id]="field.path" type="number" [min]="field.min" [max]="field.max" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))" [disabled]="state.instance_mode"> }
               @else { <input [id]="field.path" type="text" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))" [attr.autocomplete]="field.path.endsWith('token_env') ? 'off' : null" [disabled]="state.instance_mode"> }
               <small>{{state.instance_mode ? 'Project file: ' + display(setting(field.path)?.configured) + ' · Manifest effective: ' + display(setting(field.path)?.effective) : field.hint || applyLabel(field.path)}}</small>
             </div></div> }
             <p class="group-note">Only the environment-variable name is shown. Its resolved value is never read or displayed. Listener changes are saved as pending and never trigger a rebind.</p>
           </fieldset>
-          <fieldset class="settings-group"><legend>Browser &amp; diagnostics</legend>
+          <fieldset class="settings-group compact-fields" [disabled]="busy()"><legend>Browser &amp; diagnostics</legend>
             @for (field of browserFields; track field.path) { <div class="form-row" [class.full-row]="field.kind === 'lines'"><label [for]="field.path">{{field.label}}</label><div class="control">
               @if (field.kind === 'boolean') { <label class="check-control"><input [id]="field.path" type="checkbox" [checked]="fieldValue(field.path) === true" (change)="setField(field, checked($event))"><span>{{fieldValue(field.path) ? 'On' : 'Off'}}</span></label> }
-              @else if (field.kind === 'select') { <select [id]="field.path" [value]="fieldValue(field.path)" (change)="setField(field, inputValue($event))">@for (option of field.options ?? []; track option) { <option [value]="option">{{option}}</option> }</select> }
+              @else if (field.kind === 'select') { <select [id]="field.path" [value]="fieldValue(field.path)" (change)="setField(field, inputValue($event))">@for (option of field.options ?? []; track option) { <option [value]="option" [selected]="fieldValue(field.path) === option">{{option}}</option> }</select> }
               @else if (field.kind === 'lines') { <textarea [id]="field.path" rows="3" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))" spellcheck="false"></textarea> }
               @else { <input [id]="field.path" [type]="field.kind" [min]="field.min" [max]="field.max" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))"> }
               <small>{{field.hint || applyLabel(field.path)}}</small>
             </div></div> }
           </fieldset>
-          <fieldset class="settings-group"><legend>Application authentication</legend>
-            <div class="form-row"><label for="application_auth.mode">Auth flow</label><div class="control"><select id="application_auth.mode" [value]="authMode()" (change)="setAuthMode(inputValue($event))"><option value="unset">Not configured</option><option value="interactive">Interactive sign-in</option><option value="workflow">Saved workflow</option></select><small>{{applyLabel('application_auth.mode')}}</small></div></div>
+          <fieldset class="settings-group" [disabled]="busy()"><legend>Application authentication</legend>
+            <div class="form-row"><label for="application_auth.mode">Auth flow</label><div class="control"><select id="application_auth.mode" [value]="authMode()" (change)="setAuthMode(inputValue($event))"><option value="unset" [selected]="authMode() === 'unset'">Not configured</option><option value="interactive" [selected]="authMode() === 'interactive'">Interactive sign-in</option><option value="workflow" [selected]="authMode() === 'workflow'">Saved workflow</option></select><small>{{applyLabel('application_auth.mode')}}</small></div></div>
             @if (authMode() === 'workflow') { <div class="form-row"><label for="application_auth.workflow_id">Workflow ID</label><div class="control"><input id="application_auth.workflow_id" type="text" [value]="fieldValue('application_auth.workflow_id')" (input)="setField(workflowField, inputValue($event))"><small>Stable workflow identifier; validated before save. {{applyLabel('application_auth.workflow_id')}}</small></div></div> }
             <p class="group-note">Active runs keep their captured workflow. Interactive sign-in needs a headed browser; incompatible combinations are rejected without applying.</p>
           </fieldset>
-          <fieldset class="settings-group"><legend>Artifacts</legend>
+          <details class="advanced"><summary>Advanced settings</summary><div class="advanced-stack">
+          <fieldset class="settings-group" [disabled]="busy()"><legend>Artifacts</legend>
             @for (field of artifactFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control"><input [id]="field.path" [type]="field.kind" [min]="field.min" [max]="field.max" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))"><small>{{field.hint || applyLabel(field.path)}}</small></div></div> }
             <button type="button" class="text-action" (click)="useArtifactDefaults()">Use artifact defaults</button>
           </fieldset>
-          <fieldset class="settings-group"><legend>Memory</legend>
+          <fieldset class="settings-group" [disabled]="busy()"><legend>Memory</legend>
             @for (field of memoryFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control"><div class="input-with-action"><input [id]="field.path" [type]="field.kind" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))" [placeholder]="field.optional ? 'Not configured' : ''">@if (field.optional && fieldValue(field.path)) { <button type="button" class="unset-button" (click)="unsetField(field.path)">Unset</button> }</div><small>{{field.hint || applyLabel(field.path)}}</small></div></div> }
             <div class="form-row"><label for="memory.persistent_learning_writes">Persistent learning writes</label><label class="check-control"><input id="memory.persistent_learning_writes" type="checkbox" [checked]="fieldValue('memory.persistent_learning_writes') === true" (change)="setField(boolField, checked($event))"><span>{{fieldValue('memory.persistent_learning_writes') ? 'On' : 'Off'}}</span></label></div>
             <div class="form-row"><label for="memory.trust_yaml_seeds">Trust YAML seeds</label><label class="check-control"><input id="memory.trust_yaml_seeds" type="checkbox" [checked]="fieldValue('memory.trust_yaml_seeds') === true" (change)="setField(trustField, checked($event))"><span>{{fieldValue('memory.trust_yaml_seeds') ? 'On' : 'Off'}}</span></label></div>
           </fieldset>
-          <fieldset class="settings-group"><legend>Knowledge paths</legend>
+          <fieldset class="settings-group" [disabled]="busy()"><legend>Knowledge paths</legend>
             @for (field of knowledgeFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control"><input [id]="field.path" type="text" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))"><small>{{field.hint || applyLabel(field.path)}}</small></div></div> }
           </fieldset>
-          <fieldset class="settings-group approval-group"><legend>Security approvals</legend>
+          <fieldset class="settings-group approval-group" [disabled]="busy()"><legend>Security approvals</legend>
             <p class="group-note">Matching actions require explicit approval. Added rules tighten policy; removing or changing any existing rule needs a separate confirmation.</p>
             @for (rule of approvalRules(); track $index; let index = $index) {
               <div class="approval-rule">
@@ -81,28 +83,38 @@ type ApprovalRule = { action: string; target: { by: 'test_id' | 'role'; value?: 
             <button type="button" class="text-action" (click)="addApproval()">Add approval rule</button>
             <small class="approval-apply">{{applyLabel('security.high_risk')}}</small>
           </fieldset>
+          </div></details>
         </div>
         <section class="runtime-status" aria-label="Effective and pending settings">
-          <div><h3>Current runtime</h3><p>Effective settings stay separate from saved restart-only values.</p></div>
-          <div class="status-list">@for (setting of visibleStatus(); track setting.path) { <span [class.is-pending]="setting.pending"><b>{{setting.path}}</b> {{setting.pending ? 'Pending · ' + applyName(setting.apply_point) : 'Effective'}}</span> }</div>
-        </section>
+          <h3>Effective vs configured</h3>
+          <p>Environment values remain private. Saved changes that need a restart are marked pending.</p>
+          <table class="comparison">
+            <thead><tr><th scope="col">Setting</th><th scope="col">Effective</th><th scope="col">Saved config</th><th scope="col">Applies</th></tr></thead>
+            <tbody>@for (setting of visibleStatus(); track setting.path) {
+              <tr>
+                <th scope="row">{{setting.path}}</th>
+                <td>{{comparisonValue(setting, 'effective')}}</td>
+                <td [class.is-pending]="setting.pending">{{comparisonValue(setting, 'configured')}}</td>
+                <td><span class="badge" [class.pending]="setting.pending">{{applyName(setting.apply_point)}}{{setting.pending ? ' · Pending' : ''}}</span></td>
+              </tr>
+            }</tbody>
+          </table>
         @if (hasChanges() || hasCompatiblePending()) {
-          @if (!preview()) { <div class="runtime-foot"><span>{{changeCount()}} staged field{{changeCount() === 1 ? '' : 's'}}. Nothing has been written.</span><button uiButton class="runtime-save" type="button" (click)="showReview()" [disabled]="state.draft_blocking || disabled">{{hasChanges() ? 'Review diff & impact' : 'Review pending changes'}}</button></div> }
+          @if (!preview()) { <div class="runtime-foot review-ready"><span>{{changeCount()}} staged field{{changeCount() === 1 ? '' : 's'}}. Nothing has been written.</span><button uiButton class="runtime-save" type="button" (click)="showReview()" [disabled]="busy() || state.draft_blocking || disabled">{{hasChanges() ? 'Review diff & impact' : 'Review pending changes'}}</button></div> }
           @else {
-            <section class="review" aria-label="Configuration diff and apply impact"><div class="review-head"><div><h3>Review before apply</h3><p>Form changes and any compatible settings already pending at revision {{state.source_revision.slice(0, 12)}}.</p></div><button type="button" class="text-action" (click)="preview.set(false)">Back to edit</button></div>
+            <section class="review" aria-label="Configuration diff and apply impact"><div class="review-head"><div><h3 tabindex="-1" id="runtime-review-title">Review before apply</h3><p>Form changes and any compatible settings already pending at revision {{state.source_revision.slice(0, 12)}}.</p></div><button type="button" class="text-action" (click)="preview.set(false)" [disabled]="busy()">Back to edit</button></div>
               <div class="diff-list">@for (row of reviewRows(); track row.label) { <div class="diff-row"><b>{{row.label}}</b><span>{{row.before}}</span><span class="arrow">→</span><span>{{row.after}}</span><em>{{row.point}}</em></div> }</div>
               @for (impact of impacts(); track impact) { <p class="impact-note">{{impact}}</p> }
-              @if (weakensSecurity()) { <label class="confirm-security"><input type="checkbox" [checked]="confirmSecurityChanges()" (change)="confirmSecurityChanges.set(checked($event))"><span>I reviewed the security changes and explicitly intend to weaken or broaden this policy.</span></label> }
+              @if (weakensSecurity()) { <label class="confirm-security"><input type="checkbox" [checked]="confirmSecurityChanges()" [disabled]="busy()" (change)="confirmSecurityChanges.set(checked($event))"><span>I reviewed the security changes and explicitly intend to weaken or broaden this policy.</span></label> }
               <div class="runtime-foot"><span>No listener rebind or browser restart happens automatically. Restart-only edits remain pending.</span><button uiButton class="runtime-save" type="button" (click)="apply()" [disabled]="busy() || state.draft_blocking || disabled || (weakensSecurity() && !confirmSecurityChanges())">{{busy() ? 'Applying…' : 'Apply reviewed changes'}}</button></div>
             </section>
           }
         } @else if (!state.draft_blocking && pendingCount() > 0) { <div class="runtime-foot"><span>Restart-only values remain pending. No runtime-compatible changes are ready to apply.</span><span class="pending-count">{{pendingCount()}} pending</span></div> }
+        </section></div>
       } @else if (busy()) { <p class="runtime-loading">Loading effective and configured settings…</p> }
     </section>
   `,
-  styles: [`
-    :host{display:block;color:#eaf0ec}.runtime-panel{padding:16px 0 20px;border-bottom:1px solid #40535c}.runtime-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.eyebrow{margin:0 0 4px;color:#e8a77e;font-size:9px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}.runtime-head h2{margin:0;color:#f3f1e8;font-size:16px;font-weight:650;letter-spacing:-.02em}.lede{max-width:650px;margin:5px 0 0;color:#b9c7c8;font-size:11px;line-height:1.5}.runtime-reload,.runtime-save{height:31px;padding:0 12px;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:10px;font-weight:650;cursor:pointer}.runtime-save{background:#f0a172;border-color:#f0a172;color:#18252c}.runtime-reload:disabled,.runtime-save:disabled{opacity:.55;cursor:wait}.runtime-meta{display:flex;flex-wrap:wrap;gap:8px 18px;margin:13px 0;color:#aebec0;font-size:10px}.runtime-meta b{color:#e4ece7}.runtime-meta code{color:#e8b58f;font:inherit}.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px}.settings-group{min-width:0;margin:0;padding:10px 11px 12px;border:1px solid #334751;border-radius:5px;background:#13232c}.settings-group legend{padding:0 6px;color:#f1b58d;font-size:10px;font-weight:700;letter-spacing:.05em}.form-row{display:grid;grid-template-columns:minmax(115px,.8fr) minmax(0,1.3fr);align-items:start;gap:10px;padding:5px 0;border-bottom:1px solid #263a44}.form-row:last-child{border-bottom:0}.form-row>label:first-child{padding-top:6px;color:#ccd7d3;font-size:10px;line-height:1.35}.control{display:grid;gap:4px;min-width:0}.control input,.control select,.control textarea,.approval-rule input,.approval-rule select{width:100%;min-width:0;min-height:27px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;padding:5px 7px;font:10px "IBM Plex Sans",sans-serif}.control textarea{resize:vertical}.control select,.approval-rule select{color-scheme:dark}.control small,.approval-apply{color:#91a7aa;font-size:9px;line-height:1.35}.full-row{grid-template-columns:minmax(115px,.8fr) minmax(0,1.3fr)}.check-control{display:inline-flex;align-items:center;gap:6px;padding:6px 0;color:#dfe8e4;font-size:10px;cursor:pointer}.check-control input,.confirm-security input{accent-color:#f0a172}.group-note{margin:8px 0 0;color:#91a7aa;font-size:9px;line-height:1.45}.manifest-note{padding:7px;border-left:2px solid #f0a172;background:#2b2c28;color:#f0c293}.input-with-action{display:flex;gap:5px;align-items:center}.input-with-action input{flex:1}.text-action,.unset-button{border:0;background:transparent;color:#e8b08a;font:600 9px "IBM Plex Sans",sans-serif;cursor:pointer}.text-action{margin-top:8px;padding:4px 0}.unset-button{padding:4px 5px;white-space:nowrap}.approval-group{grid-column:1/-1}.approval-rule{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:8px;padding:9px;border:1px solid #30444d;border-radius:4px;background:#172933}.approval-rule label{display:grid;gap:4px;color:#bfcac6;font-size:9px}.approval-title{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;color:#e8e2d6;font-size:10px}.approval-apply{display:block;margin-top:6px}.runtime-status{display:grid;grid-template-columns:minmax(170px,.8fr) minmax(0,2fr);gap:10px;margin-top:12px;padding:9px 11px;border-left:2px solid #60786d;background:#14242d}.runtime-status h3,.review h3{margin:0;color:#e4ece5;font-size:10px;font-weight:700}.runtime-status p,.review-head p{margin:4px 0 0;color:#91a7aa;font-size:9px;line-height:1.4}.status-list{display:flex;flex-wrap:wrap;gap:5px}.status-list span{padding:4px 6px;border:1px solid #385249;border-radius:3px;color:#b3d8be;font-size:8px}.status-list b{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:500}.status-list .is-pending{border-color:#725844;color:#f0c293}.runtime-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:11px;color:#92a5a8;font-size:9px;line-height:1.45}.review{margin-top:12px;padding:11px;border:1px solid #765b4d;border-radius:5px;background:#242b2c}.review-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.diff-list{display:grid;gap:5px;margin-top:10px}.diff-row{display:grid;grid-template-columns:minmax(125px,1fr) minmax(80px,1fr) 14px minmax(80px,1fr) max-content;align-items:start;gap:7px;padding:6px;border-bottom:1px solid #3b4544;font-size:9px}.diff-row b{color:#e8b58f;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:8px;overflow-wrap:anywhere}.diff-row span{color:#bbc7c3;overflow-wrap:anywhere}.diff-row .arrow{color:#e8a77e;text-align:center}.diff-row em{color:#aacbb4;font-style:normal;font-size:8px}.impact-note{margin:7px 0 0;color:#f0c293;font-size:9px;line-height:1.4}.confirm-security{display:flex;align-items:flex-start;gap:7px;margin-top:10px;color:#ffd0bd;font-size:9px;line-height:1.4}.runtime-alert,.runtime-notice{margin:10px 0;padding:8px 10px;border:1px solid #8d5550;border-radius:4px;background:#392a2b;color:#ffc0b4;font-size:10px;line-height:1.45}.runtime-notice{border-color:#426b58;background:#1b3029;color:#b5ddc4}.runtime-loading{color:#b7c5c7;font-size:10px}.pending-count{color:#f0c293}@media(max-width:900px){.settings-grid{grid-template-columns:1fr}.approval-group{grid-column:auto}.runtime-status{grid-template-columns:1fr}.diff-row{grid-template-columns:minmax(110px,.8fr) minmax(65px,1fr) 12px minmax(65px,1fr)}.diff-row em{grid-column:2/-1}}@media(max-width:560px){.runtime-head{align-items:flex-start}.settings-group{padding:9px}.form-row{grid-template-columns:1fr;gap:3px}.form-row>label:first-child{padding-top:0}.approval-rule{grid-template-columns:repeat(2,minmax(0,1fr))}.diff-row{grid-template-columns:1fr 14px 1fr}.diff-row b,.diff-row em{grid-column:1/-1}.diff-row .arrow{grid-column:2;grid-row:2}.runtime-foot{align-items:flex-start;flex-direction:column}}
-  `]
+  styleUrl: './runtime-configuration.css',
 })
 export class RuntimeConfigurationComponent implements OnChanges {
   @Input() projectId = '';
@@ -307,7 +319,17 @@ export class RuntimeConfigurationComponent implements OnChanges {
   display(value: unknown): string { if (value === null || value === undefined) return 'Not set'; if (Array.isArray(value) || typeof value === 'object') return JSON.stringify(value); return String(value); }
   applyLabel(path: string): string { const setting = this.setting(path); return setting ? this.applyName(setting.apply_point) + (setting.pending ? ' · configured value is pending' : '') : 'Saved with project config'; }
   applyName(point: ApplyPoint): string { return ({ live: 'Live', next_run: 'Next run', listener_restart: 'Listener restart', process_restart: 'Process restart' })[point]; }
-  visibleStatus(): Setting[] { return (this.snapshot()?.settings ?? []).filter(setting => setting.pending || setting.apply_point === 'listener_restart').slice(0, 12); }
+  visibleStatus(): Setting[] {
+    const primary = new Set(['server.port', 'browser.headless', 'browser.diagnostics.console_errors', 'application_auth.mode', 'artifacts.directory']);
+    return (this.snapshot()?.settings ?? []).filter(setting => setting.pending || primary.has(setting.path));
+  }
+  comparisonValue(setting: Setting, side: 'effective' | 'configured'): string {
+    const value = setting[side];
+    if (value === null || value === undefined) return 'Not set';
+    if (typeof value === 'boolean') return value ? 'On' : 'Off';
+    if (typeof value === 'object') return Array.isArray(value) ? `${value.length} configured` : 'Configured';
+    return this.display(value);
+  }
   impacts(): string[] {
     const changes = this.payloadChanges(), messages: string[] = [];
     const values = Object.fromEntries(Object.entries(changes).map(([path, value]) => [path, value]));
@@ -321,7 +343,7 @@ export class RuntimeConfigurationComponent implements OnChanges {
     if (hasRestart) messages.push('Restart-only values remain pending; applying these settings does not restart UMB or recreate browser contexts.');
     return messages;
   }
-  showReview(): void { this.preview.set(true); this.confirmSecurityChanges.set(false); this.error.set(''); }
+  showReview(): void { this.preview.set(true); this.confirmSecurityChanges.set(false); this.error.set(''); requestAnimationFrame(() => document.getElementById('runtime-review-title')?.focus()); }
   async apply(): Promise<void> {
     const state = this.snapshot(); if (!state || (!this.hasChanges() && !this.hasCompatiblePending()) || !this.preview()) return;
     this.busy.set(true); this.error.set(''); this.notice.set('');

@@ -58,7 +58,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
         },
       }) });
     }
-    await writeFile(manifestPath, `version: 1\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth: { mode: none, token_env: UMB_TOKEN }\nmax_browser_contexts: 4\nprojects:\n  - ./alpha/umb.config.yaml\n  - ./beta/umb.config.yaml\n`);
+    await writeFile(manifestPath, `version: 1\nserver:\n  host: 127.0.0.1\n  port: ${port}\n  auth: { mode: token, token_env: STUDIO_UI_JIRA_TOKEN }\nmax_browser_contexts: 4\nprojects:\n  - ./alpha/umb.config.yaml\n  - ./beta/umb.config.yaml\n`);
     stop = await serve(projects[0]!.config, projects[0]!.store, {} as any, {
       projects, instanceManifestPath: manifestPath, instanceProjectPaths: ['./alpha/umb.config.yaml', './beta/umb.config.yaml'],
       studioRoot, studioOperatorCode: operatorCode,
@@ -71,6 +71,7 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByLabel('Operator code').fill(operatorCode);
     await page.getByRole('button', { name: 'Open Studio' }).click();
     await page.getByRole('button', { name: /Alpha/ }).click();
+    await page.getByRole('button', { name: 'Open project', exact: true }).click();
 
     await page.getByRole('link', { name: 'QA history', exact: true }).click();
     await page.getByRole('button', { name: /QA-42/ }).click();
@@ -81,8 +82,24 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert(await page.getByRole('list', { name: 'Playwright test files' }).evaluate(element => element.scrollWidth <= element.clientWidth + 1));
     await page.setViewportSize({ width: 1280, height: 800 });
 
+    const snapshots = process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    const coordinationShots = snapshots && process.env.UMB_STUDIO_SCREENSHOT_SCREEN === 'coordination' ? snapshots : undefined;
+    if (coordinationShots) await mkdir(coordinationShots, { recursive: true });
+    let finishInitialLeaseLoad!: () => void;
+    const waitForLoading = new Promise<void>(resolve => { finishInitialLeaseLoad = resolve; });
+    await page.route('**/studio/api/coordination/leases', async route => {
+      await waitForLoading;
+      await route.fulfill({status: 503, json: {message: 'Fixture refresh failure'}});
+    }, { times: 1 });
     await page.getByRole('link', { name: 'Coordination', exact: true }).click();
     const panel = page.getByRole('region', { name: 'Active leases' });
+    const refresh = panel.getByRole('button', { name: 'Refresh leases' });
+    try {
+      await panel.getByRole('status').filter({ hasText: 'Loading active leases' }).waitFor();
+      assert.equal(await refresh.isEnabled(), false);
+    } finally { finishInitialLeaseLoad(); }
+    await panel.getByRole('alert').getByText(/Refresh to try again/).waitFor();
+    await refresh.click();
     await panel.getByText('No active leases.', { exact: false }).waitFor();
     const connectAgent = async (clientName: string, projectId: string) => {
       const client = new Client({ name: clientName, version: '1.0.0' });
@@ -115,12 +132,25 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal((await endAsOperator({ ...exact, lease_id: betaLease.lease_id })).status, 409, 'operator cannot end a lease outside the selected project');
     await panel.getByRole('button', { name: 'Refresh leases' }).click();
     await panel.getByText('Fixture QA agent', { exact: true }).waitFor();
-    await page.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'lease details fit without horizontal scrolling on mobile');
-    await panel.getByRole('button', { name: 'End lease', exact: true }).click();
-    await page.getByRole('dialog', { name: 'End this lease?' }).waitFor();
+    await panel.getByText('Exclusive', {exact: true}).waitFor();
+    if (coordinationShots) {
+      await page.setViewportSize({ width: 1760, height: 1120 });
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(coordinationShots, 'coordination-desktop.png')});
+    }
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
+      assert(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+    }
+    const coordinationEnd = panel.getByRole('button', { name: 'End lease', exact: true });
+    await coordinationEnd.press('Enter');
+    const mobileDialog = page.getByRole('dialog', { name: 'End this lease?' });
+    await mobileDialog.waitFor();
+    await mobileDialog.getByText(/It must explicitly acquire a new lease/).waitFor();
+    if (coordinationShots) await page.screenshot({path: path.join(coordinationShots, 'coordination-mobile.png')});
     await page.keyboard.press('Escape');
-    assert.equal(await page.getByRole('dialog', { name: 'End this lease?' }).count(), 0);
+    assert.equal(await mobileDialog.count(), 0);
     await page.setViewportSize({ width: 1280, height: 800 });
     assert.equal(await panel.getByText('Private beta agent').count(), 0);
     const view = await page.evaluate(async () => (await fetch('/studio/api/coordination/leases')).json());
@@ -156,12 +186,16 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.locator('umb-coordination-configuration summary').filter({ hasText: 'Screen resource rules' }).click();
     await page.getByRole('button', { name: '+ Screen rule' }).click();
     await page.getByRole('button', { name: '+ Claim' }).click();
+    assert.equal(await page.getByRole('combobox', { name: 'Claim mode' }).inputValue(), 'exclusive');
     await page.getByRole('button', { name: 'Review impact' }).click();
+    const ruleReview = page.getByRole('region', { name: 'Review coordination changes' });
+    await ruleReview.getByText(/active sessions and leases are left untouched/).waitFor();
     await page.getByRole('button', { name: 'Save reviewed rules' }).click();
     await page.getByText('Coordination YAML was saved', { exact: false }).waitFor({ state: 'visible' });
     const coordination = await readFile(path.join(root, 'alpha/umb-coordination.yaml'), 'utf8');
     assert.match(coordination, /resource: invoice/);
     assert.match(coordination, /home:/);
+    assert.equal((await runTool(alpha, 'coordination_list')).data.active_leases[0].lease_id, replacement.data.lease_id, 'saving rules leaves the active lease untouched');
 
     await page.getByRole('link', { name: 'QA policy', exact: true }).click();
     await page.getByLabel('Jira', { exact: true }).check();
@@ -171,13 +205,33 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     await page.getByLabel('Repository project / owner').fill('team');
     await page.getByLabel('Repository', { exact: true }).fill('app');
     await page.getByLabel('Enable project QA').check();
-    await page.getByText(/Test environments/, { exact: false }).click();
     await page.getByRole('button', { name: '+ Test environment' }).click();
-    await page.getByLabel('ID', { exact: true }).fill('qa-staging');
+    const environmentId = page.getByLabel('ID', { exact: true });
+    const safeData = page.getByLabel('Safe test data confirmed', { exact: true });
+    const reviewQa = page.getByRole('button', { name: 'Review impact' });
+    const saveQa = page.getByRole('button', { name: 'Save reviewed QA settings' });
+    const confirmQa = page.getByLabel(/I reviewed the added\/changed external provider/);
+    const alphaConfigPath = path.join(root, 'alpha/umb.config.yaml');
+    const yamlBeforeQa = await readFile(alphaConfigPath, 'utf8');
+    await environmentId.fill('production');
     await page.getByLabel('Base URL', { exact: true }).fill('https://staging.example.test');
-    await page.getByRole('button', { name: 'Review impact' }).click();
-    await page.getByLabel(/I reviewed the added\/changed external provider/).check();
-    await page.getByRole('button', { name: 'Save reviewed QA settings' }).click();
+    assert.equal(await safeData.isChecked(), false);
+    assert.equal(await reviewQa.isEnabled(), false, 'every new environment needs explicit safe-data acknowledgment');
+    await safeData.check();
+    await reviewQa.click();
+    assert.equal(await saveQa.isEnabled(), false, 'scope changes require explicit confirmation');
+    await confirmQa.check();
+    const [rejectedProduction] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
+      saveQa.click(),
+    ]);
+    assert(!rejectedProduction.ok(), 'production is rejected by the actual Studio API');
+    assert.equal((await rejectedProduction.json()).error, "validation_failed");
+    assert.equal(await readFile(alphaConfigPath, 'utf8'), yamlBeforeQa);
+    await environmentId.fill('qa-staging');
+    await reviewQa.click();
+    await confirmQa.check();
+    await saveQa.click();
     await page.getByText('Reviewed QA settings saved', { exact: false }).waitFor({ state: 'visible' });
     const alphaConfig = parseConfigYaml(await readFile(path.join(root, 'alpha/umb.config.yaml'), 'utf8'));
     assert.equal(alphaConfig.qa?.enabled, true);
@@ -187,15 +241,35 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     assert.equal(JSON.stringify(qaResponse).includes('test-secret-never-returned'), false);
     assert.equal(JSON.stringify(qaResponse).includes('STUDIO_UI_JIRA_TOKEN'), true, 'the environment-variable name is an authored reference, not its resolved value');
 
-    await page.getByText('GitHub Projects board', { exact: true }).click();
+    const screenshots = !process.env.UMB_STUDIO_SCREENSHOT_SCREEN ? snapshots : undefined;
+    if (screenshots) {
+      await mkdir(screenshots, { recursive: true });
+      await page.setViewportSize({ width: 1760, height: 1120 });
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({ path: path.join(screenshots, 'qa-policy-desktop.png') });
+    }
+    const githubSource = page.getByRole('button', { name: /GitHub Projects.*Use one project board/ });
+    await githubSource.press('Enter');
+    await page.getByRole('button', { name: /GitHub Projects.*Use one project board/, pressed: true }).waitFor();
+    assert.equal(await page.getByLabel('Use a GitHub Projects board').isChecked(), false, 'opening its settings does not enable it');
     await page.getByLabel('Use a GitHub Projects board').check();
     await page.getByLabel('Board owner', { exact: true }).fill('acme');
     await page.getByRole('combobox', { name: /Owner type/ }).selectOption('user');
     await page.locator('umb-qa-configuration').getByRole('spinbutton', { name: /Board number/ }).fill('7');
-    await page.getByLabel('Allowed repositories').fill('acme/app');
+    await page.getByLabel('Allowed repositories').fill('wrong-format');
     await page.getByLabel(/Evidence publishing credential variable/).fill('STUDIO_UI_GITHUB_WRITE_TOKEN');
     await page.getByRole('button', { name: 'Review impact' }).click();
     await page.getByLabel(/I reviewed the added\/changed external provider/).check();
+    const [invalidBoard] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
+      saveQa.click(),
+    ]);
+    assert(!invalidBoard.ok(), 'invalid repository allowlist cannot be saved');
+    assert.equal(parseConfigYaml(await readFile(alphaConfigPath, 'utf8')).qa?.github_projects, undefined);
+    await page.getByLabel('Allowed repositories').fill('acme/app');
+    await page.getByLabel('Allowed repositories').press('Tab');
+    await reviewQa.click();
+    await confirmQa.check();
     const [savedBoard] = await Promise.all([
       page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST'),
       page.getByRole('button', { name: 'Save reviewed QA settings' }).click(),
@@ -205,16 +279,86 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     const boardConfig = parseConfigYaml(await readFile(path.join(root, 'alpha/umb.config.yaml'), 'utf8'));
     assert.deepEqual(boardConfig.qa?.github_projects, { owner: 'acme', owner_type: 'user', number: 7, repositories: ['acme/app'], report_credential_env: 'STUDIO_UI_GITHUB_WRITE_TOKEN' });
 
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
+    }
+    if (screenshots) {
+      await page.locator('#qa-issue-source').scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(screenshots, 'qa-policy-mobile.png') });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByRole('link', { name: 'Shared instance', exact: true }).click();
-    const betaCheckbox = page.locator('.instance-panel .project input').nth(1);
+    const instance = page.getByRole('region', { name: 'Shared instance manifest settings' });
+    const loadedProjects = instance.locator('.project input');
+    await loadedProjects.nth(1).waitFor();
+    assert.equal(await loadedProjects.count(), 2);
+    const alphaCheckbox = loadedProjects.nth(0), betaCheckbox = loadedProjects.nth(1);
+    const instanceReview = instance.getByRole('button', { name: 'Review shared impact' });
+    const saveInstance = instance.getByRole('button', { name: 'Save reviewed manifest' });
+    const originalManifest = await readFile(manifestPath, 'utf8');
+    const instanceView = async () => page.evaluate(async () => (await fetch('/studio/api/instance-config')).json());
+    const beforeInstance = await instanceView();
+    const metrics = instance.getByRole('complementary', {name: 'Running instance status'});
+    assert(beforeInstance.active_sessions >= 2);
+    const sessionCount = metrics.locator('dt').filter({hasText: 'Active sessions'}).locator('..').locator('dd').first();
+    assert.equal(await sessionCount.textContent(), String(beforeInstance.active_sessions), 'opening Shared Instance loads current counts');
+    assert.equal(await instance.getByLabel('Token environment-variable name').inputValue(), 'STUDIO_UI_JIRA_TOKEN');
+    assert.equal((await instance.innerHTML()).includes('test-secret-never-returned'), false);
+    assert.equal(JSON.stringify(beforeInstance).includes('test-secret-never-returned'), false);
+    const bind = instance.getByLabel('Loopback bind address');
+    await bind.fill('0.0.0.0');
+    await instanceReview.click();
+    const [nonLoopback] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/studio/api/instance-config/apply')),
+      saveInstance.click(),
+    ]);
+    assert(!nonLoopback.ok(), 'the API rejects non-loopback listener settings');
+    assert.equal(await readFile(manifestPath, 'utf8'), originalManifest);
+    await bind.fill('127.0.0.1');
+    await alphaCheckbox.uncheck();
     await betaCheckbox.uncheck();
-    await page.getByRole('button', { name: 'Review shared impact' }).click();
-    await page.getByLabel(/I reviewed the project access changes/).check();
-    await page.getByRole('button', { name: 'Save reviewed manifest' }).click();
+    await instance.getByText('Keep at least one loaded project in the manifest.').waitFor();
+    assert.equal(await instanceReview.isEnabled(), false, 'the manifest must retain a loaded project');
+    await alphaCheckbox.check();
+    await instance.getByLabel('MCP authentication').selectOption('none');
+    const savedPort = port === 7318 ? 7319 : 7318;
+    await instance.getByLabel('Listener port').fill(String(savedPort));
+    await instanceReview.click();
+    await instance.getByRole('region', {name: 'Review restart-only changes'}).waitFor();
+    const authConfirm = instance.getByLabel(/I intend to save this manifest/);
+    const scopeConfirm = instance.getByLabel(/I reviewed the project access changes/);
+    assert.equal(await saveInstance.isEnabled(), false);
+    await scopeConfirm.check();
+    assert.equal(await saveInstance.isEnabled(), false, 'scope confirmation does not substitute for authentication confirmation');
+    await authConfirm.check();
+    const instanceShots = process.env.UMB_STUDIO_SCREENSHOT_SCREEN === 'instance' ? snapshots : undefined;
+    if (instanceShots) {
+      await mkdir(instanceShots, {recursive: true});
+      await page.setViewportSize({width: 1760, height: 1120});
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(instanceShots, 'shared-instance-desktop.png')});
+    }
+    for (const width of [900, 390]) {
+      await page.setViewportSize({width, height: 844});
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), `No horizontal page overflow at ${width}px`);
+    }
+    await saveInstance.click();
     await page.getByText('Shared settings were saved', { exact: false }).waitFor({ state: 'visible' });
-    const manifest = (await readFile(manifestPath, 'utf8'));
+    if (instanceShots) {
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.screenshot({path: path.join(instanceShots, 'shared-instance-mobile.png')});
+    }
+    const manifest = await readFile(manifestPath, 'utf8');
     assert.match(manifest, /- \.\/alpha\/umb\.config\.yaml/);
     assert.doesNotMatch(manifest, /- \.\/beta\/umb\.config\.yaml/);
+    const afterInstance = await instanceView();
+    assert.deepEqual(afterInstance.listener_effective, beforeInstance.listener_effective);
+    assert.equal(afterInstance.manifest.server.port, savedPort);
+    assert.equal(afterInstance.active_sessions, beforeInstance.active_sessions);
+    assert.equal(afterInstance.active_browser_contexts, beforeInstance.active_browser_contexts);
+    assert.equal((await runTool(alpha, 'coordination_list')).data.active_leases[0].lease_id, replacement.data.lease_id);
+    assert.equal((await runTool(beta, 'coordination_list')).data.active_leases[0].lease_id, betaLease.lease_id, 'the excluded project stays active until restart');
     assert.equal(await page.evaluate(async () => (await fetch('/studio/api/session', { credentials: 'same-origin' })).status), 200, 'the current local Studio listener remains active; manifest edits do not reset sessions');
     assert.deepEqual(externalRequests, [], 'the forms only used local Studio APIs; no provider/model endpoint was contacted');
     await page.close();
