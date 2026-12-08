@@ -362,7 +362,7 @@ const pageGroups = [
       @if (validation()?.diagnostics?.length) { <section class="validation-panel" aria-live="polite"><h2>Needs attention <span>{{validation()!.diagnostics.length}}</span></h2><ul>@for (item of validation()!.diagnostics; track item.path + item.code) { <li><code>{{item.path}}</code><span>{{item.message}}</span></li> }</ul></section> }
       @if (snapshot(); as state) { <details class="project-checks"><summary>Project validation <span>{{state.validation.valid ? 'Valid' : 'Needs attention'}}</span></summary><umb-draft-validation-summary [loading]="busy()" [error]="''" [validation]="state.validation" [sourceRevision]="state.source_revision" [draftRevision]="state.draft_revision" [configApply]="state.config_apply" [knowledgeApply]="state.knowledge_apply" [stale]="state.stale"></umb-draft-validation-summary></details> }
       </section>
-      <section class="studio-page feature-page" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
+      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
         <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
       </section>
       <section class="studio-page feature-page" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
