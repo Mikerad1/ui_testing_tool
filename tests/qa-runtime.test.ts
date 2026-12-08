@@ -50,7 +50,7 @@ function projectConfig(): Config {
   } as Config;
 }
 
-function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; workItemKeys?: string[]; github?: boolean } = {}) {
+function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string } = {}) {
   const calls: string[] = [];
   const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', sourceRefName: 'refs/heads/feature/DEMO-1-checkout', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }], mergeRevision: revisions.squash });
   const unmergedPullRequest = pullRequestFixture({ id: 102, title: 'DEMO-1: pending checkout', description: 'Exact linked change for DEMO-1', status: 'active', sourceRefName: 'refs/heads/feature/DEMO-1-pending', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }] });
@@ -71,7 +71,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
       return json({
         id: String(Number(key.slice(5)) + 1000), key, fields: {
           summary: 'Checkout confirmation is traceable',
-          description: options.workItemKeys ? `Acceptance Criteria:\n- A valid checkout shows confirmation for ${key}.` : 'Acceptance Criteria:\n- A valid checkout shows confirmation.\n- An invalid checkout shows an error.',
+          description: options.jiraDescription ?? (options.workItemKeys ? `Acceptance Criteria:\n- A valid checkout shows confirmation for ${key}.` : 'Acceptance Criteria:\n- A valid checkout shows confirmation.\n- An invalid checkout shows an error.'),
           customfield_10000: null,
           issuetype: { name: 'Story' }, status: { name: 'Done' },
           created: '2026-12-01T10:00:00.000Z', updated: '2026-12-02T10:00:00.000Z', resolutiondate: null,
@@ -164,7 +164,7 @@ function decisionFor(input: { project: QaProjectIdentity; run_id: string; revisi
   };
 }
 
-async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; github?: boolean } = {}) {
+async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
   const store = new Store(':memory:', 'qa-runtime', 'staging');
   const config = projectConfig();
@@ -179,7 +179,7 @@ async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullR
     config.qa!.sources!.project_repository_mappings = [{ project_id: 'DEMO', repositories: [{ provider: 'github', project_id: 'acme', repository: 'shop' }] }];
   }
   const scheduler = new ManualScheduler();
-  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, github: overrides.github });
+  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, github: overrides.github, jiraDescription: overrides.jiraDescription });
   let generationCalls = 0;
   const generation = {
     async generate(input: { project: QaProjectIdentity; request: any; context: any; context_batches?: any[]; prior_scenarios: Scenario[]; feedback: Array<{ scenario_id: string }> }) {
@@ -247,6 +247,27 @@ test('MCP start validates the Azure DevOps work item before persistence and bind
     assert.equal(repeated.run_id, started.run_id);
     assert.equal(repeated.created, false);
     await assert.rejects(f.runtime.workflowPort.start({ ...request, azure_devops_work_item_id: 54321 }, context), /different Jira selection or Azure DevOps work item/i);
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('MCP Jira work-item start reaches review with compound identifiers in the acceptance criteria', async () => {
+  const identifiers = Array.from({ length: 20 }, (_, i) => `inv-${i}`).join(' ');
+  const f = await fixture({ jiraDescription: `Acceptance Criteria:\n- Checkout displays ${identifiers}.` });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const context = { session_id: 'qa-runtime-search', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    const started = await f.runtime.workflowPort.start({
+      contract_version: 1, project, issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'mcp-compound-query',
+    }, context);
+    await f.scheduler.runAll();
+    const status = f.runtime.status({ run_id: started.run_id, environment_id: 'staging' });
+    assert.equal(status.lifecycle.status, 'awaiting_review', JSON.stringify(status));
+    const result = f.runtime.result({ run_id: started.run_id, environment_id: 'staging', page_size: 10 });
+    assert.equal(result.coverage.total_requirements, 1);
+    assert.equal(result.scenarios.length, 1);
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });

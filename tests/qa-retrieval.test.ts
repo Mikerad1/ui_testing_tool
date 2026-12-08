@@ -150,6 +150,28 @@ test('adapter rejects foreign project/environment data and malformed requests', 
   if (foreignRecord.ok) assert.equal(foreignRecord.value.records.length, 0);
 });
 
+test('real Store retrieval bounds normalized queries and skips tokenless input', async () => {
+  const f = await fixture();
+  try {
+    for (const text of [
+      Array.from({ length: 20 }, (_, i) => `inv_${i}-line`).join(' '),
+      '界'.repeat(180),
+      'ﷺ'.repeat(20),
+      '___ ---',
+    ]) {
+      const input = { ...requirement, description: text, acceptance_criteria: [text] };
+      const result = await new LocalUmbKnowledgeRetrievalAdapter(f.store).retrieve({
+        project, requirements: [input], source_refs: requirement.source_refs,
+      });
+      assert(result.ok, JSON.stringify(result));
+      assert.deepEqual(result.value.requirements, [input], 'search truncation does not truncate the source');
+      assert(result.value.evidence.length > 0, 'the valid checkout query still retrieves memory');
+    }
+  } finally {
+    await f.close();
+  }
+});
+
 test('reader failures become bounded retrieval failures', async () => {
   const reader: LocalUmbKnowledgeReader = {
     projectId: project.project_id,
