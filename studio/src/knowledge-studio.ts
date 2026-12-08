@@ -7,12 +7,13 @@ import {findKnowledgeReferences,mergeDraftChanges,newKnowledgeDocument,readKnowl
 
 type Kind='application'|'role'|'screen'|'navigation_rules';
 @Component({selector:'umb-knowledge-studio',standalone:true,imports:[CommonModule,Button],changeDetection:ChangeDetectionStrategy.OnPush,
+styleUrl: "./knowledge-studio.css",
 template: `
 <section class="knowledge" aria-label="Project knowledge editor">
   <header><div><h2>Project knowledge</h2><p>Edit application, roles, screens, locators and navigation rules. Changes stay in draft until published.</p></div>
-    <span>{{busy() ? 'Saving…' : dirty() ? 'Unsaved changes' : snapshot?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
+    <span class="editor-state" role="status">{{busy() ? 'Saving…' : dirty() ? 'Unsaved changes' : snapshot?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
     <button uiButton type="button" (click)="reload()" [disabled]="busy() || disabled">Reload</button>
-    <button uiButton type="button" (click)="save()" [disabled]="busy() || !dirty() || disabled">Save draft</button>
+    <button uiButton class="primary" type="button" (click)="save()" [disabled]="busy() || !dirty() || disabled">Save draft</button>
   </header>
   @if(disabled){<p class="notice" role="status">Save the current flow to draft before editing project knowledge. This protects both sets of changes.</p>}
   @if(error()){<p class="error" role="alert">{{error()}}</p>}
@@ -27,15 +28,16 @@ template: `
   }
   <fieldset class="grid" [disabled]="disabled">
     <aside aria-label="Knowledge records">
-      <div class="rail-title">PROJECT RECORDS <button type="button" (click)="beginCreate()" aria-label="Add record">+</button></div>
+      <div class="rail-title">PROJECT RECORDS <button uiButton type="button" (click)="beginCreate()" aria-label="Add record">+</button></div>
       @for(kind of kinds;track kind){<section><h3>{{kindLabel(kind)}}</h3>
-        @for(item of recordsOf(kind);track item.path){<button type="button" class="record" [class.active]="item.path===selectedPath()" (click)="select(item.path)">{{item.doc.name || item.doc.id}} <small>{{item.doc.id}}</small>@if(item.isDraft){<i aria-label="Draft"></i>}</button>}
+        @for(item of recordsOf(kind);track item.path){<button uiButton type="button" class="record" [class.active]="item.path===selectedPath()" [attr.aria-pressed]="item.path===selectedPath()" (click)="select(item.path)"><b>{{item.doc.name || item.doc.id}}</b> <small>{{item.doc.id}}</small>@if(item.isDraft){<span class="record-state">Draft</span>}</button>}
       </section>}
+      <p class="record-types">Record types: Application, Role, Screen, Navigation rules</p>
     </aside>
     @if(selected(); as row){
-      <main aria-label="Knowledge record form">
-        <div class="record-heading"><div><h3>{{row.doc.name || row.doc.id}}</h3><small>{{kindLabel(row.doc.kind)}} · {{row.path}}</small></div><button type="button" class="delete" (click)="requestDelete()">Delete</button></div>
-        <div class="form">
+      <section class="record-editor" aria-label="Knowledge record form">
+        <div class="record-heading"><div><h3>{{row.doc.name || row.doc.id}}</h3><div class="record-metadata"><span>{{kindLabel(row.doc.kind)}}</span>@if(row.isDraft){<span class="record-state">{{dirty() ? 'Draft · unsaved' : snapshot?.validation?.valid ? 'Draft · valid' : 'Draft'}}</span>}<small>{{row.path}}</small></div></div><button uiButton type="button" class="delete" (click)="requestDelete()">Delete</button></div>
+        <div class="form" [class.screen-form]="row.doc.kind==='screen'">
           <label>Record ID<input [value]="row.doc.id" (input)="setField('id',value($event))"></label>
           <label>Name<input [value]="row.doc.name || ''" (input)="setField('name',value($event))"></label>
           @if(row.doc.kind==='application'){
@@ -52,19 +54,17 @@ template: `
           @if(row.doc.kind==='screen'){
             <label>Route<input [value]="row.doc.route || ''" (input)="setField('route',value($event))"></label>
             <label>Landmarks (locator JSON)<textarea rows="5" [value]="json(row.doc.landmarks)" (input)="setJson('landmarks',value($event))"></textarea></label>
-            <section class="wide form-section"><h4>Elements and locators</h4>
-              @for(element of row.doc.elements ?? [];track $index){<details><summary>{{element.description || element.id}} · {{element.id}}</summary><div class="form">
+            <section class="wide form-section element-panel"><div class="panel-heading"><h4>Elements and locators</h4><button uiButton type="button" class="add" (click)="addElement()">+ Add element</button></div>
+              @for(element of row.doc.elements ?? [];track $index){<details class="element-row"><summary>{{element.description || element.id}} · {{element.id}} <code class="locator-preview">{{compactLocator(element.locator)}}</code></summary><div class="form">
                 <label>Element ID<input [value]="element.id" (input)="setElementId(element.id,value($event))"></label>
                 <label>Description<input [value]="element.description || ''" (input)="setNested('elements',$index,'description',value($event))"></label>
                 <label class="wide">Primary locator<textarea rows="3" [value]="json(element.locator)" (input)="setNestedJson('elements',$index,'locator',value($event))"></textarea><small>Choose by role, label, placeholder, test ID, text or CSS in the JSON object.</small></label>
                 <label class="wide">Fallback locators<textarea rows="3" [value]="json(element.fallback_locators)" (input)="setNestedJson('elements',$index,'fallback_locators',value($event))"></textarea></label>
                 <button type="button" class="delete" (click)="requestDeleteElement(element.id)">Remove element</button>
-              </div></details>}
-              <button type="button" class="add" (click)="addElement()">+ Add element</button>
+              </div></details>} @empty {<p class="empty-note">No elements yet. Add an element to define its locators.</p>}
             </section>
-            <section class="wide form-section"><h4>Actions</h4>
+            <section class="wide form-section action-panel"><div class="panel-heading"><h4>Actions</h4><button uiButton type="button" class="add" (click)="addAction()">+ Add action</button></div>
               @for(action of row.doc.actions ?? [];track $index){<div class="route"><label>Action ID<input [value]="action.id" (input)="setNested('actions',$index,'id',value($event))"></label><label>Element<select [value]="action.element" (change)="setNested('actions',$index,'element',value($event))"><option value="">Choose element</option>@for(element of row.doc.elements ?? [];track element.id){<option [value]="element.id" [selected]="element.id===action.element">{{element.description || element.id}}</option>}</select></label><label>Navigates to<select [value]="action.effect?.navigates_to || ''" (change)="setActionTarget($index,value($event))"><option value="">No navigation</option>@for(screen of screens();track screen.doc.id){<option [value]="screen.doc.id" [selected]="screen.doc.id===action.effect?.navigates_to">{{screen.doc.name}} · {{screen.doc.id}}</option>}</select></label><button type="button" class="delete" (click)="remove('actions',$index)">Remove</button></div>}
-              <button type="button" class="add" (click)="addAction()">+ Add action</button>
             </section>
           }
           @if(row.doc.kind==='navigation_rules'){
@@ -90,12 +90,11 @@ template: `
         @if(idImpact().length){<section class="impact"><b>Rename impact · {{idImpact().length}} references</b><p>Saving updates the typed references below in this same draft.</p><ul>@for(ref of idImpact();track ref.path+ref.field){<li><code>{{ref.path}}</code> · {{ref.field}}</li>}</ul></section>}
         @if(deletePreview()!==null){<section class="impact warning"><b>Delete impact · {{deletePreview()!.length}} references</b><p>Removing {{pendingDelete?.label}}. Remaining references stay visible; the server validator blocks publication if any remain.</p><ul>@for(ref of deletePreview()!;track ref.path+ref.field){<li><code>{{ref.path}}</code> · {{ref.field}}</li>}</ul><button type="button" class="delete" (click)="confirmDelete()">Confirm delete</button><button type="button" class="quiet" (click)="deletePreview.set(null);pendingDelete=null">Cancel</button></section>}
         @if(rawError()){<p class="error" role="alert">Fix malformed JSON before saving.</p>}
-        <footer><span>Draft files are separate from active agent knowledge.</span><button uiButton type="button" (click)="save()" [disabled]="busy() || !dirty()">Save draft</button></footer>
-      </main>
-    }@else{<main class="empty"><h3>No knowledge records yet</h3><p>Add an application, role, screen or navigation-rules record.</p><button type="button" class="add" (click)="beginCreate()">Add record</button></main>}
+        <footer><span>Draft files are separate from active agent knowledge. Stable ID changes update references in the same draft.</span><button uiButton class="primary" type="button" (click)="save()" [disabled]="busy() || !dirty()">Save draft</button></footer>
+      </section>
+    }@else{<section class="empty"><h3>No knowledge records yet</h3><p>Add an application, role, screen or navigation-rules record.</p><button type="button" class="add" (click)="beginCreate()">Add record</button></section>}
   </fieldset>
-</section>`,
-styles:[".knowledge{display:grid;gap:12px;color:#edf3f5}.knowledge *{box-sizing:border-box}.knowledge fieldset{min-width:0;margin:0;padding:0;border:0}.knowledge fieldset[disabled]{opacity:.6}.knowledge button,.knowledge input,.knowledge select,.knowledge textarea{font:inherit}.knowledge button:focus-visible,.knowledge input:focus-visible,.knowledge select:focus-visible,.knowledge textarea:focus-visible,.knowledge summary:focus-visible{outline:2px solid #f2b185;outline-offset:2px}.knowledge header{display:flex;align-items:center;gap:8px;padding:4px 0 12px;border-bottom:1px solid #2a3c48}.knowledge header div{margin-right:auto}.knowledge h2{margin:0;font-size:19px}.knowledge header p{margin:4px 0 0;color:#b7c4c6;font-size:11px}.knowledge header span{color:#adbdc0;font-size:10px}.knowledge button{min-height:29px;padding:0 9px;border:1px solid #465b63;border-radius:4px;background:#1b3039;color:#e8ad82;font-size:11px;cursor:pointer}.knowledge button:disabled{opacity:.5}.knowledge .grid{display:grid;grid-template-columns:210px minmax(0,1fr);min-height:580px;border:1px solid #2d414b;border-radius:7px;overflow:hidden;background:#12212b}.knowledge aside{padding:10px 8px;background:#111f29;border-right:1px solid #2c3e48;overflow:auto}.knowledge .rail-title{display:flex;justify-content:space-between;align-items:center;padding:4px 6px 9px;color:#91a4aa;font-size:10px;letter-spacing:.1em}.knowledge h3{margin:9px 5px;color:#dbe2dd;font-size:12px}.knowledge .record{display:grid;grid-template-columns:1fr auto;width:100%;min-height:33px;margin:2px 0;text-align:left;border-color:transparent;background:transparent;color:#c8d3d3;font-size:10px}.knowledge .record small{grid-column:1;color:#95aaae;font-size:9px}.knowledge .record i{grid-column:2;grid-row:1/3;align-self:center;width:6px;height:6px;border-radius:50%;background:#e9a376}.knowledge .record.active{border-color:#435960;background:#1b303a;color:#f2f1e9}.knowledge main{min-width:0;padding:14px;overflow:auto}.knowledge .record-heading{display:flex;justify-content:space-between;align-items:start;padding-bottom:11px;border-bottom:1px solid #2d414b}.knowledge .record-heading h3{margin:0;font-size:15px}.knowledge .record-heading small{color:#9fb1b5;font-size:9px}.knowledge .form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;padding-top:13px}.knowledge label{display:grid;gap:5px;min-width:0;color:#c4d0d0;font-size:10px}.knowledge input,.knowledge select,.knowledge textarea{width:100%;min-height:30px;padding:6px 8px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:11px}.knowledge textarea{resize:vertical;font-family:ui-monospace,monospace}.knowledge small{color:#9bafb2;font-size:9px}.knowledge .wide{grid-column:1/-1}.knowledge section.wide{margin-top:10px;padding-top:8px;border-top:1px solid #2e424b}.knowledge section.wide h4{margin:0 0 8px;font-size:10px}.knowledge .route{display:grid;grid-template-columns:minmax(100px,1fr) minmax(130px,1fr) auto;align-items:end;gap:8px;margin:7px 0}.knowledge .route button{height:29px}.knowledge details{margin:5px 0;padding:7px 0;border-top:1px solid #2b3e47}.knowledge summary{cursor:pointer;color:#d5e0dc;font-size:10px}.knowledge .add{margin-top:7px}.knowledge .delete{border-color:#795750;background:#30292c;color:#ffc0b4}.knowledge footer{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:16px;padding-top:10px;border-top:1px solid #2d414b;color:#aebdc0;font-size:9px}.knowledge .impact{margin-top:14px;padding:10px;border:1px solid #415c54;border-radius:5px;background:#1b302d;color:#d2e6dd;font-size:10px}.knowledge .impact p{color:#bbcecb}.knowledge .impact ul{display:grid;gap:4px;padding-left:18px}.knowledge .impact code{color:#edb58f}.knowledge .warning{border-color:#795750;background:#31292b}.knowledge .error{color:#ffc0b4}.knowledge .notice{color:#cde4d8}.knowledge .empty{padding:28px}.knowledge .empty p{color:#b7c4c6;font-size:11px}@media(max-width:760px){.knowledge .grid{grid-template-columns:1fr}.knowledge aside{max-height:190px;border-right:0;border-bottom:1px solid #2c3e48}.knowledge .form{grid-template-columns:1fr}.knowledge .route{grid-template-columns:1fr}.knowledge header{align-items:flex-start;flex-wrap:wrap}.knowledge footer{align-items:flex-start;flex-direction:column}}"]
+</section>`
 })
 export class KnowledgeStudioComponent {
   @Input() projectId=''; @Input() snapshot:StudioDraftSnapshot|null=null; @Input() disabled=false; @Output() updated=new EventEmitter<StudioDraftSnapshot>();
@@ -104,6 +103,10 @@ export class KnowledgeStudioComponent {
   readonly selectedPath=signal('');readonly dirty=signal(false);readonly busy=signal(false);readonly error=signal('');readonly notice=signal('');readonly rawError=signal('');readonly deletePreview=signal<ReturnType<typeof findKnowledgeReferences>|null>(null);
   private overrides=new Map<string,string|null>();private created=new Map<string,any>();private lastImpact:ReturnType<typeof findKnowledgeReferences>=[];pendingDelete:{type:'record'|'element';path:string;id?:string;owner?:string;label:string}|null=null;
   constructor(private api:StudioDraftApi){}
+  compactLocator(locator:unknown):string {
+    if(!locator)return 'No primary locator';
+    return JSON.stringify(locator);
+  }
   records():KnowledgeRecord[]{const files=(this.snapshot?.files??[]).flatMap(file=>{const content=this.overrides.has(file.path)?this.overrides.get(file.path):file.content;return content===null?[]:[{...file,content:content??file.content}];});const base=readKnowledgeRecords(files);for(const [path,doc] of this.created)if(!base.some(x=>x.path===path)&&this.overrides.get(path)!==null)base.push({path,doc,isDraft:true});return base.sort((a,b)=>a.doc.kind.localeCompare(b.doc.kind)||String(a.doc.name??a.doc.id).localeCompare(String(b.doc.name??b.doc.id)));}
   recordsOf(kind:Kind):KnowledgeRecord[]{return this.records().filter(x=>x.doc.kind===kind);}
   selected():KnowledgeRecord|undefined{return this.records().find(x=>x.path===this.selectedPath());}
