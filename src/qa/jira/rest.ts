@@ -415,7 +415,7 @@ export class JiraRestAdapter implements JiraPort {
     return this.parseIssue(data, issueKey, fieldIds);
   }
 
-  async getCommentsResource(issueKey: string, options: { cursor?: string; page_size?: number } = {}): Promise<JiraCommentPage> {
+  async getCommentsResource(issueKey: string, options: { cursor?: string; page_size?: number; newest_first?: boolean } = {}): Promise<JiraCommentPage> {
     issueKeyForRead(issueKey);
     const startAt = decodeCursor(options.cursor);
     const pageSize = options.page_size ?? defaultCommentPageSize;
@@ -423,6 +423,7 @@ export class JiraRestAdapter implements JiraPort {
     const data = await this.getJson(apiUrl(this.endpoint, `issue/${encodeURIComponent(issueKey)}/comment`, {
       startAt: String(startAt),
       maxResults: String(pageSize),
+      ...(options.newest_first ? { orderBy: '-created' } : {}),
     }));
     if (!isRecord(data) || !Number.isSafeInteger(data.startAt) || data.startAt !== startAt || !Number.isSafeInteger(data.total) || (data.total as number) < 0 || !Array.isArray(data.comments)) {
       throw new JiraReadError('invalid_response', 'Jira returned incomplete comment pagination metadata.');

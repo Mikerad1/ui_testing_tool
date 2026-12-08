@@ -416,6 +416,12 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const request=McpQaStartRequestSchema.parse({contract_version:1,project:identity,...(a.issue_keys===undefined?{issue_key:a.issue_key}:{issue_keys:selection}),...(a.azure_devops_work_item_id===undefined?{}:{azure_devops_work_item_id:a.azure_devops_work_item_id}),...(a.request_id?{request_id:a.request_id}:{})});
           return qaResponse(McpQaStartResponseSchema,await port.start(request,qaContext(project)),project);
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_refresh_context','Re-read ticket requirements, comments and linked evidence on the same blocked or context-ready QA run before scenarios have been validated. Poll qa_status, then read the new context revision with fresh consent. Does not execute or publish anything.',z.object({run_id:z.string().min(1).max(128),request_id:z.string().min(1).max(256)}).strict(),async a=>{
+          const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project);
+          if(!port.refreshContext)throw new QaMcpError('invalid_state','This QA provider does not support refreshing context.');
+          const request=McpQaStatusRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id});
+          return qaResponse(McpQaStatusResponseSchema,await port.refreshContext({...request,request_id:a.request_id},qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_status','Read the current QA stage, lifecycle, counts and blockers without advancing or restarting the run.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaStatusRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id});
           return qaResponse(McpQaStatusResponseSchema,await port.status(request,qaContext(project)),project,a.run_id);

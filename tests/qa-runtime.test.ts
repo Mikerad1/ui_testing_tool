@@ -50,8 +50,9 @@ function projectConfig(): Config {
   } as Config;
 }
 
-function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string } = {}) {
+function fakeFetch(options: { noMergedPullRequest?: boolean | (() => boolean); unmergedPullRequest?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string; jiraComments?: boolean } = {}) {
   const calls: string[] = [];
+  const noMerged = () => typeof options.noMergedPullRequest === 'function' ? options.noMergedPullRequest() : options.noMergedPullRequest;
   const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', sourceRefName: 'refs/heads/feature/DEMO-1-checkout', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }], mergeRevision: revisions.squash });
   const unmergedPullRequest = pullRequestFixture({ id: 102, title: 'DEMO-1: pending checkout', description: 'Exact linked change for DEMO-1', status: 'active', sourceRefName: 'refs/heads/feature/DEMO-1-pending', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }] });
   const fetcher: typeof fetch = async (input, init) => {
@@ -67,6 +68,20 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
       return json({ message: 'not found' }, 404);
     }
     if (url.hostname === 'jira.example.test') {
+      const commentKey = url.pathname.match(/\/issue\/(DEMO-[0-9]+)\/comment$/)?.[1];
+      if (commentKey) {
+        assert.equal(url.searchParams.get('orderBy'), '-created');
+        assert.equal(url.searchParams.get('maxResults'), '5');
+        if (options.jiraComments && commentKey === 'DEMO-2') return json({ message: 'provider credentials' }, 403);
+        const comments = options.jiraComments ? [
+          { id: '7', body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [
+            { type: 'text', text: `Discussion for ${commentKey}: refund copy differs on mobile. Password=fixture-secret` },
+          ] }] } },
+          { id: '8', body: `QA-REPORT:${'a'.repeat(64)} Historical report` },
+          { id: '9', body: 'note '.repeat(400) },
+        ] : [];
+        return json({ startAt: 0, total: comments.length, comments });
+      }
       const key = url.pathname.match(/\/issue\/(DEMO-[0-9]+)$/)?.[1] ?? 'DEMO-1';
       return json({
         id: String(Number(key.slice(5)) + 1000), key, fields: {
@@ -87,7 +102,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
         return json({
           id: Number(apiRoute[2]),
           fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': options.workItemKeys?.join(', ') ?? 'Implementation for DEMO-1.' },
-          relations: options.noMergedPullRequest ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid%2Frepo-guid%2F${options.unmergedPullRequest ? '102' : '101'}` }],
+          relations: noMerged() ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid%2Frepo-guid%2F${options.unmergedPullRequest ? '102' : '101'}` }],
         });
       }
       if (apiRoute[0] === 'git' && apiRoute[1] === 'repositories' && apiRoute[2] === 'repo-guid' && apiRoute[3] === 'pullRequests' && ['101', '102'].includes(apiRoute[4] ?? '')) {
@@ -99,7 +114,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean; unmergedPullRequest
         });
       }
       const route = segments.slice(apiIndex + 4);
-      if (route[0] === 'pullrequests' && route.length === 1) return json({ value: options.noMergedPullRequest ? [] : [pullRequest] });
+      if (route[0] === 'pullrequests' && route.length === 1) return json({ value: noMerged() ? [] : [pullRequest] });
       if (route[0] === 'pullrequests' && route[1] && route[2] === 'iterations' && route.length === 3) {
         return json({ value: [{ id: 3, commonRefCommit: { commitId: revisions.base }, sourceRefCommit: { commitId: revisions.source }, targetRefCommit: { commitId: revisions.base } }] });
       }
@@ -164,7 +179,7 @@ function decisionFor(input: { project: QaProjectIdentity; run_id: string; revisi
   };
 }
 
-async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string } = {}) {
+async function fixture(overrides: { noMergedPullRequest?: boolean | (() => boolean); unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string; jiraComments?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
   const store = new Store(':memory:', 'qa-runtime', 'staging');
   const config = projectConfig();
@@ -179,7 +194,7 @@ async function fixture(overrides: { noMergedPullRequest?: boolean; unmergedPullR
     config.qa!.sources!.project_repository_mappings = [{ project_id: 'DEMO', repositories: [{ provider: 'github', project_id: 'acme', repository: 'shop' }] }];
   }
   const scheduler = new ManualScheduler();
-  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, github: overrides.github, jiraDescription: overrides.jiraDescription });
+  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, github: overrides.github, jiraDescription: overrides.jiraDescription, jiraComments: overrides.jiraComments });
   let generationCalls = 0;
   const generation = {
     async generate(input: { project: QaProjectIdentity; request: any; context: any; context_batches?: any[]; prior_scenarios: Scenario[]; feedback: Array<{ scenario_id: string }> }) {
@@ -448,6 +463,30 @@ test('QA runtime fails closed for missing merge evidence, invalid identity, and 
   }
 });
 
+test('a blocked run can collect repaired source context under the same run ID', async () => {
+  let noPr = true;
+  const f = await fixture({ hostGenerated: true, noMergedPullRequest: () => noPr });
+  const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+  const context = { session_id: 'qa-refresh-test', max_response_bytes: 65_536, max_page_size: 20 };
+  const request = { contract_version: 1 as const, project, issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, request_id: 'blocked-original' };
+  try {
+    const { run_id } = await f.runtime.workflowPort.start(request, context);
+    await assert.rejects(f.runtime.workflowPort.refreshContext!({ contract_version: 1, project, run_id, request_id: 'too-early' }, context), /with no validated scenarios/);
+    await f.scheduler.runAll();
+    assert.equal((await f.runtime.workflowPort.status({ contract_version: 1, project, run_id }, context)).lifecycle.status, 'blocked');
+    noPr = false;
+    const refresh = { contract_version: 1 as const, project, run_id, request_id: 'repair-and-refresh' };
+    assert.equal((await f.runtime.workflowPort.refreshContext!(refresh, context)).run_id, run_id);
+    await f.runtime.workflowPort.refreshContext!(refresh, context);
+    assert.equal(f.scheduler.tasks.length, 1);
+    await f.scheduler.runAll();
+    const status = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id }, context);
+    assert.equal(status.lifecycle.status, 'awaiting_generation', JSON.stringify(status));
+    assert.deepEqual(status.blocker_codes, []);
+    assert(status.context_revision);
+  } finally { f.store.close(); await rm(f.root, { recursive: true, force: true }); }
+});
+
 test('QA runtime reports linked but unmerged Azure DevOps PRs as ineligible', async () => {
   const f = await fixture({ unmergedPullRequest: true });
   try {
@@ -499,7 +538,7 @@ test('QA review rejection is persisted and never prepares an execution handoff',
 
 
 test('one work item scopes collection to the explicitly selected Jira tickets and deduplicates shared PR evidence', async () => {
-  const f = await fixture({ hostGenerated: true, workItemKeys: Array.from({ length: 9 }, (_, index) => `DEMO-${index + 1}`) });
+  const f = await fixture({ hostGenerated: true, jiraComments: true, workItemKeys: Array.from({ length: 9 }, (_, index) => `DEMO-${index + 1}`) });
   try {
     const project = { project_id: 'qa-runtime', environment_id: 'staging' };
     const context = { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 };
@@ -513,7 +552,16 @@ test('one work item scopes collection to the explicitly selected Jira tickets an
     assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.generation_status, 'awaiting_generation');
     const run = f.store.qa.getRunByIdempotencyKey(project, request.request_id);
     assert.deepEqual(run?.request.requirement_ids, ['DEMO-1', 'DEMO-2', 'DEMO-3']);
-    assert.deepEqual(f.providers.calls.map(call => new URL(call.slice(4))).filter(url => url.hostname === 'jira.example.test').map(url => url.pathname.split('/').at(-1)), ['DEMO-1', 'DEMO-2', 'DEMO-3']);
+    assert.deepEqual(f.providers.calls.map(call => new URL(call.slice(4))).filter(url => url.hostname === 'jira.example.test' && !url.pathname.endsWith('/comment')).map(url => url.pathname.split('/').at(-1)), ['DEMO-1', 'DEMO-2', 'DEMO-3']);
+    assert.deepEqual(f.providers.calls.filter(call => call.includes('/comment?')).map(call => new URL(call.slice(4)).pathname.split('/').at(-2)), ['DEMO-1', 'DEMO-2', 'DEMO-3']);
+    const build = ContextPackBuildResultSchema.parse(f.store.qa.readStageResult(project, started.run_id, 'context_pack')?.payload);
+    const comments = build.batches.flatMap(batch => batch.context.evidence.filter(evidence => evidence.evidence_id.startsWith('ticket-comment-')));
+    assert(comments.some(evidence => evidence.content.includes('refund copy differs on mobile.') && evidence.source_ref.locator === 'DEMO-1#comment-7'));
+    assert(comments.some(evidence => evidence.source_ref.locator === 'DEMO-3#comment-7'));
+    assert(!comments.some(evidence => evidence.content.includes('fixture-secret') || evidence.content.includes('Historical report')));
+    assert(build.batches.some(batch => batch.context.warnings?.some(warning => warning.message.includes('unavailable for jira:DEMO-2'))));
+    assert.match(build.generator_instructions, /not.*acceptance criteria/i);
+    assert.equal(build.batches.flatMap(batch => batch.context.requirements).length, 3);
     const collected = f.store.qa.readStageResult(project, started.run_id, 'collection') as any;
     const serialized = JSON.stringify(collected?.payload);
     assert.equal(collected?.payload.source_refs.filter((ref: SourceRef) => ref.source_type === 'implementation').length, 1);
@@ -545,7 +593,7 @@ test('a shared GitHub PR supplies implementation evidence once for the selected 
     const payload = f.store.qa.readStageResult(project, result.run_id, 'collection')?.payload as any;
     assert.equal(payload.source_refs.filter((ref: SourceRef) => ref.source_type === 'implementation').length, 1);
     assert.equal(payload.source_refs.filter((ref: SourceRef) => ref.source_type === 'requirement').length, 2);
-    assert.deepEqual(f.providers.calls.map(call => new URL(call.slice(4))).filter(url => url.hostname === 'jira.example.test').map(url => url.pathname.split('/').at(-1)), ['DEMO-1', 'DEMO-3']);
+    assert.deepEqual(f.providers.calls.map(call => new URL(call.slice(4))).filter(url => url.hostname === 'jira.example.test' && !url.pathname.endsWith('/comment')).map(url => url.pathname.split('/').at(-1)), ['DEMO-1', 'DEMO-3']);
     const missing = await f.runtime.workflowPort.start({ contract_version: 1, project, issue_keys: ['DEMO-1', 'DEMO-42'], request_id: 'github-missing-match' }, context);
     await f.scheduler.runAll();
     const blocked = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id: missing.run_id }, context);
@@ -579,7 +627,17 @@ test('GitHub Projects starts host QA without Jira, reads only the exact board is
       if (url.pathname !== '/graphql') return existing.fetcher(input, init);
       assert.equal(init?.method, 'POST');
       assert.equal(init?.redirect, 'error');
-      const { variables } = JSON.parse(String(init?.body));
+      const { query, variables } = JSON.parse(String(init?.body));
+      if (query.includes('UmbProjectIssueDiscussion')) {
+        assert.deepEqual(variables, { owner: 'acme', repo: 'shop', issue: 42, limit: 5 });
+        return json({ data: { repository: { nameWithOwner: 'Acme/Shop', issue: { number: 42, comments: {
+          pageInfo: { hasPreviousPage: true }, nodes: [
+            { url: 'https://github.com/acme/shop/issues/42#issuecomment-4567890123', body: 'Keep the confirmation visible after navigation.', isMinimized: false },
+            { url: 'https://github.com/acme/shop/issues/42#issuecomment-18', body: 'Hidden comment must not leak.', isMinimized: true },
+            { url: 'https://github.com/acme/shop/issues/42#issuecomment-19', body: `<!-- umb-qa-evidence:${'a'.repeat(64)} --> Prior result`, isMinimized: false },
+          ],
+        } } } } });
+      }
       assert.deepEqual(variables, { owner: 'acme', repo: 'shop', issue: 42, boardsAfter: null, prsAfter: null });
       const pageInfo = { hasNextPage: false, endCursor: null };
       return json({ data: { repository: { nameWithOwner: 'Acme/Shop', issue: {
@@ -606,7 +664,13 @@ test('GitHub Projects starts host QA without Jira, reads only the exact board is
     assert.equal(stored.request.github_project_issue?.board_number, 7);
     assert.deepEqual(stored.request.requirement_ids, ['github:acme:shop:42']);
     assert.ok(calls.some(url => url.endsWith('/repos/acme/shop/pulls/101')));
-    assert.equal(calls.filter(url => url.endsWith('/graphql')).length, 1);
+    assert.equal(calls.filter(url => url.endsWith('/graphql')).length, 2);
+    const build = ContextPackBuildResultSchema.parse(store.qa.readStageResult(project, started.run_id, 'context_pack')?.payload);
+    const comments = build.batches.flatMap(batch => batch.context.evidence.filter(evidence => evidence.evidence_id.startsWith('ticket-comment-')));
+    assert.equal(comments.length, 1);
+    assert.match(comments[0]!.content, /Keep the confirmation visible/);
+    assert.equal(comments[0]!.source_ref.locator, 'https://github.com/acme/shop/issues/42#issuecomment-4567890123');
+    assert(build.batches.some(batch => batch.context.warnings?.some(warning => warning.message.includes('Ticket comments were limited'))));
     assert(!calls.some(url => url.includes('/search/')));
   } finally { await runtime.drain(); store.close(); await rm(fixture, { recursive: true, force: true }); }
 });

@@ -144,6 +144,7 @@ export interface ContextPackBudgetReport {
 export interface ContextPackBuildResult {
   readonly status: 'complete' | 'blocked';
   readonly generator_instructions: string;
+  readonly context_refresh_id?: string;
   readonly batches: readonly ContextPackBatch[];
   readonly blocked_mandatory_items: readonly BlockedMandatoryItem[];
   readonly omitted_optional_items: readonly OptionalOmission[];
@@ -217,6 +218,7 @@ const MergedEvidenceReferencesSchema = z.object({
 export const ContextPackBuildResultSchema = z.object({
   status: z.enum(['complete', 'blocked']),
   generator_instructions: z.string().max(20_000),
+  context_refresh_id: z.string().uuid().optional(),
   batches: z.array(z.object({
     batch_index: z.number().int().min(0).max(249),
     context: ContextPackSchema,

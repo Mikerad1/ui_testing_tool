@@ -628,6 +628,32 @@ export class QaPersistence {
     })();
   }
 
+  /** Recollect same-run inputs without touching a validated scenario set or execution. */
+  queueContextRefresh(projectInput: unknown, runId: string, requestIdInput: string): boolean {
+    const project = this.#assertProject(projectInput);
+    const requestId = ensureString(requestIdInput, 'context refresh request ID', 256);
+    return this.#database.transaction(() => {
+      const row = this.#findRun(project, runId);
+      const progress = parseJson(row.progress_json, 'QA progress') as Record<string, unknown>;
+      if (progress.context_refresh_request_id === requestId) return false;
+      if (row.active_job_owner || row.cancel_requested || row.current_scenario_set_revision ||
+          row.execution_status !== 'not_started' || (row.host_generation_pending !== 1 && row.generation_status !== 'blocked')) {
+        throw new QaPersistenceError('invalid_state', 'Only a blocked or context-ready QA run with no validated scenarios can refresh its context.');
+      }
+      const next = canonicalJson({ stage: 'queued', completed: 0, total: 0, resumed: false,
+        context_refresh_id: randomUUID(), context_refresh_request_id: requestId });
+      const now = this.#nowIso();
+      this.#database.prepare(
+        "UPDATE qa_run_stages SET status='invalidated' WHERE project_id=? AND environment_id=? AND run_id=? AND status='current'",
+      ).run(project.project_id, project.environment_id, runId);
+      this.#database.prepare(
+        "UPDATE qa_runs SET generation_status='generating',host_generation_pending=0,progress_json=?,summary='QA context refresh queued.',failure_json=NULL,finished_at=NULL,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?",
+      ).run(next, now, project.project_id, project.environment_id, runId);
+      this.#refreshRunTokenUsage(project, runId);
+      return true;
+    }).immediate();
+  }
+
   claimGeneration(projectInput: unknown, runId: string, ownerInput: string, leaseMs = 60_000): { claimed: boolean; owner_id: string; lease_expires_at: string } {
     const project = this.#assertProject(projectInput);
     const owner = stableOwner(ownerInput);
@@ -694,10 +720,11 @@ export class QaPersistence {
       (progress.completed as number) > (progress.total as number)) {
       throw new QaPersistenceError('invalid_request', 'QA progress counters are invalid');
     }
-    const json = boundedJson(progress, 20_000, 'QA progress');
+    const { context_refresh_id: _ignoredId, context_refresh_request_id: _ignoredRequest, ...counters } = progress;
+    const json = boundedJson(counters, 20_000, 'QA progress');
     const now = this.#nowIso();
     const changed = this.#database.prepare(
-      'UPDATE qa_runs SET progress_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=? AND generation_status IN (\'generating\',\'revising\') AND execution_status=\'not_started\'',
+      'UPDATE qa_runs SET progress_json=json_patch(progress_json,?),updated_at=? WHERE project_id=? AND environment_id=? AND run_id=? AND active_job_owner=? AND generation_status IN (\'generating\',\'revising\') AND execution_status=\'not_started\'',
     ).run(json, now, project.project_id, project.environment_id, runId, owner).changes;
     if (changed !== 1) throw new QaPersistenceError('active_owner_conflict', 'QA progress update is not owned by this worker');
   }
@@ -980,6 +1007,7 @@ export class QaPersistence {
     }));
     const cacheInput = {
       status: build.status,
+      ...(build.context_refresh_id ? { context_refresh_id: build.context_refresh_id } : {}),
       batches: build.batches.map(batch => ({ ...batch, context: { ...batch.context, created_at: '' } })),
       blocked_mandatory_items: build.blocked_mandatory_items,
       omitted_optional_items: build.omitted_optional_items,

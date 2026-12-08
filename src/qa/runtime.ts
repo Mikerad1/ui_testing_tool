@@ -1,3 +1,4 @@
+import { QA_TICKET_COMMENT_LIMIT, boundTicketDiscussion, type TicketDiscussion } from './ticket-comments.js';
 import type { PlaywrightFollowupInput } from './playwright-followup.js';
 import { GitHubQaReportPublisher, type GitHubPublicationArguments, type GitHubPublicationPreview } from './github-report-publisher.js';
 import { GitHubProjectsReader, GitHubProjectsReadError, githubProjectRequirementId } from './providers/github-projects.js';
@@ -409,6 +410,13 @@ export class QaProjectRuntime {
     this.workflowPort = {
       start: (request, context) => this.#mcpStart(request, context),
       status: (request, context) => this.#mcpStatus(request, context),
+      refreshContext: async ({ request_id, ...request }, context) => {
+        try {
+          const parsed = McpQaStatusRequestSchema.parse(request);
+          this.#orchestrator.refreshContext(this.#assertMcpProject(parsed.project), parsed.run_id, request_id);
+          return await this.#mcpStatus(parsed, context);
+        } catch (error) { throw toQaMcpError(error); }
+      },
       result: (request, context) => this.#mcpResult(request, context),
       validate: (request, context) => this.#mcpValidate(request, context),
       cancel: (request, context) => this.#mcpCancel(request, context),
@@ -527,7 +535,8 @@ export class QaProjectRuntime {
         if (context.host_authorization.context_read_scope_hash !== scopeHash) throw new QaMcpError('unauthorized', 'Context authorization does not match this exact run and revision.');
         if (!contextBuild.success) throw new QaMcpError('invalid_state', 'Bounded QA context is unavailable for this run.');
       }
-      const offset = this.#decodeCursor(request.cursor, project, request.run_id);
+      const cursorRevision = request.section === 'context' ? contextStage?.payload_hash : undefined;
+      const offset = this.#decodeCursor(request.cursor, project, request.run_id, cursorRevision);
       const limit = Math.min(request.limit, context.max_page_size, this.#config.qa!.limits.max_result_page_size, 25);
       const coverage = {
         total_requirements: draft.coverage.total_requirements,
@@ -601,7 +610,7 @@ export class QaProjectRuntime {
         const batch = build.batches[offset];
         if (!batch) throw new QaMcpError('not_found', 'No QA context batches remain on this page.');
         const contextBatch = { batch_id: `qa-batch-${batch.batch_index}`, index: batch.batch_index, total: build.batches.length, requirement_ids: batch.context.requirements.map(item => item.requirement_id), context: batch.context };
-        const next = offset + 1 < build.batches.length ? this.#encodeCursor(project, request.run_id, offset + 1) : undefined;
+        const next = offset + 1 < build.batches.length ? this.#encodeCursor(project, request.run_id, offset + 1, cursorRevision) : undefined;
         return McpQaResultResponseSchema.parse({ ...base, section: 'context', context_revision: contextStage!.payload_hash, context_batches: [contextBatch], ...(next ? { next_cursor: next } : {}) });
       }
       const attempt = report.execution_attempts.at(-1);
@@ -1243,16 +1252,16 @@ export class QaProjectRuntime {
     return safePath(this.#projectRoot, relative);
   }
 
-  #encodeCursor(project: QaProjectIdentity, runId: string, offset: number): string {
-    const binding = createHash('sha256').update(`${project.project_id}\u0000${project.environment_id}\u0000${runId}`).digest('hex').slice(0, 24);
+  #encodeCursor(project: QaProjectIdentity, runId: string, offset: number, contextRevision?: string): string {
+    const binding = createHash('sha256').update(`${project.project_id}\u0000${project.environment_id}\u0000${runId}${contextRevision ? '\u0000' + contextRevision : ''}`).digest('hex').slice(0, 24);
     return Buffer.from(JSON.stringify({ b: binding, o: offset }), 'utf8').toString('base64url');
   }
 
-  #decodeCursor(cursor: string | undefined, project: QaProjectIdentity, runId: string): number {
+  #decodeCursor(cursor: string | undefined, project: QaProjectIdentity, runId: string, contextRevision?: string): number {
     if (!cursor) return 0;
     try {
       const value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as Record<string, unknown>;
-      const binding = createHash('sha256').update(`${project.project_id}\u0000${project.environment_id}\u0000${runId}`).digest('hex').slice(0, 24);
+      const binding = createHash('sha256').update(`${project.project_id}\u0000${project.environment_id}\u0000${runId}${contextRevision ? '\u0000' + contextRevision : ''}`).digest('hex').slice(0, 24);
       if (value.b !== binding || !Number.isInteger(value.o) || (value.o as number) < 0) throw new Error();
       return value.o as number;
     } catch {
@@ -1271,7 +1280,7 @@ export async function collectGitHubProjectIssue(
     return failedCollection('missing_source', 'The run does not identify one exact GitHub project issue.');
   }
   try {
-    const item = await board.read(source);
+    const item = await board.read(source, { includeComments: true });
     if (!item.body.trim()) return failedCollection('missing_source', 'Add testable acceptance criteria to the selected GitHub issue.');
     if (!item.pullRequests.length) return failedCollection('no_merged_pull_request', 'Link a merged GitHub pull request to the issue in GitHub’s Development section.');
     const implementations: SourceRef[] = [];
@@ -1289,6 +1298,7 @@ export async function collectGitHubProjectIssue(
     return { ok: true, value: {
       requirement_sources: [{ source_id: item.sourceRef.source_id, revision: item.sourceRef.revision, kind: 'description', text: item.body }],
       source_refs: [item.sourceRef, ...implementations],
+      ...(item.discussion ? { ticket_discussions: [boundTicketDiscussion(item.discussion)] } : {}),
       changed_symbols: changedCode.signals.slice(0, 100).map(signal => `${signal.category}:${signal.summary}`),
       changed_code_analysis: changedCode,
     } };
@@ -1307,6 +1317,7 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
     changed_symbols?: readonly string[];
     changed_code_analysis?: QaChangedCodeAnalysis;
     linked_context_plan?: LinkedContextRetrievalPlan;
+    ticket_discussions?: readonly TicketDiscussion[];
   }>> {
     const explicitSelection = input.request.explicit_jira_selection === true;
     const issueKeys = normalizeQaJiraIssueSelection(explicitSelection
@@ -1410,9 +1421,26 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
       // An explicit selection is the complete Jira scope. Never traverse other Jira links.
       const linkedContextPlan = explicitSelection ? undefined : await createLinkedContextPlan({ config: this.input.config, jira: this.input.jira, issue: issues[0]!, project: input.project });
       const sourceRefs = uniqueSourceRefs([...issues.map(issue => issue.source_ref), ...implementations]);
+      const ticketDiscussions = await Promise.all(issues.map(async (issue): Promise<TicketDiscussion> => {
+        try {
+          const page = await this.input.jira.getCommentsResource(issue.issue_key, { page_size: QA_TICKET_COMMENT_LIMIT, newest_first: true });
+          return boundTicketDiscussion({
+            source: issue.source_ref,
+            truncated: Boolean(page.next_cursor),
+            comments: page.comments.flatMap(comment => comment.body?.text ? [{
+              id: comment.comment_id,
+              text: comment.body.text,
+              locator: `${issue.issue_key}#comment-${encodeURIComponent(comment.comment_id)}`,
+            }] : []),
+          });
+        } catch {
+          return { source: issue.source_ref, comments: [], unavailable: true };
+        }
+      }));
       return { ok: true, value: {
         requirement_sources: requirementSources,
         source_refs: sourceRefs,
+        ticket_discussions: ticketDiscussions,
         changed_symbols: changedCode.signals.slice(0, 100).map(signal => `${signal.category}:${signal.summary}`),
         changed_code_analysis: changedCode,
         ...(linkedContextPlan ? { linked_context_plan: linkedContextPlan } : {}),
