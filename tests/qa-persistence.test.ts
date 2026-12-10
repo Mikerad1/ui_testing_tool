@@ -352,7 +352,7 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
   let store: Store | undefined;
   try {
     store = new Store(f.filename, 'storefront');
-    const prepared = await prepareApprovedRun(store, 'review-flow');
+    const prepared = await prepareApprovedRun(store, 'review-flow', {...request('start-review-flow'),requirement_ids:['QA-101']});
     const duplicateDecision = store.qa.recordDecision(project, prepared.runId, prepared.decision);
     assert.equal(duplicateDecision.created, false);
     assert.equal(duplicateDecision.decision.decision_id, prepared.decision.decision_id);
@@ -366,6 +366,9 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
 
     const claim = store.qa.claimExecution(project, prepared.runId, prepared.manifest, 'browser-worker');
     assert.equal(claim.created, true);
+    assert.equal(store.qa.getClaimedScreenshotTicket(project,'browser-worker'),'QA-101');
+    assert.equal(store.qa.getClaimedScreenshotTicket(project,'other-browser-worker'),undefined);
+    assert.equal(store.qa.getClaimedScreenshotTicket({...project,environment_id:'other'},'browser-worker'),undefined);
     const claimAudit = store.db.prepare(
       'SELECT status,manifest_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?',
     ).get(project.project_id, project.environment_id, prepared.runId, claim.attempt_id) as { status: string; manifest_json: string };
@@ -385,6 +388,7 @@ test('reviews and execution claims reject stale revisions, preserve append-only 
     store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
     store.qa.finishExecution(project, prepared.runId, claim.attempt_id, 'browser-worker', 'completed', 'All approved scenarios completed.');
     assert.equal(store.qa.getRun(project, prepared.runId).lifecycle.status, 'completed');
+    assert.equal(store.qa.getClaimedScreenshotTicket(project,'browser-worker'),undefined);
     assertQaError(() => store!.qa.claimExecution(project, prepared.runId, { ...prepared.manifest, idempotency_key: 'retry-completed-run' }, 'retry-worker'), 'invalid_state');
     const reportSnapshot = store.qa.getReportSnapshot(project, prepared.runId);
     assert.equal(reportSnapshot.run.run_id, prepared.runId);
@@ -570,6 +574,7 @@ test('Studio QA History preserves partial attempts, multiple stories and recorde
     store.qa.recoverInterrupted(project);
     store.qa.reconcileInterruptedExecution(project, runId, previous.attempt_id, 'retry-history', 'retry', 'Fixture retry');
     const latest = store.qa.claimExecution(project, runId, { ...manifest, idempotency_key: 'next-attempt-history' }, 'private-second-session');
+    assert.equal(store.qa.getClaimedScreenshotTicket(project,'private-second-session'),undefined,'multi-ticket claims never guess the ticket');
     const scenarioId = decision.selected_scenario_ids[0]!;
     store.qa.recordExecutionResult(project, runId, latest.attempt_id, 'private-second-session', {
       request_id: 'blocked-history', scenario_id: scenarioId, outcome: 'blocked', reason: 'Fixture blocked',
