@@ -2,8 +2,8 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { NLP_ENTITY_LABELS, NLP_GENERIC_ERROR, NLP_MAX_TEXT_BYTES, NLP_PROTOCOL_VERSION, NLP_RELATION_TYPES, type NlpEntity, type NlpRelation, type NlpResponse } from './nlp-protocol.js';
 import type { CandidateObservationInput, Store, VerificationApproval } from './store.js';
-import { assertMcpGraphNodeType, assertMcpRelationType, LearningEditConflict, storeLearningCommit } from './store-internal.js';
-import { hasNlpMetadata, withNlpMetadata, type YamlRecordFingerprint, type YamlReconciliationPlan } from './learning-types.js';
+import { assertMcpGraphNodeType, assertMcpRelationType, storeLearningCommit } from './store-internal.js';
+import { LearningEditConflict, hasNlpMetadata, withNlpMetadata, type YamlRecordFingerprint, type YamlReconciliationPlan } from './learning-types.js';
 import { hashBackfillEdge, hashBackfillNode, hashJson, stableJson, withoutNlpMetadata } from './content-fingerprint.js';
 import type {BackfillEdgeRecord,BackfillNodeRecord} from './backfill-types.js';
 

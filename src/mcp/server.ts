@@ -18,7 +18,7 @@ import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
 import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
-import { LearningEditConflict } from '../memory/store-internal.js';
+import { LearningEditConflict } from '../memory/learning-types.js';
 import { NLP_MAX_TEXT_BYTES } from '../memory/nlp-protocol.js';
 import type { LearningWriter } from '../memory/learning-writer.js';
 import { BrowserController } from '../browser/controller.js';

@@ -20,9 +20,6 @@ export type PreparedEdgeWrite = {
   attributes: Record<string, unknown>;
 };
 export type McpNodeWrite={observation:CandidateObservationInput;evidence_refs:EvidenceReference[];type:string;stable_key:string;display_name:string;attributes:Record<string,unknown>};
-export class LearningEditConflict extends Error {
-  constructor() { super('This learning has changed or is no longer available.'); this.name='LearningEditConflict'; }
-}
 export type McpEdgeWrite={observation:CandidateObservationInput;evidence_refs:EvidenceReference[];from_id:string;to_id:string;relation:string;attributes:Record<string,unknown>};
 
 export const MCP_GRAPH_NODE_TYPES=new Set(['application','role','screen','workflow','navigation_rules','ui_element','action','validation_rule','locator','test','acceptance_criterion','note']);

@@ -4,8 +4,8 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {normalizeLocator} from '../knowledge/locator-proposals.js';
-import {hasNlpMetadata, NLP_METADATA_KEY, type YamlReconciliationPlan, type YamlRecordFingerprint} from './learning-types.js';
-import {LearningEditConflict, assertMcpGraphNodeType, assertMcpRelationSignature, attachPendingGraphMutationFinalizers, finalizeGraphMutation, registerPrimaryGraphMutationFinalizer, registerStoreWriteOperations, type BackfillEdgeWrite, type BackfillNodeWrite, type EvidenceReference, type McpEdgeWrite, type McpNodeWrite} from './store-internal.js';
+import {LearningEditConflict, hasNlpMetadata, NLP_METADATA_KEY, type YamlReconciliationPlan, type YamlRecordFingerprint} from './learning-types.js';
+import {assertMcpGraphNodeType, assertMcpRelationSignature, attachPendingGraphMutationFinalizers, finalizeGraphMutation, registerPrimaryGraphMutationFinalizer, registerStoreWriteOperations, type BackfillEdgeWrite, type BackfillNodeWrite, type EvidenceReference, type McpEdgeWrite, type McpNodeWrite} from './store-internal.js';
 import {clearGraphMutationCapture, installGraphMutationCapture, readGraphMutationWriteSet} from './graph-mutation.js';
 import {createSearchIndexFinalizer,migrateSearchIndexV14,rebuildSearchIndexIfVersionChanged} from './search-index.js';
 import {assertMemoryEnvironment, LEGACY_MEMORY_ENVIRONMENT} from './environment.js';
