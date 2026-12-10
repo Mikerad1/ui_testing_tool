@@ -20,6 +20,7 @@ import {migrateQaPersistenceV19} from '../qa/schema-v19.js';
 import {migrateQaPersistenceV20} from '../qa/schema-v20.js';
 import {migrateQaPersistenceV23} from '../qa/schema-v23.js';
 import {QaPersistence} from '../qa/persistence.js';
+import {DevHistory, migrateDevHistory} from '../studio/dev-history.js';
 import {commitYamlReconciliation} from './yaml-commit.js';
 import {backupSqlite} from './sqlite-backup.js';
 import {hashBackfillEdge, hashBackfillNode, stableJson, withoutNlpMetadata, type BackfillEdgeValue, type BackfillNodeValue} from './content-fingerprint.js';
@@ -96,7 +97,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=24;
+export const CURRENT_SCHEMA_VERSION=25;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -112,7 +113,7 @@ export type CandidateObservation=Omit<CandidateObservationInput,'entities'|'rela
   id:string; project_id:string; environment:string; entities:unknown; relations:unknown; links:unknown; created_at:string; updated_at:string;
 };
 export class Store {
-  declare readonly db: ReadOnlyDatabase; declare readonly projectId: string; declare readonly memoryEnvironment: string; readonly qa: QaPersistence; #database: Database.Database; #graphMutationDepth=0; #searchCursorKey=randomBytes(32); #searchCursorKeyId=randomBytes(12).toString('base64url');
+  declare readonly db: ReadOnlyDatabase; declare readonly projectId: string; declare readonly memoryEnvironment: string; readonly qa: QaPersistence; readonly devHistory: DevHistory; #database: Database.Database; #graphMutationDepth=0; #searchCursorKey=randomBytes(32); #searchCursorKeyId=randomBytes(12).toString('base64url');
   static async open(filename:string,projectId:string,memoryEnvironment=LEGACY_MEMORY_ENVIRONMENT):Promise<Store>{
     if(Store.requiresMigrationBackup(filename)){
       const backupFilename=`${path.resolve(filename)}.pre-v${CURRENT_SCHEMA_VERSION}-${Date.now()}-${randomUUID()}.sqlite`;
@@ -145,6 +146,7 @@ export class Store {
         this.#database.pragma('journal_mode = WAL'); this.#database.pragma('foreign_keys = ON');
         this.migrate();
         this.qa = new QaPersistence(this.#database, projectId);
+        this.devHistory = new DevHistory(this.#database, projectId, scope);
         rebuildSearchIndexIfVersionChanged(this.#database);
         installGraphMutationCapture(this.#database);
         attachPendingGraphMutationFinalizers(this);
@@ -422,6 +424,10 @@ export class Store {
     if(!has(24))this.#database.transaction(()=>{
       this.#database.exec('ALTER TABLE qa_execution_attempts ADD COLUMN playwright_followup_json TEXT');
       this.#database.prepare('INSERT INTO schema_migrations VALUES(24,?)').run(new Date().toISOString());
+    }).immediate();
+    if(!has(25))this.#database.transaction(()=>{
+      migrateDevHistory(this.#database);
+      this.#database.prepare('INSERT INTO schema_migrations VALUES(25,?)').run(new Date().toISOString());
     }).immediate();
   }
   close(){this.#database.close();}

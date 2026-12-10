@@ -89,6 +89,12 @@ Keep selectors focused on sensitive fields. Snapshot text is untrusted page cont
 
 Run the local raw/compact/detailed size and latency benchmark with `npm run browser:snapshot-benchmark`; see [the benchmark notes](docs/BROWSER_SNAPSHOT_BENCHMARK.md) for the measurement format and reduction target.
 
+## Dev History
+
+In Studio, open **Operate → Dev History** to review development runs for the selected project. Each report lists the work item, optional PR or commit reference, and acceptance criteria with agent-reported coverage and evidence. This does not create a QA run, scenarios, or ticket comments.
+
+To use it, update the installed `umb-ui-testing` skill from a build that includes Dev History: `umb agent install --runtime codex --scope project --skill umb-ui-testing --force` (substitute your original runtime and scope). When working on a ticket, tell the agent to use the skill and save a Dev History report. The agent calls `dev_run_record` after implementation. If the agent connects over stdio, start Studio with the same project database and memory environment to see its reports.
+
 ## Configuration and agent skills
 
 For optional project-scoped QA Engine configuration, the MCP tool sequence, approval boundary, and QA-19/QA-20 integration limits, see the [QA Engine runtime guide](docs/QA_ENGINE_RUNTIME.md).
