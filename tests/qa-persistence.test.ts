@@ -158,7 +158,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
   let store: Store | undefined;
   try {
     store = new Store(f.filename, 'storefront');
-    assert.equal(CURRENT_SCHEMA_VERSION, 24);
+    assert.equal(CURRENT_SCHEMA_VERSION, 25);
     store.createRun('memory-run');
     const nodeCount = (store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count;
     store.close();
