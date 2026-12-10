@@ -18,6 +18,8 @@ import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
 import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
+import { LearningEditConflict } from '../memory/store-internal.js';
+import { NLP_MAX_TEXT_BYTES } from '../memory/nlp-protocol.js';
 import type { LearningWriter } from '../memory/learning-writer.js';
 import { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
@@ -1038,6 +1040,47 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               studioJson(res,200,{project_id,run_id,...result});return;
             }catch{studioJson(res,500,{error:'jira_status_unavailable'});return;}
             finally{studioJiraStatusReads.delete(auth);}
+          }
+          if(requestPath==='/studio/api/learnings'&&(req.method==='GET'||req.method==='POST')){
+            if(req.method==='POST'&&!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const project=auth.selectedProjectId?projectById.get(auth.selectedProjectId):undefined;
+            if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            const url=new URL(req.url??'/', 'http://localhost'),projectId=project.config.project.id,environment=project.store.memoryEnvironment;
+            const idPattern=/^[a-f0-9]{64}$/;
+            const editable=()=>Boolean(project.config.memory.persistent_learning_writes&&project.learningWriter);
+            if(req.method==='GET'){
+              if(url.searchParams.get('project_id')!==projectId){studioJson(res,409,{error:'project_changed'});return;}
+              const id=url.searchParams.get('id'),q=(url.searchParams.get('q')??'').trim(),offset=Number(url.searchParams.get('offset')??'0');
+              if(q.length>160||!Number.isSafeInteger(offset)||offset<0||offset>1_000_000||(id!==null&&!idPattern.test(id))){
+                studioJson(res,400,{error:'invalid_request'});return;
+              }
+              try{
+                if(id!==null){
+                  const note=project.store.studioLearning(id);
+                  if(!note){studioJson(res,404,{error:'not_found'});return;}
+                  studioJson(res,200,{project_id:projectId,environment,can_edit:editable(),note});return;
+                }
+                studioJson(res,200,{project_id:projectId,environment,can_edit:editable(),...project.store.listStudioLearnings(q,offset)});
+              }catch{studioJson(res,500,{error:'learnings_unavailable',message:'Learnings could not be loaded.'});}
+              return;
+            }
+            const cookie=studioCookie(req),revision=auth.projectRevision;
+            let input:unknown;try{input=await readJsonBody(req,512*1024);}catch{studioJson(res,400,{error:'invalid_request',message:'The edit is invalid or too large.'});return;}
+            const edit=z.object({project_id:z.string().min(1).max(120),id:z.string().regex(idPattern),title:z.string().trim().min(1).max(500),content:z.string().min(1).max(NLP_MAX_TEXT_BYTES)}).strict().safeParse(input);
+            if(!edit.success||!edit.data.content.trim()||Buffer.byteLength(edit.data.content,'utf8')>NLP_MAX_TEXT_BYTES||Buffer.byteLength(edit.data.title,'utf8')>500){
+              studioJson(res,400,{error:'invalid_request',message:'Enter a title and note within the size limits.'});return;
+            }
+            const stillSelected=()=>studioAuthCurrent(auth,cookie,revision)&&auth.selectedProjectId===projectId&&edit.data.project_id===projectId;
+            if(!stillSelected()){studioJson(res,409,{error:'project_changed',message:'The selected project changed. No learning was modified.'});return;}
+            if(!editable()){studioJson(res,409,{error:'learning_writes_disabled',message:'Enable persistent learning for this project before editing.'});return;}
+            try{
+              const savedId=await project.learningWriter!.correctLearning(edit.data.id,edit.data.content,edit.data.title,()=>stillSelected()&&editable());
+              studioJson(res,200,{project_id:projectId,environment,can_edit:editable(),note:project.store.studioLearning(savedId)});return;
+            }catch(error){
+              if(error instanceof LearningEditConflict){studioJson(res,409,{error:'learning_conflict',message:'This note or project changed. Refresh before editing; no change was saved.'});return;}
+              studioJson(res,503,{error:'learning_save_failed',message:'The correction could not be saved. Check Helper status and try again. The old note is unchanged.'});return;
+            }
           }
           if(req.method==='GET'&&requestPath==='/studio/api/dev/history'){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}

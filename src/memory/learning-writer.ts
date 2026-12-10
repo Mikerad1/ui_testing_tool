@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { NLP_ENTITY_LABELS, NLP_GENERIC_ERROR, NLP_MAX_TEXT_BYTES, NLP_PROTOCOL_VERSION, NLP_RELATION_TYPES, type NlpEntity, type NlpRelation, type NlpResponse } from './nlp-protocol.js';
 import type { CandidateObservationInput, Store, VerificationApproval } from './store.js';
-import { assertMcpGraphNodeType, assertMcpRelationType, storeLearningCommit } from './store-internal.js';
+import { assertMcpGraphNodeType, assertMcpRelationType, LearningEditConflict, storeLearningCommit } from './store-internal.js';
 import { hasNlpMetadata, withNlpMetadata, type YamlRecordFingerprint, type YamlReconciliationPlan } from './learning-types.js';
 import { hashBackfillEdge, hashBackfillNode, hashJson, stableJson, withoutNlpMetadata } from './content-fingerprint.js';
 import type {BackfillEdgeRecord,BackfillNodeRecord} from './backfill-types.js';
@@ -133,34 +133,49 @@ export class LearningWriter {
     return this.fingerprintFromHealth(health);
   }
 
-  async propose(input: ProposedNode) {
+  private async prepareMcpNode(input: ProposedNode) {
     this.assertWritable();
     const observationId=this.observationId(input.observation_id);assertMcpGraphNodeType(input.type);
     const { evidence_refs, ...analysisInput } = input;
     const prepared = await this.prepareAnalyzed(analysisInput);
     const safe = asRecord(prepared.value);
     const attributes = safe.attributes === undefined ? {} : asRecord(safe.attributes);
+    return {observation:this.observation('mcp_node',prepared,observationId),
+      type:safe.type as string,stable_key:safe.stable_key as string,display_name:safe.display_name as string,
+      attributes:withNlpMetadata(attributes,prepared.normalized),evidence_refs};
+  }
+
+  async propose(input: ProposedNode) {
+    const prepared=await this.prepareMcpNode(input);
     try {
       this.assertWritable();
-      return storeLearningCommit.mcpNode(this.store, {observation:this.observation('mcp_node',prepared,observationId),
-        type: safe.type as string,
-        stable_key: safe.stable_key as string,
-        display_name: safe.display_name as string,
-        attributes: withNlpMetadata(attributes, prepared.normalized),
-        evidence_refs,
-      });
-    } catch {
-      throw new Error('Learning write failed safely');
-    }
+      return storeLearningCommit.mcpNode(this.store,prepared);
+    } catch { throw new Error('Learning write failed safely'); }
+  }
+
+  private learningInput(content:string,title?:string):ProposedNode {
+    if(typeof content!=='string'||!content.trim()||Buffer.byteLength(content,'utf8')>NLP_MAX_TEXT_BYTES)throw new Error('Learning write failed safely');
+    if(title!==undefined&&(typeof title!=='string'||!title.trim()||Buffer.byteLength(title,'utf8')>500))throw new Error('Learning write failed safely');
+    const observationId=randomUUID();
+    return {observation_id:observationId,type:'note',stable_key:'agent-note:'+observationId,display_name:(title??content.trim()).slice(0,500),attributes:{content},evidence_refs:[]};
   }
 
   /** Save an agent-authored reusable note through the NLP write boundary. */
   async save(content:string,title?:string){
-    if(typeof content!=='string'||!content.trim()||Buffer.byteLength(content,'utf8')>NLP_MAX_TEXT_BYTES)throw new Error('Learning write failed safely');
-    if(title!==undefined&&(typeof title!=='string'||!title.trim()||Buffer.byteLength(title,'utf8')>500))throw new Error('Learning write failed safely');
-    const observationId=randomUUID(),stableKey=`agent-note:${observationId}`;
-    const node=await this.propose({observation_id:observationId,type:'note',stable_key:stableKey,display_name:(title??content.trim()).slice(0,500),attributes:{content},evidence_refs:[]}) as any;
+    const node=await this.propose(this.learningInput(content,title)) as any;
     return{saved:true,immediately_available:true,id:node.id};
+  }
+
+  /** Operator-only correction: prepare before committing either side of the replacement. */
+  async correctLearning(id:string,content:string,title:string,stillAuthorized:()=>boolean):Promise<string> {
+    this.assertWritable();
+    const current=this.store.studioLearning(id);
+    if(!current||!stillAuthorized())throw new LearningEditConflict();
+    if(current.content===content&&current.title===title)return id;
+    const input=await this.prepareMcpNode(this.learningInput(content,title));
+    this.assertWritable();
+    if(!stillAuthorized())throw new LearningEditConflict();
+    return storeLearningCommit.replaceLearning(this.store,id,input);
   }
 
   async addEdge(input: ProposedEdge) {

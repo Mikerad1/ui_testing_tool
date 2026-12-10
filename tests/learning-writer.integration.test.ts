@@ -283,3 +283,36 @@ test('production LearningWriter factory defaults off, honors project opt-in, and
     assert.equal(memoryBackfillEnabled(), false);
   } finally { store?.close(); await rm(dir, { recursive: true, force: true }); }
 });
+
+test('Studio corrections atomically replace searchable notes and reject stale or unauthorized edits', async () => {
+  const store = new Store(':memory:', 'learns', 'local');
+  const other = new Store(':memory:', 'other', 'staging');
+  try {
+    const writer = testLearningWriter(store);
+    const saved = await writer.save('Use the amethyst option.', 'Invoice defaults');
+    assert.equal(store.studioLearning(saved.id)?.content, 'Use the amethyst option.');
+    assert.deepEqual(store.listStudioLearnings('AMETHYST', 0).notes.map(row => row.id), [saved.id]);
+    assert.equal(other.studioLearning(saved.id), undefined);
+    await assert.rejects(writer.correctLearning(saved.id, 'Invalid', 'Invoice defaults', () => false), /no longer available/);
+    const unavailable = testLearningWriter(store, { failAnalyze: true });
+    await assert.rejects(unavailable.correctLearning(saved.id, 'Wrong update', 'Invoice defaults', () => true));
+    assert.equal(store.studioLearning(saved.id)?.content, 'Use the amethyst option.');
+
+    const corrected = await writer.correctLearning(saved.id, 'Use the citrine option.', 'Invoice correction', () => true);
+    assert.notEqual(corrected, saved.id);
+    assert.equal(store.studioLearning(saved.id), undefined);
+    assert.equal(store.studioLearning(corrected)?.corrected, 1);
+    assert.equal(store.getTrustedNode(saved.id), null);
+    assert.equal(JSON.parse((store.getTrustedNode(corrected) as any).attributes_json).content, 'Use the citrine option.');
+    assert.equal(store.searchPage('amethyst').data.some(row => row.id === saved.id), false);
+    assert.equal(store.searchPage('citrine').data.some(row => row.id === corrected), true);
+    const prior = store.db.prepare('SELECT superseded_by, attributes_json FROM nodes WHERE id=?').get(saved.id) as {superseded_by:string;attributes_json:string};
+    assert.equal(prior.superseded_by, corrected);
+    assert.equal(JSON.parse(prior.attributes_json).content, 'Use the amethyst option.');
+    await assert.rejects(writer.correctLearning(saved.id, 'Stale edit', 'Invoice defaults', () => true), /no longer available/);
+    const rechecks: boolean[] = [];
+    const gated = () => { rechecks.push(true); return rechecks.length === 1; };
+    await assert.rejects(writer.correctLearning(corrected, 'Wrong project', 'Invoice defaults', gated), /no longer available/);
+    assert.equal(store.listStudioLearnings('', 0).notes.length, 1);
+  } finally { store.close(); other.close(); }
+});

@@ -89,6 +89,12 @@ Keep selectors focused on sensitive fields. Snapshot text is untrusted page cont
 
 Run the local raw/compact/detailed size and latency benchmark with `npm run browser:snapshot-benchmark`; see [the benchmark notes](docs/BROWSER_SNAPSHOT_BENCHMARK.md) for the measurement format and reduction target.
 
+## Agent learnings
+
+Open **Studio → Knowledge → Learnings** to browse and search notes saved through `memory_save` for the selected project and memory environment. Open a note and choose **Edit learning** to correct its title or text. Saving reprocesses the correction and replaces the note in agent retrieval. The previous note stays in the database for provenance but is no longer active; the correction is guidance, not a verified test result.
+
+Browsing is available even if persistent learning writes are off. Editing requires the project's persistent learning setting and a working knowledge helper. Authored project knowledge and run history are separate.
+
 ## Dev History
 
 In Studio, open **Operate → Dev History** to review development runs for the selected project. Each report lists the work item, optional PR or commit reference, and acceptance criteria with agent-reported coverage and evidence. This does not create a QA run, scenarios, or ticket comments.

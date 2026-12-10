@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { testLearningWriter } from './helpers/learning.js';
 import { Store } from '../src/memory/store.js';
 import { serve } from '../src/mcp/server.js';
 import { loadConfig, type Config } from '../src/config/config.js';
@@ -42,11 +43,16 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     const nonLoopback={...publicProject.config,server:{host:'0.0.0.0',port,auth:{mode:'none'}}} as unknown as Config;
     await assert.rejects(()=>serve(nonLoopback,{} as any,{} as any,{studioRoot,studioOperatorCode:operatorCode}),/Only loopback server binding is permitted/);
     const one=await project('one'),two=await project('two');
-    stop=await serve(one.config,{} as any,{} as any,{projects:[one,two],studioRoot,studioOperatorCode:operatorCode});
+    const learningWriter=testLearningWriter(one.store), otherWriter=testLearningWriter(two.store);
+    one.config.memory.persistent_learning_writes=true;
+    const learning=await learningWriter.save('Select the credit option.','Start an invoice');
+    const otherLearning=await otherWriter.save('Use staging-only defaults.','Other project note');
+    stop=await serve(one.config,{} as any,{} as any,{projects:[{...one,learningWriter},two],studioRoot,studioOperatorCode:operatorCode});
     const studio=`${origin}/studio/`,index=await fetch(studio);assert.equal(index.status,200);assert.match(index.headers.get('content-security-policy')??'',/base-uri 'self'/);
     assert.equal(await index.clone().text().then(body=>body.includes(operatorCode)),false,'operator code is never included in client HTML');
     assert.equal((await fetch(`${studio}api/qa/history?project_id=one`)).status,401);
     assert.equal((await fetch(`${studio}api/dev/history?project_id=one`)).status,401);
+    assert.equal((await fetch(`${studio}api/learnings?project_id=one`)).status,401);
     assert.equal((await fetch(`${studio}api/session`)).status,401,'UI APIs are not public when MCP has no token');
     assert.equal((await fetch(`${studio}api/session`,{method:'POST',headers:{origin:'http://evil.invalid','content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'cross-origin login is rejected');
     assert.equal((await fetch(`${studio}api/session`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'a write with missing Origin is rejected');
@@ -67,6 +73,17 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     assert.equal((await jiraCheck('one')).status,409);
     assert.equal((await jiraCheck('two')).status,409,'no configured Jira provider means no live request');
 
+    const otherScope=await fetch(`${studio}api/learnings?project_id=two&id=${otherLearning.id}`,{headers:{cookie}});
+    assert.equal(otherScope.status,200);
+    assert.equal((await otherScope.json() as {can_edit:boolean}).can_edit,false);
+    assert.equal((await fetch(`${studio}api/learnings?project_id=two&id=${learning.id}`,{headers:{cookie}})).status,404);
+    const learnEdit=(target:string, id:string, writeOrigin=origin)=>fetch(`${studio}api/learnings`,{
+      method:'POST',headers:{origin:writeOrigin,'content-type':'application/json',cookie},
+      body:JSON.stringify({project_id:target,id,title:'Update',content:'Correction'}),
+    });
+    assert.equal((await learnEdit('two',otherLearning.id,'http://evil.invalid')).status,403);
+    assert.equal((await learnEdit('one',learning.id)).status,409);
+    assert.equal((await learnEdit('two',otherLearning.id)).status,409);
     const devReport={run_id:'da46c8a5-84aa-467a-b779-7d26dfa1e9b8',work_item:'DEV-1',title:'Invoice totals',criteria:[
       {id:'AC-1',text:'Calculate invoice total',status:'covered',evidence:'Invoice unit test passed'},
       {id:'AC-2',text:'Handle cash rounding',status:'unverified'},
@@ -164,6 +181,19 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.getByRole('button',{name:'Hide diagram'}).click();
         if(screenshots)await page.screenshot({path:path.join(screenshots,'workflow-narrow.png'),fullPage:true});
         await page.setViewportSize({width:1280,height:900});
+        await nav.getByRole('link',{name:'Learnings',exact:true}).click();
+        await page.getByRole('heading',{name:'Learnings',exact:true}).waitFor();
+        await page.getByLabel('Find a learning').fill('credit');
+        await page.getByRole('button',{name:'Search',exact:true}).click();
+        await page.getByText('Start an invoice',{exact:true}).click();
+        await page.getByRole('button',{name:'Edit learning'}).click();
+        await page.getByLabel('Title',{exact:true}).fill('Correct invoice steps');
+        await page.getByLabel('Learning',{exact:true}).fill('Use the Debit menu for debit invoices.');
+        await page.getByRole('button',{name:'Save correction'}).click();
+        await page.getByRole('status').filter({hasText:'Correction saved'}).waitFor();
+        await page.getByText('Use the Debit menu for debit invoices.',{exact:true}).waitFor();
+        assert.equal(one.store.getTrustedNode(learning.id),null);
+        assert.equal(one.store.listStudioLearnings('Debit menu',0).notes[0]?.title,'Correct invoice steps');
         await nav.getByRole('link',{name:'Dev History',exact:true}).click();
         await page.getByRole('heading',{name:'Dev History',exact:true}).waitFor();
         await page.getByText('1 / 2 covered',{exact:true}).waitFor();

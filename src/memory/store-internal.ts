@@ -20,6 +20,9 @@ export type PreparedEdgeWrite = {
   attributes: Record<string, unknown>;
 };
 export type McpNodeWrite={observation:CandidateObservationInput;evidence_refs:EvidenceReference[];type:string;stable_key:string;display_name:string;attributes:Record<string,unknown>};
+export class LearningEditConflict extends Error {
+  constructor() { super('This learning has changed or is no longer available.'); this.name='LearningEditConflict'; }
+}
 export type McpEdgeWrite={observation:CandidateObservationInput;evidence_refs:EvidenceReference[];from_id:string;to_id:string;relation:string;attributes:Record<string,unknown>};
 
 export const MCP_GRAPH_NODE_TYPES=new Set(['application','role','screen','workflow','navigation_rules','ui_element','action','validation_rule','locator','test','acceptance_criterion','note']);
@@ -43,6 +46,7 @@ type StoreWriteOperations = {
   backfillNode(input:BackfillNodeWrite):boolean;
   backfillEdge(input:BackfillEdgeWrite):boolean;
   mcpNode(input:McpNodeWrite):any;
+  replaceLearning(id:string, input:McpNodeWrite):string;
   mcpEdge(input:McpEdgeWrite):any;
 };
 
@@ -90,5 +94,6 @@ export const storeLearningCommit = Object.freeze({
   backfillNode: (store:Store,input:BackfillNodeWrite)=>forStore(store).backfillNode(input),
   backfillEdge: (store:Store,input:BackfillEdgeWrite)=>forStore(store).backfillEdge(input),
   mcpNode:(store:Store,input:McpNodeWrite)=>forStore(store).mcpNode(input),
+  replaceLearning:(store:Store,id:string,input:McpNodeWrite)=>forStore(store).replaceLearning(id,input),
   mcpEdge:(store:Store,input:McpEdgeWrite)=>forStore(store).mcpEdge(input),
 });
