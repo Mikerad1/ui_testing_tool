@@ -276,3 +276,7 @@ The implemented skill runtimes are `codex` and `copilot`. For either `umb-ui-tes
 - [Example project config and knowledge](../examples/demo-project/)
 
 No separate source-checkout spaCy provisioning instructions or tested generic MCP-client config is implemented/documented. The example project has application and screen YAML but no workflow seed example. YAML seeds are unverified by default; `memory.trust_yaml_seeds: true` is an explicit retrieval opt-in and does not verify them. No Jira access, Jira calls, or Jira writes are part of this reference.
+
+### Ticket-scoped screenshot evidence
+
+Pass `ticket_ref` on `browser_screenshot`, `test_assert`, `test_run_workflow`, or `application_sign_in`. Supported forms are `QA-42`, `owner/repo#42`, and `ado:42`. If exactly one ticket is known from this session's active QA claim it can be inferred; mixed-ticket captures need an explicit reference. Captures keep the standard project-relative artifact path.

@@ -528,6 +528,21 @@ export class QaPersistence {
     }).immediate();
   }
 
+  getClaimedScreenshotTicket(projectInput:unknown,sessionId:string):string|undefined {
+    if(!sessionId)return undefined;
+    const project=this.#assertProject(projectInput);
+    const rows=this.#database.prepare(`SELECT r.request_json FROM qa_runs r JOIN qa_execution_attempts a
+      ON a.project_id=r.project_id AND a.environment_id=r.environment_id AND a.run_id=r.run_id
+      WHERE r.project_id=? AND r.environment_id=? AND a.owner_id=? AND a.status='claimed'
+      AND r.execution_status='executing' AND r.cancel_requested=0 LIMIT 2`)
+      .all(project.project_id,project.environment_id,sessionId) as Array<{request_json:string}>;
+    if(rows.length!==1)return undefined;
+    const request=QaRunRequestSchema.parse(parseJson(rows[0]!.request_json,'QA run request')) as QaRunRequest;
+    const gh=request.github_project_issue;
+    if(gh)return gh.repository+'#'+gh.number;
+    return request.requirement_ids.length===1?request.requirement_ids[0]:undefined;
+  }
+
   getStudioHistoryRun(projectInput: unknown, runId: string) {
     const project = this.#assertProject(projectInput);
     const scope = [project.project_id, project.environment_id, runId];

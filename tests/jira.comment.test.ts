@@ -276,3 +276,16 @@ test('refuses redirects without retrying or forwarding credentials', async () =>
     await assert.rejects(publishJiraScreenshotComment(s.config, s.root, { ...base, write: true }, fetcher), /redirect refused/); assert.equal(calls, 1);
   } finally { delete process.env.JIRA_EMAIL; delete process.env.JIRA_API_TOKEN; await s.clean(); }
 });
+
+test('Jira dry-run accepts nested ticket screenshots without changing legacy links',async()=>{
+  const s=await setup();
+  try{
+    const image='.umb-managed/project-shop--123456789abc/PROJ-12/additional.png';
+    const filename=path.join(s.art,image);
+    await mkdir(path.dirname(filename),{recursive:true});
+    await writeFile(filename,png);
+    const forbidden=async()=>{throw Error('dry run should not use the network');};
+    assert.match(await publishJiraScreenshotComment(s.config,s.root,{...base,image},forbidden),/DRY RUN/);
+    assert.match(await publishJiraScreenshotComment(s.config,s.root,base,forbidden),/DRY RUN/);
+  } finally{await s.clean();}
+});
