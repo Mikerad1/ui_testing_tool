@@ -69,7 +69,8 @@ function dropQaTables(database: Database.Database): void {
     'qa_runs',
   ];
   for (const table of tables) database.exec('DROP TABLE IF EXISTS ' + table);
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24)').run();
+  database.exec('DROP TABLE IF EXISTS dev_history');
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25)').run();
 }
 
 function decisionFor(runId: string, scenarios: readonly Scenario[], suffix: string): Decision {
@@ -175,7 +176,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
     native.close();
 
     store = await Store.open(f.filename, 'storefront');
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 24);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 25);
     assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
     assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_runs'").get());
   } finally {
@@ -204,7 +205,7 @@ test('schema v20 host-generation and Xray migration is atomic and restart-safe',
     store = await Store.open(f.filename, 'storefront');
     assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_xray_imports'").get() !== undefined, true);
     assert.equal((store.db.prepare("SELECT count(*) count FROM pragma_table_info('qa_runs') WHERE name='host_generation_pending'").get() as { count: number }).count, 1);
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 24);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 25);
   } finally {
     store?.close();
     await rm(f.directory, { recursive: true, force: true });
@@ -218,7 +219,7 @@ test('schema v24 adds Playwright history to an existing v23 database', async () 
     const { runId } = await prepareApprovedRun(store, 'playwright-v23');
     store.close();
     const old = new Database(filename);
-    old.exec('ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DELETE FROM schema_migrations WHERE version=24');
+    old.exec('ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DROP TABLE dev_history; DELETE FROM schema_migrations WHERE version IN (24,25)');
     old.close();
     const upgraded = await Store.open(filename, project.project_id, project.environment_id);
     try {

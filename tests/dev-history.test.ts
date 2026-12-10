@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import Database from 'better-sqlite3';
 import { Store } from '../src/memory/store.js';
 
 test('development reports persist, are retry-safe, and stay scoped by project and environment', async () => {
@@ -36,5 +37,24 @@ test('development reports persist, are retry-safe, and stay scoped by project an
     } finally {
       reopened.close(); otherEnvironment.close(); otherProject.close();
     }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('upgrading v24 creates an empty development history without losing existing data', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-dev-migrate-'));
+  const filename = path.join(root, 'history.sqlite');
+  try {
+    const original = new Store(filename, 'test');
+    const applicationId = original.applicationSubject()?.id;
+    assert.ok(applicationId);
+    original.close();
+    const legacy = new Database(filename);
+    legacy.exec('DROP TABLE dev_history; DELETE FROM schema_migrations WHERE version=25');
+    legacy.close();
+    const upgraded = await Store.open(filename, 'test');
+    try {
+      assert.equal(upgraded.applicationSubject()?.id, applicationId);
+      assert.deepEqual(upgraded.devHistory.list(0), { runs: [], next_offset: null });
+    } finally { upgraded.close(); }
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -47,6 +47,7 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
   for(const required of ['save it promptly','write opt-in','Do not save secrets','transient run outcomes','report that the learning was not persisted']) assert.ok(CODEX_SKILL.includes(required),required);
   assert.ok(CODEX_SKILL.split('\n').length >= 45 && CODEX_SKILL.split('\n').length <= 75, 'keep the shared skill concise');
   for(const required of ['qa_start({ issue_key, environment_id, idempotency_key, requested_at })','qa_status({ run_id, environment_id })','qa_result','qa_scenario_page','qa_review','qa_export','qa_report','No browser action is allowed before approval']) assert.ok(CODEX_SKILL.includes(required),required);
+  for(const required of ['dev_run_record', 'not a QA run', 'Never include secrets', 'does not publish to the ticket']) assert.ok(CODEX_SKILL.includes(required),required);
   assert.match(CODEX_SKILL, /^---\nname: umb-ui-testing\ndescription: .+\n---/);
 });
 
