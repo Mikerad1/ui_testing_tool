@@ -43,6 +43,7 @@ type StoreWriteOperations = {
   backfillNode(input:BackfillNodeWrite):boolean;
   backfillEdge(input:BackfillEdgeWrite):boolean;
   mcpNode(input:McpNodeWrite):any;
+  replaceLearning(id:string, input:McpNodeWrite):string;
   mcpEdge(input:McpEdgeWrite):any;
 };
 
@@ -90,5 +91,6 @@ export const storeLearningCommit = Object.freeze({
   backfillNode: (store:Store,input:BackfillNodeWrite)=>forStore(store).backfillNode(input),
   backfillEdge: (store:Store,input:BackfillEdgeWrite)=>forStore(store).backfillEdge(input),
   mcpNode:(store:Store,input:McpNodeWrite)=>forStore(store).mcpNode(input),
+  replaceLearning:(store:Store,id:string,input:McpNodeWrite)=>forStore(store).replaceLearning(id,input),
   mcpEdge:(store:Store,input:McpEdgeWrite)=>forStore(store).mcpEdge(input),
 });

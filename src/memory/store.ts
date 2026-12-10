@@ -4,7 +4,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {normalizeLocator} from '../knowledge/locator-proposals.js';
-import {hasNlpMetadata, NLP_METADATA_KEY, type YamlReconciliationPlan, type YamlRecordFingerprint} from './learning-types.js';
+import {LearningEditConflict, hasNlpMetadata, NLP_METADATA_KEY, type YamlReconciliationPlan, type YamlRecordFingerprint} from './learning-types.js';
 import {assertMcpGraphNodeType, assertMcpRelationSignature, attachPendingGraphMutationFinalizers, finalizeGraphMutation, registerPrimaryGraphMutationFinalizer, registerStoreWriteOperations, type BackfillEdgeWrite, type BackfillNodeWrite, type EvidenceReference, type McpEdgeWrite, type McpNodeWrite} from './store-internal.js';
 import {clearGraphMutationCapture, installGraphMutationCapture, readGraphMutationWriteSet} from './graph-mutation.js';
 import {createSearchIndexFinalizer,migrateSearchIndexV14,rebuildSearchIndexIfVersionChanged} from './search-index.js';
@@ -159,6 +159,7 @@ export class Store {
       backfillNode:input=>this.#commitBackfillNode(input),
        backfillEdge:input=>this.#commitBackfillEdge(input),
         mcpNode:input=>this.#commitMcpNode(input),
+        replaceLearning:(id,input)=>this.#replaceLearning(id,input),
         mcpEdge:input=>this.#commitMcpEdge(input),
       });
     }catch(error){
@@ -767,6 +768,48 @@ export class Store {
     const rows=this.#database.prepare('SELECT evidence_id,run_id,subject_node_id FROM memory_candidate_evidence_refs WHERE project_id=? AND environment=? AND observation_id=? ORDER BY evidence_id LIMIT 5').all(this.projectId,this.memoryEnvironment,observationId) as EvidenceReference[];
     const check=this.#database.prepare(`SELECT 1 FROM evidence e JOIN runs r ON r.project_id=e.project_id AND r.id=e.run_id JOIN nodes n ON n.project_id=e.project_id AND n.environment=? AND n.id=e.subject_node_id WHERE e.project_id=? AND e.id=? AND e.run_id=? AND e.subject_node_id=? AND e.kind='assertion' AND e.outcome='passed' AND r.memory_environment=? AND r.status='passed' AND n.tombstone=0 AND n.superseded_by IS NULL AND n.verification_status NOT IN ('stale','superseded') AND n.conflict_status='none'`);
     return rows.map(ref=>{const valid=Boolean(check.get(this.memoryEnvironment,this.projectId,ref.evidence_id,ref.run_id,ref.subject_node_id,this.memoryEnvironment));return{...ref,valid,status:valid?'current' as const:'invalid' as const};});
+  }
+  #savedAgentLearningSql(){
+    return ` n.type='note' AND n.origin='agent' AND n.canonical_key GLOB 'agent-note:*'
+      AND n.tombstone=0 AND n.superseded_by IS NULL AND n.verification_status NOT IN ('stale','superseded')
+      AND n.conflict_status='none' AND c.source_kind='mcp_node'
+      AND EXISTS(SELECT 1 FROM json_each(c.links_json) l WHERE json_extract(l.value,'$.kind')='node' AND json_extract(l.value,'$.id')=n.id)
+      AND json_type(n.attributes_json,'$.content')='text'`;
+  }
+  #savedAgentLearningSource(){
+    return ` FROM nodes n JOIN memory_candidate_observations c ON c.project_id=n.project_id AND c.environment=n.environment
+      AND c.source_key=substr(n.canonical_key,12) WHERE n.project_id=? AND n.environment=? AND ${this.#savedAgentLearningSql()}`;
+  }
+  listStudioLearnings(query:string,offset:number){
+    const size=20;
+    const rows=this.#database.prepare(`SELECT n.id,n.display_name title,
+      substr(json_extract(n.attributes_json,'$.content'),1,220) preview, min(c.created_at) saved_at
+      ${this.#savedAgentLearningSource()} AND
+      (?='' OR instr(lower(n.display_name),lower(?))>0 OR instr(lower(json_extract(n.attributes_json,'$.content')),lower(?))>0)
+      GROUP BY n.id ORDER BY saved_at DESC,n.id DESC LIMIT ? OFFSET ?`)
+      .all(this.projectId,this.memoryEnvironment,query,query,query,size+1,offset) as Array<{id:string;title:string;preview:string;saved_at:string}>;
+    return {notes:rows.slice(0,size),next_offset:rows.length>size?offset+size:null};
+  }
+  studioLearning(id:string){
+    return this.#database.prepare(`SELECT n.id,n.display_name title,json_extract(n.attributes_json,'$.content') content,min(c.created_at) saved_at,
+      EXISTS(SELECT 1 FROM nodes prev WHERE prev.project_id=n.project_id AND prev.environment=n.environment AND prev.superseded_by=n.id) corrected
+      ${this.#savedAgentLearningSource()} AND n.id=? GROUP BY n.id`)
+      .get(this.projectId,this.memoryEnvironment,id) as {id:string;title:string;content:string;saved_at:string;corrected:0|1}|undefined;
+  }
+  #replaceLearning(id:string,input:McpNodeWrite):string{
+    return this.#withGraphMutation(()=>{
+      if(!this.studioLearning(id))throw new LearningEditConflict();
+      const old=this.get(id) as {verification_status:string};
+      const changed=this.#commitMcpNode(input) as {id:string};
+      if(!changed||changed.id===id||!this.studioLearning(changed.id))throw Error('Learning replacement not available');
+      const now=new Date().toISOString();
+      const result=this.#database.prepare("UPDATE nodes SET tombstone=1,superseded_by=?,verification_status='stale',updated_at=? WHERE project_id=? AND environment=? AND id=? AND tombstone=0 AND superseded_by IS NULL")
+        .run(changed.id,now,this.projectId,this.memoryEnvironment,id);
+      if(result.changes!==1)throw new LearningEditConflict();
+      this.#database.prepare('INSERT INTO memory_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),this.projectId,id,'studio_learning_correction',JSON.stringify({replacement_id:changed.id}),now);
+      appendLifecycleEvent(this.#database,{projectId:this.projectId,environment:this.memoryEnvironment,entityKind:'node',entityId:id,action:'superseded',fromState:old.verification_status,toState:'stale',reasonCode:'superseded_by_replacement',relatedEntityKind:'node',relatedEntityId:changed.id,context:{source:'studio_operator'},createdAt:now});
+      return changed.id;
+    });
   }
   #commitMcpNode(input:McpNodeWrite){
     assertMcpGraphNodeType(input.type);

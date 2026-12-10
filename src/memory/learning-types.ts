@@ -1,3 +1,7 @@
+export class LearningEditConflict extends Error {
+  constructor() { super('This learning has changed or is no longer available.'); this.name='LearningEditConflict'; }
+}
+
 export const NLP_METADATA_KEY = '__umb_memory_nlp';
 const nlpMetadataBrands = new WeakSet<object>();
 
