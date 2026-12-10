@@ -46,6 +46,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     const studio=`${origin}/studio/`,index=await fetch(studio);assert.equal(index.status,200);assert.match(index.headers.get('content-security-policy')??'',/base-uri 'self'/);
     assert.equal(await index.clone().text().then(body=>body.includes(operatorCode)),false,'operator code is never included in client HTML');
     assert.equal((await fetch(`${studio}api/qa/history?project_id=one`)).status,401);
+    assert.equal((await fetch(`${studio}api/dev/history?project_id=one`)).status,401);
     assert.equal((await fetch(`${studio}api/session`)).status,401,'UI APIs are not public when MCP has no token');
     assert.equal((await fetch(`${studio}api/session`,{method:'POST',headers:{origin:'http://evil.invalid','content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'cross-origin login is rejected');
     assert.equal((await fetch(`${studio}api/session`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})})).status,403,'a write with missing Origin is rejected');
@@ -66,6 +67,18 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
     assert.equal((await jiraCheck('one')).status,409);
     assert.equal((await jiraCheck('two')).status,409,'no configured Jira provider means no live request');
 
+    const devReport={run_id:'da46c8a5-84aa-467a-b779-7d26dfa1e9b8',work_item:'DEV-1',title:'Invoice totals',criteria:[
+      {id:'AC-1',text:'Calculate invoice total',status:'covered',evidence:'Invoice unit test passed'},
+      {id:'AC-2',text:'Handle cash rounding',status:'unverified'},
+    ]};
+    two.store.devHistory.record(devReport);
+    one.store.devHistory.record({...devReport,title:'Invoice totals in one'});
+    assert.equal((await fetch(`${studio}api/dev/history?project_id=one`,{headers:{cookie}})).status,409);
+    assert.equal((await fetch(`${studio}api/dev/history?project_id=two&offset=-1`,{headers:{cookie}})).status,400);
+    const devResponse=await fetch(`${studio}api/dev/history?project_id=two`,{headers:{cookie}});
+    assert.equal(devResponse.status,200);
+    const devPage=await devResponse.json() as {runs:Array<typeof devReport>};
+    assert.deepEqual(devPage.runs[0]?.criteria,devReport.criteria);
     const currentHistory=await fetch(`${studio}api/qa/history?project_id=two`,{headers:{cookie}});
     assert.equal(currentHistory.status,200);
     assert.deepEqual((await currentHistory.json() as {runs:unknown[]}).runs,[]);
@@ -151,6 +164,12 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.getByRole('button',{name:'Hide diagram'}).click();
         if(screenshots)await page.screenshot({path:path.join(screenshots,'workflow-narrow.png'),fullPage:true});
         await page.setViewportSize({width:1280,height:900});
+        await nav.getByRole('link',{name:'Dev History',exact:true}).click();
+        await page.getByRole('heading',{name:'Dev History',exact:true}).waitFor();
+        await page.getByText('1 / 2 covered',{exact:true}).waitFor();
+        await page.getByText('Invoice totals in one',{exact:true}).click();
+        await page.getByText('Invoice unit test passed',{exact:false}).waitFor();
+        await page.getByText('Unverified',{exact:true}).waitFor();
         await nav.getByRole('link',{name:'QA history',exact:true}).click();
         await page.getByRole('heading',{name:'QA history',exact:true}).waitFor();
         await page.getByText('No matching QA runs.',{exact:false}).waitFor();

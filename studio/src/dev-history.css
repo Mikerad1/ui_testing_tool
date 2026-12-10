@@ -1,0 +1,16 @@
+:host { display: block; }
+.toolbar, summary, .criterion { display:flex; align-items:center; justify-content:space-between; gap:.75rem; }
+.toolbar { margin-bottom:1rem; flex-wrap:wrap; }
+p { margin:0; overflow-wrap:anywhere; }
+details { border:1px solid var(--studio-line, #727784); border-radius:.5rem; margin-bottom:.65rem; }
+summary { display:list-item; padding:.8rem 1rem; cursor:pointer; overflow-wrap:anywhere; }
+summary:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+.run, .coverage { display:inline-flex; vertical-align:middle; }
+.run { flex-direction:column; gap:.2rem; margin-inline:.35rem .85rem; }
+.run span, .coverage, .evidence { font-size:.85rem; }
+.coverage, .badge { border:1px solid currentColor; border-radius:1rem; padding:.15rem .55rem; }
+.body { padding:0 1rem 1rem; }
+ul { list-style:none; padding:0; margin:0; }
+li { border-top:1px solid var(--studio-line, #727784); padding:.7rem 0; display:grid; gap:.35rem; }
+.change-ref { margin-bottom:.7rem; }
+.more { margin-top:.4rem; }

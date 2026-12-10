@@ -1,6 +1,7 @@
 import { PlaywrightFollowupInput } from '../qa/playwright-followup.js';
 import { JiraRestAdapter } from '../qa/jira/rest.js';
 import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
+import { devRunSchema } from '../studio/dev-history.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -301,6 +302,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
        };
       const tool = (name: string, description: string, schema: any, fn: (args: any) => unknown | Promise<unknown>) => mcp.tool(name, description, schema, invokeTool(fn,name==='memory_search'));
       const strictTool = (name: string, description: string, schema: z.ZodTypeAny, fn: (args: any) => unknown | Promise<unknown>, responseLimit?:()=>number, qaOperation=false) => mcp.registerTool(name, { description, inputSchema: schema instanceof z.ZodObject ? schema.strict() : schema }, invokeTool(fn,false,responseLimit,qaOperation));
+      strictTool('dev_run_record', 'Save one project-local development report with acceptance-criteria coverage. Does not run QA, call providers, or verify the reported evidence.', devRunSchema, args => selected().store.devHistory.record(args));
       const qaProjectsEnabled=projects.some(project=>project.config.qa?.enabled===true);
       function qaError(code:import('../qa/contracts/index.js').McpQaError['code'],message:string):never { throw new QaMcpError(code,message); }
       const requireQaProject=():ServeProject=>{
@@ -1036,6 +1038,19 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               studioJson(res,200,{project_id,run_id,...result});return;
             }catch{studioJson(res,500,{error:'jira_status_unavailable'});return;}
             finally{studioJiraStatusReads.delete(auth);}
+          }
+          if(req.method==='GET'&&requestPath==='/studio/api/dev/history'){
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const project=auth.selectedProjectId?projectById.get(auth.selectedProjectId):undefined;
+            if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            const url=new URL(req.url??'/', 'http://localhost');
+            if(url.searchParams.get('project_id')!==project.config.project.id){studioJson(res,409,{error:'project_changed'});return;}
+            const offset=Number(url.searchParams.get('offset')??'0');
+            if(!Number.isSafeInteger(offset)||offset<0||offset>1_000_000){studioJson(res,400,{error:'invalid_request'});return;}
+            try{
+              studioJson(res,200,{project_id:project.config.project.id,...project.store.devHistory.list(offset)});
+            }catch{studioJson(res,500,{error:'history_unavailable'});}
+            return;
           }
           if(req.method==='GET'&&(requestPath==='/studio/api/qa/history'||requestPath==='/studio/api/qa/history/run')){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}

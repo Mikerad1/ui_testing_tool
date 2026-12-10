@@ -38,7 +38,16 @@ test('multi-project MCP sessions select projects, isolate browser state, enforce
   const first=await connect('agent-one'),second=await connect('agent-two'),third=await connect('agent-three');
   const listed=await first.client.callTool({name:'project_list',arguments:{}}) as any;assert.deepEqual(listed.structuredContent.data.map((item:any)=>item.project_id),['project-a','project-b']);
   const unselected=await first.client.callTool({name:'memory_stats',arguments:{}}) as any;assert.equal(unselected.structuredContent.error.code,'project_selection_required');assert.equal(unselected.structuredContent.project_id,null);
+  const devArgs={run_id:'da46c8a5-84aa-467a-b779-7d26dfa1e9b8',work_item:'DEV-1',title:'Verify invoice UI',
+    criteria:[{id:'AC-1',text:'Invoice total is visible',status:'unverified'}]};
+  const devWithoutProject=await first.client.callTool({name:'dev_run_record',arguments:devArgs}) as any;
+  assert.equal(devWithoutProject.structuredContent.error.code,'project_selection_required');
   const firstSelected=await first.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(firstSelected.structuredContent.data.project_id,'project-a');
+  const devSaved=await first.client.callTool({name:'dev_run_record',arguments:devArgs}) as any;
+  assert.equal(devSaved.structuredContent.ok,true,JSON.stringify(devSaved.structuredContent));
+  assert.equal(devSaved.structuredContent.data.run_id,devArgs.run_id);
+  assert.equal(storeA.devHistory.list(0).runs[0]?.work_item,'DEV-1');
+  assert.deepEqual(storeB.devHistory.list(0).runs,[]);
   const secondSelected=await second.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(firstSelected.structuredContent.data.browser_ready,false);assert.equal(secondSelected.structuredContent.data.browser_ready,false,'project selection creates a fresh, not-yet-navigated context');
   const denied=await third.client.callTool({name:'project_select',arguments:{project_id:'project-a'}}) as any;assert.equal(denied.structuredContent.error.code,'capacity_exceeded');
   const coordination=await first.client.callTool({name:'coordination_list',arguments:{}}) as any;assert.equal(coordination.structuredContent.data.parallel_scopes,true);assert.deepEqual(coordination.structuredContent.data.scopes.map((scope:any)=>scope.scope),['details-work','home-work']);
