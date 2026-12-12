@@ -376,3 +376,30 @@ test('a legacy inline draft reopens and two workflows persist as separate JSON d
     assert.equal(await readFile(path.join(f.knowledgeRoot,'workflows/one.json'),'utf8'),one.content);
   } finally { await rm(f.root,{recursive:true,force:true}); }
 });
+
+test('flow diagnostics identify schema fields, reference locations, and the actual subflow caller', async () => {
+  const f=await fixture();
+  try {
+    const initial=await f.manager.get();
+    const recorded={schema_version:1,kind:'workflow',id:'recorded',name:'Recorded flow',steps:[{id:'go',action:'navigate',path:'/home'},{id:'choose',action:'click',target:{screen:'absent-private-value',element:'submit'}}]};
+    const recordedPath='knowledge/workflows/recorded.json';
+    const edited=await save(f.manager,initial.source_revision,[{path:recordedPath,content:JSON.stringify(recorded)}]);
+    assert.deepEqual(edited.validation.diagnostics,[{path:recordedPath,code:'invalid_reference',field_path:['steps',1,'target','screen'],message:'The referenced screen does not exist in this project. Choose an existing screen.'}]);
+    await assert.rejects(()=>f.manager.publish({base_revision:initial.source_revision,draft_revision:edited.draft_revision}),error=>error instanceof StudioDraftError&&JSON.stringify(error.details)===JSON.stringify(edited.validation.diagnostics));
+    recorded.steps[0]!.path='https://private-value.invalid/';
+    const schema=await save(f.manager,initial.source_revision,[{path:recordedPath,content:JSON.stringify(recorded)}],edited.draft_revision);
+    assert(schema.validation.diagnostics.some(issue=>issue.code==='invalid_document'&&issue.field_path?.join('.')==='steps.0.path'&&/project-relative/.test(issue.message)));
+    assert(!JSON.stringify(schema.validation).includes('private-value'));
+    const caller=(id:string,child:string)=>JSON.stringify({schema_version:1,kind:'workflow',id,name:id,steps:[{id:'call',action:'run_flow',workflow_id:child,inputs:{},outputs:{}}]});
+    const valid=JSON.stringify({schema_version:1,kind:'workflow',id:'child',name:'Child',steps:[{id:'first',action:'navigate',path:'/home'}]});
+    const badPath='knowledge/workflows/z-missing.json';
+    const subflows=await save(f.manager,initial.source_revision,[{path:'knowledge/workflows/a-valid.json',content:caller('first-caller','child')},{path:'knowledge/workflows/child.json',content:valid},{path:badPath,content:caller('bad-caller','private-child')}],schema.draft_revision);
+    assert.equal(subflows.validation.diagnostics[0]?.path,badPath);
+    assert.deepEqual(subflows.validation.diagnostics[0]?.field_path,['steps',0,'workflow_id']);
+    assert(!JSON.stringify(subflows.validation).includes('private-child'));
+    const malformed=await save(f.manager,initial.source_revision,[{path:'knowledge/app.yaml',content:'schema_version: 1\nkind: application\nname: [secret\nid: malformed\n'}],subflows.draft_revision);
+    assert.equal(malformed.validation.diagnostics[0]?.code,'invalid_yaml');
+    assert.equal(typeof malformed.validation.diagnostics[0]?.line,'number');
+    assert(!JSON.stringify(malformed.validation).includes('secret'));
+  }finally{await rm(f.root,{recursive:true,force:true});}
+});

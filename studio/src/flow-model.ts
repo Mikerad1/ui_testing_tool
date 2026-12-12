@@ -12,7 +12,7 @@ export function readWorkflowFiles(files: Array<{ path: string; content: string; 
     try { raw = parseKnowledgeFile(file.path, file.content); } catch { continue; }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw as any).kind !== 'workflow') continue;
     const doc = raw as WorkflowDoc;
-    if (typeof doc.id !== 'string' || typeof doc.name !== 'string' || !Array.isArray(doc.steps)) continue;
+    if (typeof doc.id !== 'string' || typeof doc.name !== 'string' || !Array.isArray(doc.steps) || doc.steps.some(step=>!step||typeof step!=='object'||typeof step.id!=='string')) continue;
     result.push({ path: file.path, doc, isDraft: file.is_draft === true });
   }
   return result.sort((a, b) => a.doc.name.localeCompare(b.doc.name) || a.doc.id.localeCompare(b.doc.id));
@@ -56,7 +56,7 @@ export function flowEdges(doc: WorkflowDoc): FlowEdge[] {
   if (doc.control_flow) return doc.steps.flatMap(step => step.action === 'decision'
     ? [{ from: step.id, to: step.on_true, label: 'Yes' }, { from: step.id, to: step.on_false, label: 'No' }]
     : step.action === 'choice'
-      ? [...step.branches.map((branch: any) => ({ from: step.id, to: branch.next, label: branch.label })), ...(step.fallback ? [{ from: step.id, to: step.fallback.next, label: step.fallback.label }] : [])]
+      ? [...(Array.isArray(step.branches)?step.branches:[]).filter(Boolean).map((branch: any) => ({ from: step.id, to: branch.next, label: branch.label })), ...(step.fallback ? [{ from: step.id, to: step.fallback.next, label: step.fallback.label }] : [])]
     : step.next ? [{ from: step.id, to: step.next }] : []);
   return doc.steps.slice(0, -1).map((step, index) => ({ from: step.id, to: doc.steps[index + 1]!.id }));
 }

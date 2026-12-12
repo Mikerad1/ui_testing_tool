@@ -22,7 +22,7 @@ type Change = { path: string; content: string | null };
 type SavedDraft = { schema_version: 1; base_revision: string; changes: Change[] };
 type TransactionManifest = { schema_version: 1; transaction_id: string; project_root_realpath: string; config_target: string; knowledge_root: string; changes: Array<{ path: string; existed: boolean; old_hash: string | null; new_hash: string | null; old_mode: number | null; new_mode: number | null }> };
 type SourceFiles = Map<string, { absolute: string; content: string; mode: number }>;
-export type StudioDiagnostic = { path: string; code: string; message: string };
+export type StudioDiagnostic = { path: string; code: string; message: string; field_path?: Array<string|number>; line?: number; column?: number };
 
 export class StudioDraftError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly details?: unknown) { super(message); }
@@ -304,7 +304,10 @@ export class StudioDraftManager {
       const knowledge = [...files].filter(([key]) => key.startsWith('knowledge/')).map(([key, value]) => ({ path: key.slice('knowledge/'.length), content: value.content }));
       try { await validateKnowledgeContents(knowledge); }
       catch (error) {
-        if (error instanceof KnowledgeContentValidationError) diagnostics.push({ path: error.sourcePath === 'knowledge' ? 'knowledge' : `knowledge/${error.sourcePath}`, code: error.code, message: 'Knowledge files have invalid syntax, fields, IDs, or references.' });
+        if (error instanceof KnowledgeContentValidationError) {
+          const logicalPath=error.sourcePath==='knowledge'?'knowledge':`knowledge/${error.sourcePath}`;
+          for(const detail of error.details.length?error.details:[{message:'A field does not meet the knowledge schema requirements.'}]) diagnostics.push({path:logicalPath,code:error.code,...detail});
+        }
         else diagnostics.push({ path: 'knowledge', code: 'invalid_knowledge', message: 'Knowledge files have invalid syntax, fields, IDs, or references.' });
       }
       return { valid: diagnostics.length === 0, diagnostics, effects, document_count: knowledge.length, knowledge_scope: 'currently_configured_root' };
