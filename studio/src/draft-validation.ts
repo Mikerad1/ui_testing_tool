@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, Injectable, Input } from '@angular/core';
 
-export type StudioDiagnostic = { path: string; code: string; message: string };
+export type StudioDiagnostic = { path: string; code: string; message: string; field_path?: Array<string|number>; line?: number; column?: number };
 export type StudioValidation = { valid: boolean; diagnostics: StudioDiagnostic[]; effects: StudioDiagnostic[]; document_count: number; knowledge_scope: 'currently_configured_root' };
 export type StudioDraftSaveResult = { source_revision: string; draft_revision: string | null; stale: false; changes: number; validation: StudioValidation };
 export type StudioDraftPublishResult = { published: true; base_revision: string; published_revision: string; config_apply: 'restart_required' | 'unchanged'; knowledge_apply: 'live_current_project_root' | 'unchanged'; files: number };
@@ -19,6 +19,15 @@ export type StudioDraftSnapshot = {
 };
 export type StudioDraftStatus = Omit<StudioDraftSnapshot, 'files' | 'deletions' | 'workflow_deletions' | 'source_paths'>;
 export type StudioWorkflowRun = { run_id: string; status: 'running' | 'failed' | 'interrupted'; workflow_id: string | null; step_id?: string; action?: string; error_code?: string; pinned_revision?: string };
+
+export function diagnosticField(parts: Array<string|number> = []): string {
+  return parts.reduce<string>((label, part) => typeof part==='number'
+    ? `${label}[${part+1}]`
+    : `${label?label+' · ':''}${part==='*'?'entry':part.replaceAll('_',' ')}`, '');
+}
+export class StudioDraftApiError extends Error {
+  constructor(message: string, readonly diagnostics: StudioDiagnostic[] = []) { super(message); }
+}
 
 @Injectable({ providedIn: 'root' })
 export class StudioDraftApi {
@@ -62,8 +71,9 @@ export class StudioDraftApi {
 
   private async write<T>(path: string, body: unknown): Promise<T> {
     const response = await fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
-    const result = await response.json() as T & { message?: string };
-    if (!response.ok) throw new Error(result.message ?? 'Studio could not save the project draft.');
+    const result = await response.json() as T & { message?: string; error?:string; details?: unknown };
+    if (!response.ok) throw new StudioDraftApiError(result.message ?? 'Studio could not save the project draft.',
+      result.error==='validation_failed'&&Array.isArray(result.details)?result.details:[]);
     return result;
   }
 }
@@ -95,7 +105,7 @@ export class StudioDraftApi {
         }
         @if (validation.diagnostics.length) {
           <ul class="diagnostics" aria-label="YAML validation issues">
-            @for (item of validation.diagnostics; track item.path + item.code) { <li><b>{{item.path}}</b><span>{{item.message}}</span></li> }
+            @for (item of validation.diagnostics; track $index) { <li><b>{{item.path}}@if(item.line){ · Line {{item.line}}@if(item.column){, column {{item.column}}}}</b><span>@if(item.field_path?.length){<strong>{{field(item.field_path)}}: </strong>}{{item.message}}</span></li> }
           </ul>
         }
       }
@@ -112,6 +122,7 @@ export class StudioDraftApi {
   `]
 })
 export class DraftValidationSummaryComponent {
+  readonly field=diagnosticField;
   @Input() loading = false;
   @Input() error = '';
   @Input() validation: StudioValidation | null = null;

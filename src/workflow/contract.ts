@@ -86,7 +86,7 @@ const workflowVariable=z.union([
 ]);
 const baseWorkflow=z.object({schema_version:z.literal(1),kind:z.literal('workflow'),id:safeId,name:z.string().min(1).max(300),start_screen:screenRef.optional(),end_screen:screenRef.optional(),requires:z.object({role:roleRef.optional(),environment:z.array(z.string().min(1).max(100)).max(20).optional()}).strict().optional(),inputs:z.record(flowInputName,flowInput).optional(),outputs:z.record(flowInputName,flowOutput).optional(),variables:z.record(variableName,workflowVariable).optional(),preconditions:z.array(assertion).max(20).optional(),control_flow:z.object({start:safeId}).strict().optional(),steps:z.array(workflowStepSchema).min(1).max(100),on_failure:z.object({capture:z.array(z.enum(['snapshot','screenshot','console_errors'])).max(3).optional(),stop:z.literal(true).default(true)}).strict().optional()}).strict();
 export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
-  const input=workflow as any;const ids=new Set<string>();for(const step of input.steps){if(ids.has(step.id))ctx.addIssue({code:'custom',path:['steps'],message:'Step IDs must be unique'});ids.add(step.id);}
+  const input=workflow as any;const ids=new Set<string>();for(const [index,step] of input.steps.entries()){if(ids.has(step.id))ctx.addIssue({code:'custom',path:['steps',index,'id'],message:'Step IDs must be unique'});ids.add(step.id);}
   for(const name of Object.keys(input.inputs??{}))if(input.variables?.[name]&&input.variables[name].source!=='flow')ctx.addIssue({code:'custom',path:['inputs',name],message:'A flow input may share a name only with its flow-bound variable'});
   for(const [name,output] of Object.entries(input.outputs??{}) as Array<[string,any]>)if(!input.variables?.[output.from_variable])ctx.addIssue({code:'custom',path:['outputs',name,'from_variable'],message:`Output source variable ${output.from_variable} is not declared`});
   const declaredVariables=new Set([...Object.keys(input.variables??{}),...Object.keys(input.inputs??{})]);
@@ -108,7 +108,7 @@ export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
     const visiting=new Set<string>(),visited=new Set<string>();
     const walk=(id:string)=>{if(visiting.has(id)){ctx.addIssue({code:'custom',path:['control_flow'],message:'Control-flow graph must not contain cycles'});return;}if(visited.has(id)||!ids.has(id))return;visiting.add(id);for(const next of adjacency.get(id)??[])walk(next);visiting.delete(id);visited.add(id);};
     if(ids.has(input.control_flow.start))walk(input.control_flow.start);
-    for(const id of ids)if(!visited.has(id))ctx.addIssue({code:'custom',path:['steps'],message:`Step ${id} is unreachable from control-flow start`});
+    for(const id of ids)if(!visited.has(id))ctx.addIssue({code:'custom',path:['steps',id],message:`Step ${id} is unreachable from control-flow start`});
   }
   const refs=new Set<string>();
   const visit=(v:unknown,path:(string|number)[]=[]):void=>{

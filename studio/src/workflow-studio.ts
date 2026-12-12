@@ -15,7 +15,7 @@ import { CoordinationLeasesComponent } from './coordination-leases';
 import { InstanceConfigurationComponent } from './instance-configuration';
 import { ScreenDiscoveryComponent, type CurrentChoiceInventory } from './screen-discovery';
 import { FlowRecordingComponent, type BranchSuffixRequest } from './flow-recording';
-import { DraftValidationSummaryComponent, StudioDraftApi, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
+import { DraftValidationSummaryComponent, StudioDraftApi, StudioDraftApiError, diagnosticField, type StudioDiagnostic, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, replaceFixedSelectWithChoice, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
 type NodeCategory = 'action' | 'decision' | 'choice' | 'run_flow' | 'verify';
@@ -65,7 +65,7 @@ const pageGroups = [
           <span class="save-state" [class.dirty]="dirty()">{{busy() ? 'Working…' : dirty() ? 'Unsaved changes' : snapshot()?.draft_revision ? 'Draft saved' : 'All changes saved'}}</span>
           <button uiButton class="quiet-button" type="button" (click)="reload()" [disabled]="busy()">Reload</button>
           <button uiButton class="primary-button" type="button" (click)="saveDraft()" [disabled]="busy() || !doc()">Save draft</button>
-          <button uiButton class="publish-button" [class.publish-deletions]="!!snapshot()?.workflow_deletions?.length" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !snapshot()?.validation?.valid || snapshot()?.stale">{{snapshot()?.workflow_deletions?.length ? 'Publish with deletions' : 'Publish'}}</button>
+          <button uiButton class="publish-button" [class.publish-deletions]="!!snapshot()?.workflow_deletions?.length" type="button" (click)="publish()" [disabled]="busy() || !snapshot()?.draft_revision || !validation()?.valid || dirty() || snapshot()?.stale">{{snapshot()?.workflow_deletions?.length ? 'Publish with deletions' : 'Publish'}}</button>
           } @else if (dirty()) {
             <a class="draft-link" href="#flows" (click)="navigate('flows', $event)">Flow has unsaved changes</a>
           }
@@ -103,6 +103,28 @@ const pageGroups = [
       </div>
 
       <section class="studio-page flows-page" [hidden]="page() !== 'flows'" aria-label="Flows">
+      @if (validation()?.diagnostics; as issues) {
+        @if (issues.length) {
+          <section class="flow-issue-panel" aria-labelledby="publish-issues" aria-live="polite">
+            <header><h2 id="publish-issues">Cannot publish yet</h2><span>{{issues.length}} {{issues.length===1?'issue':'issues'}}</span></header>
+            <p>{{dirty()?'These issues are from the saved draft. Save again to check your edits.':'Fix the issues below, then save the draft again.'}}</p>
+            <ul>
+              @for (issue of issues; track $index) {
+                <li><div><strong>{{issueLocation(issue)}}</strong><p>{{issue.message}}</p>
+                  <code>{{issue.path}}@if (issue.line) { · line {{issue.line}}@if (issue.column) {, column {{issue.column}}}}</code>
+                  @if (fieldLabel(issue); as field) { <span class="issue-field">{{field}}</span> }
+                </div>
+                @if (issueFlow(issue)) {
+                  <button uiButton type="button" class="quiet-button" [disabled]="busy()" (click)="openIssue(issue)">{{canOpenIssueStep(issue) ? 'Go to step' : 'Open flow'}}</button>
+                } @else if (issue.path.startsWith('knowledge/')) {
+                  <small>{{issue.path.startsWith('knowledge/workflows/') ? 'Open this file in your project editor.' : 'Review this file in Project knowledge or your project editor.'}}</small>
+                }
+                </li>
+              }
+            </ul>
+          </section>
+        }
+      }
       @if (snapshot()?.workflow_deletions?.length) {
         <section class="pending-deletions" aria-labelledby="pending-delete-title">
           <h2 id="pending-delete-title">Pending workflow deletions</h2>
@@ -208,10 +230,13 @@ const pageGroups = [
           }
         </section>
 
-        <aside class="inspector" aria-label="Workflow details">
+        <aside #issueInspector class="inspector" tabindex="-1" aria-label="Workflow details">
           @if (doc(); as current) {
             <div class="inspector-head"><span>DETAILS</span><span class="inspect-id">{{selectedStepId() || 'FLOW'}}</span></div>
             <div class="inspector-scroll">
+              @for(issue of selectedStepIssues();track $index){
+                <p class="inspector-issue"><strong>{{fieldLabel(issue) || 'Step'}}</strong> {{issue.message}}</p>
+              }
               <section class="flow-settings">
                 <h2>Workflow</h2>
                 <label>Flow name<input type="text" [value]="current.name" (input)="setWorkflowField('name', inputValue($event))"></label>
@@ -370,7 +395,6 @@ const pageGroups = [
         </aside>
       </div>
 
-      @if (validation()?.diagnostics?.length) { <section class="validation-panel" aria-live="polite"><h2>Needs attention <span>{{validation()!.diagnostics.length}}</span></h2><ul>@for (item of validation()!.diagnostics; track item.path + item.code) { <li><code>{{item.path}}</code><span>{{item.message}}</span></li> }</ul></section> }
       @if (snapshot(); as state) { <details class="project-checks"><summary>Project validation <span>{{state.validation.valid ? 'Valid' : 'Needs attention'}}</span></summary><umb-draft-validation-summary [loading]="busy()" [error]="''" [validation]="state.validation" [sourceRevision]="state.source_revision" [draftRevision]="state.draft_revision" [configApply]="state.config_apply" [knowledgeApply]="state.knowledge_apply" [stale]="state.stale"></umb-draft-validation-summary></details> }
       </section>
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
@@ -426,6 +450,19 @@ const pageGroups = [
     </section>
   `,
   styles: [`
+    .flow-issue-panel{margin-bottom:12px;padding:12px 14px;border:1px solid var(--studio-line);border-radius:var(--studio-radius);background:var(--studio-surface);color:var(--studio-ink)}
+    .flow-issue-panel header,.flow-issue-panel li{display:flex;justify-content:space-between;align-items:baseline;gap:8px 16px;flex-wrap:wrap}
+    .flow-issue-panel h2{margin:0;color:var(--studio-danger);font-size:15px}
+    .flow-issue-panel header span,.flow-issue-panel small,.issue-field{color:var(--studio-muted);font-size:12px}
+    .flow-issue-panel p{margin:4px 0;color:var(--studio-muted);font-size:12px;line-height:1.5}
+    .flow-issue-panel ul{margin:8px 0 0;padding:0;list-style:none}
+    .flow-issue-panel li{padding:8px 0;border-top:1px solid var(--studio-line);font-size:13px;overflow-wrap:anywhere}
+    .flow-issue-panel li>div{min-width:0;flex:1 1 220px}
+    .flow-issue-panel code{font-size:11px;color:var(--studio-muted);margin-inline-end:10px}
+    .inspector-issue{margin:0 0 8px;padding:8px;border-radius:5px;background:var(--studio-subtle);color:var(--studio-danger);font-size:12px;overflow-wrap:anywhere}
+    .inspector-issue strong{display:block;text-transform:capitalize}
+    .inspector:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}
+
     :host{display:block;width:100%;color:var(--studio-ink);font-family:var(--studio-font)}*{box-sizing:border-box}button,input,select,textarea{font:inherit}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #f2b185;outline-offset:2px}
     .studio{display:flex;flex-direction:column;gap:12px;padding:0 0 20px}.workbench-head{min-height:83px;display:flex;align-items:center;justify-content:space-between;gap:18px;border-bottom:1px solid #2a3c48;padding:4px 0 14px}.heading-line{display:flex;align-items:center;gap:11px}.heading h1{margin:0;color:#f2f1e9;font-size:27px;font-weight:560;letter-spacing:-.03em}.heading p{margin:5px 0 0;color:#9fb1b5;font-size:11px}.heading p span{color:#f1a576;margin:0 4px}.local-badge{display:inline-flex;align-items:center;gap:6px;color:#a7e5c5;font-size:9px;font-weight:700;letter-spacing:.13em}.local-badge i{width:6px;height:6px;border-radius:50%;background:#74d0a8}.head-actions{display:flex;align-items:center;gap:8px}.save-state{color:#aebdc0;font-size:10px;min-width:95px}.save-state.dirty{color:#f5bd93}.quiet-button,.primary-button,.publish-button,.add-step{border-radius:5px;min-height:34px;padding:0 12px;font-size:11px;font-weight:650;cursor:pointer}.quiet-button{border:1px solid #425660;background:#142430;color:#d7e0df}.quiet-button:hover{background:#1b303b}.primary-button{border:1px solid #f0a172;background:#f0a172;color:#17252c}.primary-button:hover:not(:disabled){background:#ffc092}.publish-button{border:1px solid #3a6554;background:#26483d;color:#d6f2e3}.publish-button:disabled,.quiet-button:disabled,.primary-button:disabled{opacity:.5;cursor:not-allowed}.banner{padding:9px 12px;border-radius:5px;font-size:11px}.error-banner{border:1px solid #7b4f4b;background:#33292c;color:#ffc0b4}.notice-banner{border:1px solid #435e56;background:#20362f;color:#c4ead5}
     .workbench{display:grid;grid-template-columns:190px minmax(360px,1fr) 304px;min-height:660px;height:min(76vh,840px);border:1px solid #2d414b;border-radius:7px;background:#12212b;overflow:hidden}.flow-rail{display:flex;flex-direction:column;min-height:0;border-right:1px solid #2c3e48;background:#111f29}.rail-heading{height:45px;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 15px;color:#91a4aa;font-size:9px;font-weight:750;letter-spacing:.14em}.new-flow{width:25px;height:25px;border:1px solid #465c65;border-radius:4px;background:#192b35;color:#e9a376;font-size:17px;line-height:1;cursor:pointer}.new-flow:hover{border-color:#e9a376;background:#223741}.flow-list{display:grid;align-content:start;gap:2px;padding:0 6px;max-height:38%;overflow:auto}.flow-link{display:flex;align-items:center;gap:9px;width:100%;min-height:51px;padding:7px 8px;border:1px solid transparent;border-radius:5px;text-align:left;color:#c8d3d3;background:transparent;cursor:pointer}.flow-link:hover{background:#192c36}.flow-link.active{border-color:#435960;background:#1b303a;color:#f1f1e9}.flow-icon{width:25px;height:25px;display:grid;place-items:center;flex:none;border-radius:5px;background:#273c44;color:#f0a172;font-size:10px;font-weight:750}.flow-copy{min-width:0;display:grid;gap:3px}.flow-copy b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:650}.flow-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#91a5a9;font-size:9px}.draft-dot{width:6px;height:6px;flex:none;border-radius:50%;background:#f0a172}.rail-empty{padding:10px;color:#a4b4b7;font-size:10px;line-height:1.6}.node-list-details{margin-top:10px;border-top:1px solid #293d47;padding:10px 0 0}.node-list-details summary{display:flex;justify-content:space-between;padding:0 14px;color:#c7d2d2;font-size:10px;font-weight:650;list-style:none;cursor:pointer}.node-list-details summary::-webkit-details-marker{display:none}.node-list-details summary span{color:#91a5a9;font-variant-numeric:tabular-nums}.node-list{display:grid;gap:1px;padding:8px 6px 0;max-height:190px;overflow:auto}.node-list button{display:flex;align-items:center;gap:7px;width:100%;min-height:28px;padding:4px 7px;border:0;border-radius:4px;background:transparent;color:#abbabd;text-align:left;font-size:9px;cursor:pointer}.node-list button:hover,.node-list button.active{background:#20343e;color:#f5f1e8}.node-list button span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.node-list-kind{flex:none;color:#e7a77d;font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
@@ -629,6 +666,41 @@ export class WorkflowStudioComponent implements OnChanges {
   numberValue(event: Event): number { return Number((event.target as HTMLInputElement).value); }
   private openFlow(file: WorkflowFile): void { this.selectedPath.set(file.path); this.doc.set(structuredClone(file.doc)); this.selectedStepId.set(file.doc.steps[0]?.id ?? ''); this.points.set(readLayout(this.projectId, file.doc.id, file.doc)); this.dirty.set(false); this.validation.set(this.snapshot()?.validation ?? null); }
   selectFlow(path: string): void { if (path === this.selectedPath()) return; if (this.dirty() && !confirm('Discard your unsaved diagram changes?')) return; const file = this.flows().find(item => item.path === path); if (file) this.openFlow(file); }
+  private readonly issueInspector = viewChild<ElementRef<HTMLElement>>('issueInspector');
+  issueFlow(issue: StudioDiagnostic): WorkflowFile | undefined { return this.flowFiles().find(item=>item.path===issue.path); }
+  issueStep(issue: StudioDiagnostic): { id:string; label:string; index:number } | undefined {
+    const steps=this.issueFlow(issue)?.doc.steps;
+    const [section,index]=issue.field_path??[];
+    if(section!=='steps'||typeof index!=='number')return;
+    const step=steps?.[index];
+    return typeof step?.id==='string'&&step.id?{id:step.id,label:nodeTitle(step),index}:undefined;
+  }
+  canOpenIssueStep(issue: StudioDiagnostic): boolean {
+    const step=this.issueStep(issue);
+    return Boolean(step&&this.issueFlow(issue)?.doc.steps.filter(item=>item.id===step.id).length===1);
+  }
+  fieldLabel(issue: StudioDiagnostic): string {
+    const parts=issue.field_path??[];
+    return diagnosticField(this.issueStep(issue)?parts.slice(2):parts);
+  }
+  issueLocation(issue: StudioDiagnostic): string {
+    const flow=this.issueFlow(issue),step=this.issueStep(issue);
+    if(step&&flow)return `${flow.doc.name} · Step ${step.index+1}: ${step.label}`;
+    return flow?.doc.name??(issue.path.startsWith('config')?'Project configuration':'Project knowledge');
+  }
+  selectedStepIssues(): StudioDiagnostic[] {
+    return (this.validation()?.diagnostics??[]).filter(issue=>issue.path===this.selectedPath()&&this.issueStep(issue)?.id===this.selectedStepId());
+  }
+  openIssue(issue: StudioDiagnostic): void {
+    const flow=this.issueFlow(issue);
+    if(!flow)return;
+    this.selectFlow(flow.path);
+    if(this.selectedPath()!==flow.path)return;
+    const step=this.issueStep(issue);
+    if(step&&this.canOpenIssueStep(issue)&&this.doc()?.steps.some(item=>item.id===step.id))this.selectStep(step.id);
+    else this.selectStep('');
+    requestAnimationFrame(()=>{const inspector=this.issueInspector()?.nativeElement;if(inspector){const scroll=inspector.querySelector('.inspector-scroll');if(scroll)scroll.scrollTop=0;inspector.focus();inspector.scrollIntoView({block:'nearest'});}});
+  }
   selectStep(id: string): void { this.selectedStepId.set(id); }
   openBlockedRun(run: StudioWorkflowRun): void {
     if (!run.workflow_id) return;
@@ -879,12 +951,15 @@ export class WorkflowStudioComponent implements OnChanges {
     finally { this.busy.set(false); }
   }
   async publish(): Promise<void> {
-    const state = this.snapshot(); if (!state?.draft_revision || !state.validation.valid || state.stale || this.dirty()) { this.error.set('Save and validate a clean draft before publishing.'); return; }
+    const state = this.snapshot(); if (!state?.draft_revision || !this.validation()?.valid || state.stale || this.dirty()) { this.error.set('Save and validate a clean draft before publishing.'); return; }
     const deletions = state.workflow_deletions ?? [];
     if (deletions.length && !confirm(`Publish this project draft and permanently remove ${deletions.length === 1 ? deletions[0]!.name : deletions.length + ' workflows'}?`)) return;
     this.busy.set(true); this.error.set(''); this.notice.set('');
     try { const result = await this.api.publish(state.source_revision, state.draft_revision, this.projectId); await this.load(); this.notice.set(result.published ? 'Validated workflows published to the current project.' : 'The workflow draft was not published.'); }
-    catch (error) { this.error.set(error instanceof Error ? error.message : 'Could not publish the workflow draft.'); }
+    catch (error) {
+      if(error instanceof StudioDraftApiError&&error.diagnostics.length)this.validation.set({...state.validation,valid:false,diagnostics:error.diagnostics});
+      this.error.set(error instanceof Error ? error.message : 'Could not publish the workflow draft.');
+    }
     finally { this.busy.set(false); }
   }
   @HostListener('window:pointermove', ['$event']) moveDrag(event: PointerEvent): void { if (!this.drag) return; const rect = this.drag.canvas.getBoundingClientRect(); const x = Math.max(20, Math.round(event.clientX - rect.left - this.drag.offsetX)), y = Math.max(20, Math.round(event.clientY - rect.top - this.drag.offsetY)); this.points.set({ ...this.points(), [this.drag.id]: { x, y } }); this.dirty.set(true); }
