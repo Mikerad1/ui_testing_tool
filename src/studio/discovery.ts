@@ -4,8 +4,8 @@ import type { SnapshotElement } from '../browser/snapshot.js';
 export type DiscoveryLocator = { by: 'role' | 'label' | 'placeholder' | 'test_id' | 'text' | 'css'; role?: string; name?: string; value?: string; exact?: boolean };
 export type RawChoice = { label: string; value?: string; match_target?: { by: 'test_id'; value: string }; selected: boolean; disabled: boolean };
 export type RawChoiceGroup = { kind: 'select' | 'radio' | 'custom_select' | 'custom_radio'; label: string; locator?: DiscoveryLocator; member_ids?: string[]; options: RawChoice[]; complete: boolean; visible: boolean; enabled: boolean; unique: boolean };
-export type DiscoveryControl = { id: string; label: string; type: string; role: string; locator: DiscoveryLocator; visible: boolean; enabled: boolean; locator_review_required?: boolean; options?: Array<{ id: string; label: string; value?: string; match_target?: { by: 'test_id'; value: string }; locator: DiscoveryLocator; selected: boolean; disabled: boolean; locator_review_required?: boolean }>; options_complete?: boolean; note?: string };
-export type DiscoveredScreen = { id: string; name: string; route: string; controls: DiscoveryControl[]; partial: boolean; skipped: number; unsupported: number; revision: number };
+export type DiscoveryControl = { id: string; label: string; type: string; role: string; locator: DiscoveryLocator; visible: boolean; enabled: boolean; locator_review_required?: boolean; hierarchy?: string[]; options?: Array<{ id: string; label: string; value?: string; match_target?: { by: 'test_id'; value: string }; locator: DiscoveryLocator; selected: boolean; disabled: boolean; locator_review_required?: boolean }>; options_complete?: boolean; note?: string };
+export type DiscoveredScreen = { id: string; name: string; route: string; controls: DiscoveryControl[]; partial: boolean; truncated?: boolean; skipped: number; unsupported: number; revision: number };
 
 const secretName = /(?:password|passcode|secret|token|credential|authorization|api.?key|private.?key)/i;
 const highEntropy = /(?:\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_-]{32,}\b)/;
@@ -32,9 +32,11 @@ function safeChoiceValue(value: unknown, label: string): string | undefined {
 }
 const knownRoute = new Set(['home','dashboard','login','reset','invoice','invoices','payment','payments','customer','customers','order','orders','settings','profile','reports','users','products','account','admin','create','new','edit','view','list','detail','search','form','overview','billing','supplier','suppliers','transaction','transactions','employees','employee','projects','project']);
 const dynamicRouteParents = new Set(['account','accounts','customer','customers','employee','employees','invoice','invoices','order','orders','payment','payments','product','products','project','projects','supplier','suppliers','transaction','transactions','user','users']);
-function routePath(rawUrl: string): { route: string; generalized: boolean } {
+function routePath(rawUrl: string, exactPath: boolean): { route: string; generalized: boolean } {
   try {
     const url = new URL(rawUrl);
+    if(url.pathname.startsWith('//'))return {route:'/:segment',generalized:true};
+    if(exactPath && url.pathname.length<=240)return {route:url.pathname||'/',generalized:false};
     let generalized = false;
     let previous: string | undefined;
     const path = url.pathname.split('/').map(part => {
@@ -49,6 +51,12 @@ function routePath(rawUrl: string): { route: string; generalized: boolean } {
   } catch { return { route: '/', generalized: true }; }
 }
 function locatorFor(element: SnapshotElement): DiscoveryLocator | undefined {
+  const testId = element.selector.match(/^getByTestId\(("(?:[^"\\]|\\.)*")\)$/);
+  if (testId) {
+    try { const value = stableValue(JSON.parse(testId[1]!)); if (value) return { by: 'test_id', value }; } catch { /* fall through to manual mapping */ }
+  }
+  const scoped=element.selector.match(/^css(?:Review)?\(("(?:[^"\\]|\\.)*")\)$/);
+  if(scoped)try{const value:unknown=JSON.parse(scoped[1]!);if(typeof value==='string'&&value.length<=500)return { by:'css',value };}catch{/* fall through */}
   const label = cleanText(element.accessibleName || element.label || element.content || element.placeholder);
   const role = cleanText(element.role, 40);
   if (role && label) return { by: 'role', role, name: label, exact: true };
@@ -56,13 +64,10 @@ function locatorFor(element: SnapshotElement): DiscoveryLocator | undefined {
   if (fieldLabel) return { by: 'label', value: fieldLabel, exact: true };
   const placeholder = cleanText(element.placeholder);
   if (placeholder) return { by: 'placeholder', value: placeholder, exact: true };
-  const testId = element.selector.match(/^getByTestId\(("(?:[^"\\]|\\.)*")\)$/);
-  if (testId) {
-    try { const value = stableValue(JSON.parse(testId[1]!)); if (value) return { by: 'test_id', value }; } catch { /* fall through to manual mapping */ }
-  }
   return;
 }
 function locatorWasSuggested(element: SnapshotElement, locator: DiscoveryLocator): boolean {
+  if (locator.by === 'css') return element.selector.startsWith('css(');
   if (locator.by === 'test_id') return element.selector.startsWith('getByTestId(');
   if (locator.by === 'role') return element.selector.startsWith('getByRole(') && element.selector.includes(JSON.stringify(locator.name ?? ''));
   if (locator.by === 'label') return element.selector.startsWith('getByLabel(');
@@ -89,8 +94,8 @@ function safeOptions(group: RawChoiceGroup): { options: DiscoveryControl['option
 }
 
 /** Turn an existing compact, value-redacted browser snapshot into a draft-safe observation. */
-export function buildDiscoveredScreen(input: { url: string; revision: number; elements: SnapshotElement[]; choices?: RawChoiceGroup[]; truncated?: boolean; unsupported?: number }): DiscoveredScreen {
-  const routeInfo = routePath(input.url), route=routeInfo.route, screenId = `screen_${digest(route)}`;
+export function buildDiscoveredScreen(input: { url: string; revision: number; elements: SnapshotElement[]; choices?: RawChoiceGroup[]; truncated?: boolean; unsupported?: number; exactPath?: boolean }): DiscoveredScreen {
+  const routeInfo = routePath(input.url,input.exactPath===true), route=routeInfo.route, screenId = `screen_${digest(route)}`;
   const choices = (input.choices ?? []).map(group => ({ group, label: cleanText(group.label), locator: group.locator }));
   const used = new Set<string>(), controls: DiscoveryControl[] = [];
   const unsupported=Number.isSafeInteger(input.unsupported)&&input.unsupported!>0?Math.min(input.unsupported!,250):0;
@@ -120,11 +125,13 @@ export function buildDiscoveredScreen(input: { url: string; revision: number; el
     if (used.has(id)) { skipped++; partial = true; continue; }
     used.add(id);
     const suggested=locatorWasSuggested(element,locator);
-    controls.push({ id, label, type: element.inputType && element.inputType !== 'text' ? element.inputType : element.type, role, locator, visible: element.state?.visible === true, enabled: element.state?.enabled !== false, locator_review_required: !suggested, ...(!suggested ? {note:'Suggested locator may not be unique; review or map it before adding it to knowledge.'} : {}) });
+    const hierarchy=(element as SnapshotElement & {discoveryPath?:string[]}).discoveryPath?.map(item=>cleanText(item,100)).filter((item): item is string=>Boolean(item));
+    if(!suggested)partial=true;
+    controls.push({ id, label, type: element.inputType && element.inputType !== 'text' ? element.inputType : element.type, role, locator, ...(hierarchy?.length?{hierarchy}:{}), visible: element.state?.visible === true, enabled: element.state?.enabled !== false, locator_review_required: !suggested, ...(!suggested ? {note:locator.by==='css'?'This locator depends on the current page structure. Review or map it before saving.':'Suggested locator may not be unique; review or map it before adding it to knowledge.'} : {}) });
   }
   if (skipped || routeInfo.generalized) partial = true;
   controls.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
-  return { id: screenId, name: `Discovered screen · ${route}`, route, controls, partial, skipped, unsupported, revision: input.revision };
+  return { id: screenId, name: `Discovered screen · ${route}`, route, controls, partial, truncated:input.truncated===true, skipped, unsupported, revision: input.revision };
 }
 
 export function safeDiscoveryText(value: unknown): string | undefined { return cleanText(value, 160); }
