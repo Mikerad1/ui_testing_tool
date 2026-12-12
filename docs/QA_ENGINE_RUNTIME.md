@@ -99,7 +99,7 @@ export UMB_MCP_TOKEN='...'
 umb serve --config ./umb.config.yaml
 ```
 
-The HTTP endpoint remains `/mcp`; stdio uses `umb mcp --stdio --config ./umb.config.yaml`. QA setup does not install or register MCP connections. Install the workflow skill separately with `umb agent install --runtime codex --scope project --skill umb-qa-workflow` (or choose Copilot/user scope). The installer still defaults to `umb-ui-testing` when `--skill` is omitted.
+The HTTP endpoint remains `/mcp`; stdio uses `umb mcp --stdio --config ./umb.config.yaml`. QA setup does not install or register MCP connections. Install the workflow skill separately with `umb agent install --runtime codex --scope project --skill umb-qa-workflow` (or choose `--runtime copilot` or `--runtime claude`, and `--scope user` where appropriate). The installer still defaults to `umb-ui-testing` when `--skill` is omitted.
 
 ## Workflow and approval boundary
 
@@ -130,7 +130,7 @@ The same executing MCP session saves one follow-up via `qa_record_playwright_fol
 
 The default per-project runtime composes configured Jira, Azure DevOps/GitHub, same-project linked Jira context, changed-code analysis, local UMB knowledge retrieval, context batching, host-scenario validation, SQLite QA persistence, report rendering/export, and separately authorized Jira/Xray publishers. The caller's model generates scenarios; UMB has no generation endpoint dependency. `qaWorkflowProvider` remains an injection point for host adapters and fixtures; the CLI path no longer depends on it to register the expected tool profile.
 
-The repository tests can prove the logical workflow with fixture providers, a loopback application, MCP elicitation fixtures, and the ordinary UMB browser/assertion tools. They cannot prove that a user's Codex or Copilot client recognizes the installed `umb-qa-workflow` skill; install it with the steps above, confirm that the client exposes the QA tools and invokes the skill, then perform one fixture or non-production client smoke check. No GitHub issue/project state or live Jira write is part of this code audit.
+The repository tests can prove the logical workflow with fixture providers, a loopback application, MCP elicitation fixtures, and the ordinary UMB browser/assertion tools. They cannot prove that a user's Codex, Copilot, or Claude Code client recognizes the installed `umb-qa-workflow` skill; install it with the steps above, confirm that the client exposes the QA tools and invokes the skill, then perform one fixture or non-production client smoke check. No GitHub issue/project state or live Jira write is part of this code audit.
 
 ### Ticket discussion
 

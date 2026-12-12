@@ -59,3 +59,42 @@ test('agent commands select, inspect, diagnose, and safely remove the QA skill w
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Claude Code CLI manages both skills in the project without writing MCP settings', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-agent-claude-cli-'));
+  const priorCwd = process.cwd();
+  const priorExit = process.exitCode;
+  try {
+    process.chdir(root);
+    for (const [skill, shared] of [
+      ['umb-ui-testing', CODEX_SKILL],
+      ['umb-qa-workflow', QA_WORKFLOW_SKILL],
+    ] as const) {
+      const flags = ['--runtime', 'claude', '--scope', 'project', '--skill', skill];
+      const target = path.join(root, '.claude', 'skills', skill, 'SKILL.md');
+      assert.match((await cli(['agent', 'install', ...flags, '--dry-run'])).join('\n'), /Would install claude/);
+      await assert.rejects(readFile(target), { code: 'ENOENT' });
+      assert.match((await cli(['agent', 'install', ...flags])).join('\n'), /Installed claude/);
+      const installed = await readFile(target, 'utf8');
+      assert.ok(installed.startsWith(`---\nname: ${skill}\n`));
+      assert.match(installed, /operator answer the interactive MCP form/);
+      assert.equal(installed.replace(/\n## Claude Code\n\n[^\n]+\n/, ''), shared);
+      if (skill === 'umb-qa-workflow') assert.match(installed, /Skill tool in the current session, not a subagent/);
+      const listing = await cli(['agent', 'list', '--skill', skill]);
+      assert.ok(listing.some(line => line.startsWith('claude ') && line.includes('project: installed') && line.includes(target)));
+      const doctor = JSON.parse((await cli(['agent', 'doctor', ...flags, '--json'])).join('\n')) as {
+        ok: boolean; checks: { id: string; status: string }[];
+      };
+      assert.equal(doctor.ok, true);
+      assert.equal(doctor.checks.find(check => check.id === 'claude.host-recognition')?.status, 'not-tested');
+      assert.match((await cli(['agent', 'uninstall', ...flags])).join('\n'), /Uninstalled claude/);
+      await assert.rejects(readFile(target), { code: 'ENOENT' });
+    }
+    await assert.rejects(readFile(path.join(root, '.mcp.json')), { code: 'ENOENT' });
+    await assert.rejects(readFile(path.join(root, '.claude', 'settings.json')), { code: 'ENOENT' });
+  } finally {
+    process.chdir(priorCwd);
+    process.exitCode = priorExit;
+    await rm(root, { recursive: true, force: true });
+  }
+});

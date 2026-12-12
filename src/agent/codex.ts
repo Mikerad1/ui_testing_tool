@@ -5,7 +5,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 export type AgentScope = 'project' | 'user';
-export type AgentRuntime = 'codex' | 'copilot';
+export const AGENT_RUNTIMES = ['codex', 'copilot', 'claude'] as const;
+export type AgentRuntime = (typeof AGENT_RUNTIMES)[number];
 export type AgentSkill = 'umb-ui-testing' | 'umb-qa-workflow';
 export type AgentStatus = 'installed' | 'absent' | 'invalid';
 
@@ -164,7 +165,9 @@ export interface AgentLifecycleTestHooks {
 
 function targetPath(runtime: AgentRuntime, scope: AgentScope, skill: AgentSkill, cwd = process.cwd(), home = os.homedir()): string {
   const root = scope === 'project' ? cwd : home;
-  const skillRoot = runtime === 'codex' ? '.agents/skills' : scope === 'project' ? '.github/skills' : '.copilot/skills';
+  const skillRoot = runtime === 'claude' ? '.claude/skills'
+    : runtime === 'codex' ? '.agents/skills'
+      : scope === 'project' ? '.github/skills' : '.copilot/skills';
   return path.join(root, skillRoot, skill, 'SKILL.md');
 }
 
@@ -179,16 +182,30 @@ function selectedSkill(skill?: string): AgentSkill {
   return skill ?? 'umb-ui-testing';
 }
 
-function skillContent(skill: AgentSkill): string {
-  return skill === 'umb-ui-testing' ? CODEX_SKILL : QA_WORKFLOW_SKILL;
+function skillContent(runtime: AgentRuntime, skill: AgentSkill): string {
+  const shared = skill === 'umb-ui-testing' ? CODEX_SKILL : QA_WORKFLOW_SKILL;
+  if (runtime !== 'claude') return shared;
+
+  const setup = [
+    'Use the UMB tools exposed by the separately configured Claude Code MCP connection.',
+    'If that connection is missing, report it and stop; do not substitute shell commands or another browser tool.',
+    'For UMB approval requests, let the operator answer the interactive MCP form. Never manufacture approval.',
+    'If the form is unsupported, declined, or cancelled, stop the gated operation.',
+    ...(skill === 'umb-qa-workflow'
+      ? ['For the approved QA handoff below, load \`umb-ui-testing\` with Claude Code’s Skill tool in the current session, not a subagent.']
+      : []),
+  ].join(' ');
+  return shared.replace(/(\n# [^\n]+\n)/, `$1\n## Claude Code\n\n${setup}\n`);
 }
 
 function skillLabel(runtime: AgentRuntime, skill: AgentSkill): string {
   return skill === 'umb-ui-testing' ? `${runtime} skill` : `${runtime} ${skill} skill`;
 }
 
-function validateRuntime(runtime?: string): asserts runtime is AgentRuntime {
-  if (runtime !== 'codex' && runtime !== 'copilot') throw new Error(`Unsupported agent runtime "${runtime}"; supported runtimes: codex, copilot.`);
+export function validateRuntime(runtime?: string): asserts runtime is AgentRuntime {
+  if (!AGENT_RUNTIMES.some(candidate => candidate === runtime)) {
+    throw new Error(`Unsupported agent runtime "${runtime}"; supported runtimes: ${AGENT_RUNTIMES.join(', ')}.`);
+  }
 }
 function validateScope(scope?: string): asserts scope is AgentScope {
   if (scope !== 'project' && scope !== 'user') throw new Error('Scope must be project or user.');
@@ -231,7 +248,7 @@ export async function inspectAgentSkill(runtime: AgentRuntime, scope: AgentScope
   if (state !== 'file') return { runtime, scope, skill, path: target, status: 'invalid' };
   try {
     const text = await readFile(target, 'utf8');
-    return { runtime, scope, skill, path: target, status: text === skillContent(skill) ? 'installed' : 'invalid' };
+    return { runtime, scope, skill, path: target, status: text === skillContent(runtime, skill) ? 'installed' : 'invalid' };
   } catch { return { runtime, scope, skill, path: target, status: 'invalid' }; }
 }
 
@@ -326,7 +343,7 @@ export async function installAgentSkill(options: AgentOptions, hooks?: AgentLife
   validateRuntime(options.runtime);
   validateScope(options.scope);
   const skill = selectedSkill(options.skill);
-  const content = skillContent(skill);
+  const content = skillContent(options.runtime, skill);
   const target = targetPath(options.runtime, options.scope, skill, options.cwd, options.home);
   await checkParents(target);
   const state = await targetState(target);
@@ -436,7 +453,7 @@ export async function uninstallAgentSkill(options: AgentOptions, hooks?: AgentLi
   validateRuntime(options.runtime);
   validateScope(options.scope);
   const skill = selectedSkill(options.skill);
-  const content = skillContent(skill);
+  const content = skillContent(options.runtime, skill);
   const target = targetPath(options.runtime, options.scope, skill, options.cwd, options.home);
   await checkParents(target);
   const state = await targetState(target);
@@ -500,6 +517,8 @@ export async function agentDoctor(runtime: AgentRuntime, scope?: AgentScope, opt
       const version = execFileSync('codex', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
       checks.push({ id: 'codex.cli', status: version ? 'ok' : 'fail', message: version ? `Codex CLI: ${version}` : 'Codex CLI returned an empty version.', remediation: version ? 'No action required.' : 'Install Codex CLI or ensure codex is on PATH.' });
     } catch { checks.push({ id: 'codex.cli', status: 'fail', message: 'Codex CLI is unavailable.', remediation: 'Install Codex CLI or ensure codex is on PATH.' }); }
+  } else if (runtime === 'claude') {
+    checks.push({ id: 'claude.host-recognition', status: 'not-tested', message: 'Static skill validation does not establish Claude Code host recognition.', remediation: `Start Claude Code and check /${skill} in the slash-command menu. Check /mcp for the UMB connection.` });
   } else {
     checks.push({ id: 'copilot.host-recognition', status: 'not-tested', message: 'Static skill path/frontmatter validity does not establish Copilot CLI or VS Code host recognition; host recognition was not tested.', remediation: 'Verify skill recognition in a Copilot CLI or VS Code Copilot installation when available.' });
   }
