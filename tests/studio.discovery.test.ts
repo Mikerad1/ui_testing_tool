@@ -53,6 +53,17 @@ test('discovery normalizes routes, safe locators, choices, and page-derived text
   assert.equal(again.controls[0]?.id,button?.id,'same locator yields a stable control id across rescans');
 });
 
+test('opted-in exact discovery uses only the pathname and keeps distinct business routes',()=>{
+  const input={revision:1,elements:[],exactPath:true};
+  const finance=buildDiscoveredScreen({...input,url:'https://fixture.example/finances/accounting?secret=query-value#fragment-value'});
+  const config=buildDiscoveredScreen({...input,url:'https://fixture.example/finances/configuration/accounting'});
+  assert.equal(finance.route,'/finances/accounting');
+  assert.equal(config.route,'/finances/configuration/accounting');
+  assert.notEqual(finance.id,config.id);
+  assert.doesNotMatch(JSON.stringify(finance),/query-value|fragment-value/);
+  assert.equal(buildDiscoveredScreen({...input,url:'https://fixture.example//example.net/x'}).partial,true);
+});
+
 test('passive discovery observes only safe visible controls in the current main-frame fixture', {timeout:60000}, async()=>{
   const passwordSentinel='do-not-export-password-9fa';
   const fixture=createServer((request,response)=>{
@@ -63,7 +74,7 @@ test('passive discovery observes only safe visible controls in the current main-
     if(pathname==='/frame'){
       response.writeHead(200,{'content-type':'text/html'}).end('<!doctype html><title>Fixture frame</title><button>Frame-only control</button>');return;
     }
-    response.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Fixture</title><main><h1>Invoice</h1><label for="customer">Customer</label><input id="customer" value="${passwordSentinel}"><label for="password">Password</label><input id="password" type="password" value="${passwordSentinel}"><input type="hidden" value="hidden-${passwordSentinel}"><span id="hidden-label" hidden>hidden-label-secret-sentinel</span><input aria-labelledby="hidden-label"><label for="kind">Invoice type</label><select id="kind"><option value="credit" selected>Credit invoice</option><option value="opaque-customer-id">Debit invoice</option><optgroup hidden label="Private"><option value="hidden-value">Hidden option</option></optgroup><option disabled value="disabled">Disabled</option></select><fieldset><legend>Payment type</legend><label><input type="radio" name="payment" value="credit" checked>Credit payment</label><label><input type="radio" name="payment" value="debit">Debit payment</label></fieldset><div role="radiogroup" aria-label="Delivery method"><div role="radio" aria-label="Email delivery" aria-checked="true">Email delivery</div><div role="radio" aria-label="Postal delivery" aria-checked="false">Postal delivery</div></div><div role="combobox" aria-label="Currency" aria-controls="currency-options" style="width:120px;height:20px"></div><ul role="listbox" id="currency-options"><li role="option" aria-label="South African rand" aria-selected="true">South African rand</li><li role="option" aria-label="US dollar" aria-selected="false">US dollar</li></ul><label><input id="other-radio" type="radio" name="other">Credit payment</label><button type="button" id="count" onclick="window.clicked=(window.clicked||0)+1">Continue<span hidden>hidden-button-secret-sentinel</span></button><div role="gridcell">hidden-content-secret-sentinel</div><div id="private"><button>Redacted action</button></div><button hidden>Hidden action</button><iframe src="/frame"></iframe><script>window.clicked=0;</script>`);
+    response.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Fixture</title><main><h1>Invoice</h1><label for="customer">Customer</label><input id="customer" value="${passwordSentinel}"><label for="password">Password</label><input id="password" type="password" value="${passwordSentinel}"><input type="hidden" value="hidden-${passwordSentinel}"><span id="hidden-label" hidden>hidden-label-secret-sentinel</span><input aria-labelledby="hidden-label"><label for="kind">Invoice type</label><select id="kind"><option value="credit" selected>Credit invoice</option><option value="opaque-customer-id">Debit invoice</option><optgroup hidden label="Private"><option value="hidden-value">Hidden option</option></optgroup><option disabled value="disabled">Disabled</option></select><fieldset><legend>Payment type</legend><label><input type="radio" name="payment" value="credit" checked>Credit payment</label><label><input type="radio" name="payment" value="debit">Debit payment</label></fieldset><div role="radiogroup" aria-label="Delivery method"><div role="radio" aria-label="Email delivery" aria-checked="true">Email delivery</div><div role="radio" aria-label="Postal delivery" aria-checked="false">Postal delivery</div></div><div role="combobox" aria-label="Currency" aria-controls="currency-options" style="width:120px;height:20px"></div><ul role="listbox" id="currency-options"><li role="option" aria-label="South African rand" aria-selected="true">South African rand</li><li role="option" aria-label="US dollar" aria-selected="false">US dollar</li></ul><label><input id="other-radio" type="radio" name="other">Credit payment</label><button type="button" id="count" onclick="window.clicked=(window.clicked||0)+1">Continue<span hidden>hidden-button-secret-sentinel</span></button><div role="gridcell">hidden-content-secret-sentinel</div><div id="private"><button>Redacted action</button></div><button hidden>Hidden action</button><iframe src="/frame"></iframe><nav aria-label="Finances"><button data-fixture="direct">Accounting</button><section aria-label="Configuration"><button data-fixture="nested">Accounting</button></section></nav><script>window.clicked=0;</script>`);
   });
   const port=await listen(fixture),base=`http://127.0.0.1:${port}`,config={project:{base_url:base},browser:{headless:true,viewport:{width:900,height:700},allowed_origins:[],snapshot:{redact_selectors:['#private']}}} as Config,browser=new BrowserController(config);
   try{
@@ -80,6 +91,16 @@ test('passive discovery observes only safe visible controls in the current main-
     const customSelect=screen.controls.find(control=>control.label==='Currency');assert(customSelect,JSON.stringify(screen.controls.map(control=>({label:control.label,type:control.type,role:control.role}))));assert.equal(customSelect.options?.length,2);assert(customSelect.options?.some(option=>option.selected));assert.equal(screen.unsupported,2,'unsupported and sensitive visible controls are flagged without reading their content');
     assert(screen.controls.some(control=>control.label==='Credit payment'),'an unrelated labelled radio is not discarded because a separate radio group exists');
     assert(screen.controls.some(control=>control.label==='Continue'));
+    const accounting=screen.controls.filter(control=>control.label==='Accounting');
+    assert.equal(accounting.length,2);
+    const direct=accounting.find(control=>control.hierarchy?.join('/')==='Finances');
+    const nested=accounting.find(control=>control.hierarchy?.join('/')==='Finances/Configuration');
+    assert(direct&&nested);
+    assert.notEqual(direct.id,nested.id);
+    for(const [entry,fixtureId] of [[direct,'direct'],[nested,'nested']] as const){
+      assert.equal(entry.locator.by,'css');assert.equal(entry.locator_review_required,false);
+      assert.equal(await browser.page.locator(entry.locator.value!).getAttribute('data-fixture'),fixtureId);
+    }
     assert.equal(await browser.page.evaluate(()=>window.clicked),0,'observation did not invoke the button');
     const repeat=buildDiscoveredScreen({url:first.url,revision:first.revision,elements:first.elements,choices:first.choices as RawChoiceGroup[],truncated:first.truncated,unsupported:first.unsupported});assert.equal(repeat.id,screen.id);assert.deepEqual(repeat.controls.map(item=>item.id),screen.controls.map(item=>item.id),'rescanning a stable screen preserves control IDs');
     await browser.navigate('/billing','domcontentloaded');
@@ -91,7 +112,7 @@ test('passive discovery observes only safe visible controls in the current main-
 
 test('Studio discovery lifecycle pins the selected MCP tab and only retains reviewed-safe observations', {timeout:90000}, async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'umb-studio-discovery-'));
-  const app=createServer((_request,response)=>response.writeHead(200,{'content-type':'text/html'}).end('<!doctype html><title>Local test application</title><main><h1>Home</h1><label for="invoice">Invoice type</label><select id="invoice" data-testid="invoice-type"><option value="credit" data-testid="invoice-credit" selected>Credit invoice</option><option value="debit" data-testid="invoice-debit">Debit invoice</option><option value="private-customer-id">Other account</option></select><a href="/billing">Billing</a><button type="button" id="safe-action">Review</button><input type="password" value="apiSecretSentinel" autocomplete="current-password"></main>'));
+  const app=createServer((request,response)=>response.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Local test application</title><main><h1>Home</h1><label for="invoice">Invoice type</label><select id="invoice" data-testid="invoice-type"><option value="credit" data-testid="invoice-credit" selected>Credit invoice</option><option value="debit" data-testid="invoice-debit">Debit invoice</option><option value="private-customer-id">Other account</option></select><a href="/billing">Billing</a><button type="button" id="safe-action">Review</button><input type="password" value="apiSecretSentinel" autocomplete="current-password"></main>${request.url?.startsWith('/dashboard')?Array.from({length:260},(_,index)=>`<button>Menu ${String(index+1).padStart(3,'0')}</button>`).join(''):''}`));
   const appPort=await listen(app),origin=`http://127.0.0.1:${appPort}`,probe=createServer(),mcpPort=await listen(probe);await close(probe);
   const tokenEnv=`UMB_STUDIO_DISCOVERY_TOKEN_${process.pid}_${Date.now()}`,priorToken=process.env[tokenEnv],token=`local-test-${Date.now()}`,operatorCode='local-studio-operator';process.env[tokenEnv]=token;
   const projectRoot=path.join(root,'project'),knowledgeRoot=path.join(projectRoot,'knowledge'),database=path.join(projectRoot,'.umb','memory.sqlite'),configPath=path.join(projectRoot,'umb.config.yaml'),existingScreenPath=path.join(knowledgeRoot,'screens','legacy-billing.yaml'),existingScreenYaml=`schema_version: 1\nkind: screen\nid: legacy-billing\nname: Billing\nroute: /billing\nelements:\n  - id: invoice-kind\n    description: Canonical invoice type\n    locator: {by: role, role: combobox, name: Invoice type, exact: true}\nactions: []\n`,workflowPath=path.join(knowledgeRoot,'workflows','invoice-choice.yaml');await mkdir(knowledgeRoot,{recursive:true});await mkdir(path.dirname(database),{recursive:true});await mkdir(path.dirname(existingScreenPath),{recursive:true});await mkdir(path.dirname(workflowPath),{recursive:true});await writeFile(path.join(knowledgeRoot,'application.yaml'),`schema_version: 1\nkind: application\nid: fixture-app\nname: Fixture app\nbase_url: ${origin}\n`);await writeFile(existingScreenPath,existingScreenYaml);await writeFile(workflowPath,`schema_version: 1\nkind: workflow\nid: invoice-choice\nname: Invoice choice\ncontrol_flow: {start: invoice-choice}\nsteps:\n  - id: invoice-choice\n    action: select\n    label: Invoice type\n    target: {by: role, role: combobox, name: Invoice type}\n    value: credit\n    next: shared-continuation\n  - id: shared-continuation\n    action: assert\n    condition: visible\n    target: {by: role, role: combobox, name: Invoice type}\n`);
@@ -126,7 +147,9 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;assert.equal(view.status,'active');assert.equal(view.screens.length,0,'a stale observation is discarded');assert.match(view.notice,/page changed during the read-only scan/);
     allowDiscoveryRetry=true;view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
     assert(view.screens.some((screen:any)=>screen.route==='/billing'));
-    assert(!JSON.stringify(view).includes('apiSecretSentinel'));assert(!JSON.stringify(view).includes('private-customer-id'));assert(!JSON.stringify(view).includes('query-secret'));assert(!JSON.stringify(view).includes('fragment-secret'));assert(!JSON.stringify(view).includes('/reset/AB12'));
+    await browser.navigate('/reset/AB12?token=query-secret#fragment-secret','domcontentloaded');
+    view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
+    assert(!JSON.stringify(view).includes('apiSecretSentinel'));assert(!JSON.stringify(view).includes('private-customer-id'));assert(!JSON.stringify(view).includes('query-secret'));assert(!JSON.stringify(view).includes('fragment-secret'));assert(view.screens.some((item:any)=>item.route==='/reset/AB12'),'Studio keeps exact paths by default');
     await discovery.getByRole('button',{name:'Pause'}).click();await discovery.getByText('Paused',{exact:true}).waitFor();
     await browser.page.goto(`${origin}/home`,{waitUntil:'domcontentloaded'});view=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
     assert.equal(view.status,'paused');assert(!view.screens.some((screen:any)=>screen.route==='/home'),'a paused session does not collect the page the operator visited');
@@ -184,6 +207,26 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     await observedPicker.getByRole('button',{name:/\/billing/}).press('Enter');
     await discovery.locator('.discovery-screen').getByText('/billing',{exact:true}).waitFor();
     assert.equal(await discovery.locator('.discovery-screen').count(),1,'only one observation is shown for editing');
+    await observedPicker.getByRole('button',{name:/\/dashboard/}).click();
+    const paginator=discovery.getByRole('navigation',{name:'Observed controls pagination'});
+    await paginator.getByText('1–25 of 263',{exact:true}).waitFor();
+    const pageSize=paginator.getByLabel('Controls per page');
+    await pageSize.selectOption('10');
+    assert.equal(await discovery.locator('.control-item').count(),10);
+    await paginator.getByRole('button',{name:'Next'}).click();
+    await paginator.getByText('11–20 of 263',{exact:true}).waitFor();
+    const controlOnPage=discovery.locator('.control-item').first();
+    await controlOnPage.getByLabel('Description').fill('Reviewed on another page');
+    await paginator.getByRole('button',{name:'Previous'}).click();
+    await paginator.getByText('1–10 of 263',{exact:true}).waitFor();
+    await paginator.getByRole('button',{name:'Next'}).click();
+    await paginator.getByText('11–20 of 263',{exact:true}).waitFor();
+    assert.equal(await controlOnPage.getByLabel('Description').inputValue(),'Reviewed on another page');
+    await pageSize.selectOption('custom');
+    await paginator.getByLabel('Custom page size').fill('1000');
+    assert.equal(await discovery.locator('.control-item').count(),263);
+    await pageSize.selectOption('25');
+    await observedPicker.getByRole('button',{name:/\/billing/}).click();
     const captureDir=process.env.UMB_STUDIO_SCREENSHOT_DIR;
     if(captureDir){
       await mkdir(captureDir,{recursive:true});
@@ -200,6 +243,23 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     const draft=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;assert.equal(draft.validation.valid,true);assert(draft.files.filter((file:any)=>file.path.startsWith('knowledge/screens/')).length>=3);assert(draft.files.filter((file:any)=>file.path.startsWith('knowledge/screens/')).every((file:any)=>file.is_draft===true));assert(!JSON.stringify(draft).includes('apiSecretSentinel'));assert(!JSON.stringify(draft).includes('private-customer-id'));
     const linkedFile=draft.files.find((file:any)=>file.path==='knowledge/screens/legacy-billing.yaml');assert(linkedFile);const linked=parse(linkedFile.content) as any,linkedElement=linked.elements.find((element:any)=>element.id==='invoice-kind');assert.equal(linked.name,'Billing');assert.equal(linkedElement.description,'Canonical invoice type');assert.equal(linkedElement.locator.name,'Invoice type');assert(linkedElement.state);assert(linkedElement.options?.length>=2,'the accepted dropdown choices enrich the mapped existing control without replacing its description or locator');
     assert.deepEqual((await readdir(knowledgeRoot)).sort(),['application.yaml','screens','workflows'],'the Studio handoff creates drafts only, leaving published project YAML untouched');assert.equal(await readFile(existingScreenPath,'utf8'),existingScreenYaml);assert.match(await readFile(workflowPath,'utf8'),/action: select\n[\s\S]*value: credit/,'canonical recorded select YAML remains unchanged while its Studio choice draft is unpublished');
+    const largeScreen=draft.files.filter((file:any)=>file.path.startsWith('knowledge/screens/')).map((file:any)=>parse(file.content)).find((doc:any)=>doc.route==='/dashboard');
+    assert.equal(largeScreen.elements.length,263,'saving is not limited to the displayed page');
+    assert(largeScreen.elements.some((item:any)=>item.description==='Reviewed on another page'));
+    await studioPage.getByRole('link',{name:'Flows',exact:true}).click();
+    await flowLink.click();
+    await studioPage.locator('.node-card.choice').click();
+    await studioPage.getByLabel('Target kind').selectOption('screen');
+    await studioPage.getByLabel('Knowledge screen').selectOption(largeScreen.id);
+    const target=studioPage.getByLabel('Screen control');
+    await target.selectOption(largeScreen.elements.find((item:any)=>item.description==='Invoice type').id);
+    await studioPage.getByRole('button',{name:'Save draft'}).first().click();
+    await studioPage.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
+    const finalDraft=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;
+    const flowDraft=parse(finalDraft.files.find((file:any)=>file.path==='knowledge/workflows/invoice-choice.yaml').content) as any;
+    const flowTarget=flowDraft.steps.find((item:any)=>item.action==='choice').target;
+    assert.equal(flowTarget.screen,largeScreen.id);
+    assert.equal(flowTarget.element,await target.inputValue());
     const crossOrigin=await fetch(`${api}/discovery/start`,{method:'POST',headers:{origin:'http://evil.invalid',cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'demo',browser_session_id:currentCandidate})});assert.equal(crossOrigin.status,403);
   }finally{
     await uiBrowser?.close().catch(()=>{});if(mcpSessionId)await fetch(`http://127.0.0.1:${mcpPort}/mcp`,{method:'DELETE',headers:{'mcp-session-id':mcpSessionId,authorization:`Bearer ${token}`}}).catch(()=>{});await client?.close().catch(()=>{});await transport?.close().catch(()=>{});

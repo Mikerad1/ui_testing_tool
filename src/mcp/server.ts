@@ -103,7 +103,7 @@ export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
-type StudioDiscoveryCapture={projectId:string;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;browserSessionId?:string;currentScreenId?:string;lastRevision:number;screens:Map<string,DiscoveredScreen>;notice?:string};
+type StudioDiscoveryCapture={projectId:string;exactPath:boolean;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;browserSessionId?:string;currentScreenId?:string;lastRevision:number;screens:Map<string,DiscoveredScreen>;notice?:string};
 type StudioDiscoveryCandidate={mcpSessionId:string;tabId:string};
 type StudioFlowRecording={projectId:string;status:'active'|'paused'|'ended';browserSessionId?:string;tabId?:string;origin:string;flowId:string;flowName:string;startScreen?:string;startRoute:string;steps:RecordedBrowserAction[];overflow:boolean;notice?:string};
 const STUDIO_SESSION_COOKIE='umb_studio_session';
@@ -803,10 +803,10 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             else if(capture.status==='active'&&controller.revision!==capture.lastRevision){
               capture.currentScreenId=undefined;
               try{
-                const scanTab=controller.activeId,scanUrl=controller.page.url(),scanRevision=controller.revision,found=await controller.discoverySnapshot(),screen=buildDiscoveredScreen({url:found.url,revision:found.revision,elements:found.elements,choices:found.choices as RawChoiceGroup[],truncated:found.truncated,unsupported:found.unsupported});
+                const scanTab=controller.activeId,scanUrl=controller.page.url(),scanRevision=controller.revision,found=await controller.discoverySnapshot(),screen=buildDiscoveredScreen({url:found.url,revision:found.revision,elements:found.elements,choices:found.choices as RawChoiceGroup[],truncated:found.truncated,unsupported:found.unsupported,exactPath:capture.exactPath});
                 if(active.closed||capture.mcpSessionId!==active.id||found.tab_id!==scanTab||found.revision!==scanRevision||controller.activeId!==scanTab||controller.page.url()!==scanUrl||controller.revision!==scanRevision||!allowedDiscoveryPage(project,controller))throw Error('stale_discovery_observation');
                 const prior=capture.screens.get(screen.id);
-                if(prior){const controls=new Map(prior.controls.map(item=>[item.id,item]));for(const item of screen.controls)controls.set(item.id,item);screen.controls=[...controls.values()].sort((a,b)=>a.label.localeCompare(b.label)||a.id.localeCompare(b.id));screen.partial=prior.partial||screen.partial;screen.skipped=Math.max(prior.skipped,screen.skipped);screen.unsupported=Math.max(prior.unsupported,screen.unsupported);screen.name=prior.name;}
+                if(prior){const controls=new Map(prior.controls.map(item=>[item.id,item]));for(const item of screen.controls)controls.set(item.id,item);screen.controls=[...controls.values()].sort((a,b)=>a.label.localeCompare(b.label)||a.id.localeCompare(b.id));screen.partial=prior.partial||screen.partial;screen.truncated=prior.truncated||screen.truncated;screen.skipped=Math.max(prior.skipped,screen.skipped);screen.unsupported=Math.max(prior.unsupported,screen.unsupported);screen.name=prior.name;}
                 capture.screens.set(screen.id,screen);capture.currentScreenId=screen.id;capture.lastRevision=controller.revision;capture.notice=undefined;
               }catch{capture.currentScreenId=undefined;capture.notice='The page changed during the read-only scan. Navigate to a stable screen and scan again.';}
             }
@@ -869,7 +869,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const action=requestPath.slice('/studio/api/discovery/'.length);
             if(!['start','pause','resume','scan','end'].includes(action)){studioJson(res,404,{error:'not_found'});return;}
             let body:any;try{body=await readJsonBody(req,32*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
-            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id'].includes(key))||action==='start'&&typeof body.browser_session_id!=='string'||action==='resume'&&body.browser_session_id!==undefined&&typeof body.browser_session_id!=='string'||action!=='start'&&action!=='resume'&&body.browser_session_id!==undefined){studioJson(res,400,{error:'invalid_request',message:'Choose an active browser session for discovery.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id','exact_path'].includes(key))||body.exact_path!==undefined&&(action!=='start'||typeof body.exact_path!=='boolean')||action==='start'&&typeof body.browser_session_id!=='string'||action==='resume'&&body.browser_session_id!==undefined&&typeof body.browser_session_id!=='string'||action!=='start'&&action!=='resume'&&body.browser_session_id!==undefined){studioJson(res,400,{error:'invalid_request',message:'Choose an active browser session for discovery.'});return;}
             if(!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before using discovery.'});return;}
             const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             let capture=studioDiscoveryCaptures.get(auth);
@@ -877,7 +877,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               const candidate=studioDiscoveryCandidates.get(auth)?.get(body.browser_session_id),active=studioBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
               if(!candidate||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||!allowedDiscoveryPage(project,controller)){studioJson(res,409,{error:'browser_session_unavailable',message:'That exact browser tab is no longer active on an allowed project origin. Refresh the list and choose an eligible tab.'});return;}
               const mcpSessionId=candidate.mcpSessionId;
-              capture={projectId:auth.selectedProjectId,status:'active',mcpSessionId,tabId:controller.activeId,browserSessionId:body.browser_session_id,lastRevision:-1,screens:new Map()};studioDiscoveryCaptures.set(auth,capture);
+              capture={projectId:auth.selectedProjectId,exactPath:body.exact_path===true,status:'active',mcpSessionId,tabId:controller.activeId,browserSessionId:body.browser_session_id,lastRevision:-1,screens:new Map()};studioDiscoveryCaptures.set(auth,capture);
             }else{
               if(!capture||capture.projectId!==auth.selectedProjectId){studioJson(res,409,{error:'discovery_not_started',message:'Start discovery on an eligible active browser session first.'});return;}
               if(action==='pause')capture.status='paused';
