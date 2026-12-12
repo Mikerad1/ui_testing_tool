@@ -306,3 +306,19 @@ test('stage stat failure reports exact temporary path and preserves unverified f
   const temporary = failure.message.match(/recovery path: (.+)\.$/)?.[1]; assert.ok(temporary);
   assert.equal((await lstat(temporary!)).isFile(), true); assert.equal((await readFile(temporary!)).byteLength, 0);
 }));
+
+test('Claude Code user install is isolated from project and other runtimes', async () => {
+  await fixture(async (cwd, home) => {
+    const opts = { runtime: 'claude', scope: 'user', cwd, home, skill: 'umb-qa-workflow' } as const;
+    const file = path.join(home, '.claude', 'skills', opts.skill, 'SKILL.md');
+    await installAgentSkill(opts);
+    assert.equal((await inspectAgentSkill('claude', 'user', opts)).path, file);
+    assert.equal((await inspectAgentSkill('claude', 'user', opts)).status, 'installed');
+    assert.equal((await inspectAgentSkill('claude', 'project', opts)).status, 'absent');
+    assert.equal((await inspectAgentSkill('codex', 'user', opts)).status, 'absent');
+    assert.equal((await inspectAgentSkill('copilot', 'user', opts)).status, 'absent');
+    await writeFile(file, 'locally edited');
+    await assert.rejects(uninstallAgentSkill(opts), /was changed; refusing to remove/);
+    assert.equal(await readFile(file, 'utf8'), 'locally edited');
+  });
+});
