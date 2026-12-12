@@ -75,3 +75,12 @@
   .observed-heading { flex-wrap: wrap; gap: 3px; }
   .discovery-footer .primary { width: 100%; }
 }
+
+.route-mode { flex-wrap: wrap; color: var(--studio-ink); }
+.route-mode small { color: var(--studio-muted); }
+.control-pagination { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
+.control-pagination label { display: grid; gap: 4px; min-width: 0; color: var(--studio-muted); font-size: 11px; font-weight: 650; }
+.control-pagination input { max-width: 112px; }
+.page-range { margin-inline-start: auto; align-self: center; color: var(--studio-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.page-actions { display: flex; gap: 6px; }
+.control-select .control-path { color: var(--studio-ink); font-weight: 600; }

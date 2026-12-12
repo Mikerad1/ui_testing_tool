@@ -91,7 +91,7 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     ]);
     assert.equal(scan.status(),200);
     const observed=await scan.json() as any;
-    assert.ok(observed.screens.some((screen:any)=>screen.route==='/invoice/:segment' && screen.controls.some((control:any)=>control.label==='Review invoice')),JSON.stringify(observed));
+    assert.ok(observed.screens.some((screen:any)=>screen.route==='/invoice/new' && screen.controls.some((control:any)=>control.label==='Review invoice')),JSON.stringify(observed));
     await studioRecorderBrowser.navigate(`${origin}/home`,'domcontentloaded',30000);
     await studioPage.getByRole('link',{name:'Recording',exact:true}).click();
     assert.equal(browsers.length,1,'navigating between Studio screens did not create another browser');
@@ -121,7 +121,7 @@ test('Studio records operator-only safe actions, preserves a full-document link 
     assert.equal(studioRecorderBrowser.browser.isConnected(),false);
     const afterClosing=await(await fetch(`${api}/discovery`,{headers:{cookie}})).json() as any;
     assert.equal(afterClosing.status,'ended');
-    assert.ok(afterClosing.screens.some((screen:any)=>screen.route==='/invoice/:segment'),'closing preserves Discovery observations for review');
+    assert.ok(afterClosing.screens.some((screen:any)=>screen.route==='/invoice/new'),'closing preserves Discovery observations for review');
     const beforeDiscard=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;
     const refreshView=await studioPage.evaluate(()=>fetch('/studio/api/flow-recording').then(r=>r.json()));
     // Polling is paused while reviewing; keep the UI and final browser state in sync.
