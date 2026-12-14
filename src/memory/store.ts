@@ -19,6 +19,7 @@ import {exceedsSearchQueryTextLimit, normalizeSearchText, SEARCH_NORMALIZER_VERS
 import {migrateQaPersistenceV19} from '../qa/schema-v19.js';
 import {migrateQaPersistenceV20} from '../qa/schema-v20.js';
 import {migrateQaPersistenceV23} from '../qa/schema-v23.js';
+import {migrateQaPersistenceV26} from '../qa/schema-v26.js';
 import {QaPersistence} from '../qa/persistence.js';
 import {DevHistory, migrateDevHistory} from '../studio/dev-history.js';
 import {commitYamlReconciliation} from './yaml-commit.js';
@@ -97,7 +98,7 @@ function semanticAttributesJson(value:string|Record<string,unknown>):string{
   }
 }
 
-export const CURRENT_SCHEMA_VERSION=25;
+export const CURRENT_SCHEMA_VERSION=26;
 
 export type CandidateObservationSourceKind='mcp_node'|'mcp_edge'|'yaml_document'|'backfill_node'|'backfill_edge';
 export type CandidateObservationStatus='proposed'|'conflict'|'stale'|'superseded'|'rejected';
@@ -430,6 +431,7 @@ export class Store {
       migrateDevHistory(this.#database);
       this.#database.prepare('INSERT INTO schema_migrations VALUES(25,?)').run(new Date().toISOString());
     }).immediate();
+    if(!has(26))migrateQaPersistenceV26(this.#database);
   }
   close(){this.#database.close();}
   #yamlNodeOwnedSql(alias:string):string{return `EXISTS(SELECT 1 FROM yaml_ownership y JOIN yaml_sources ys ON ys.project_id=y.project_id AND ys.environment=y.environment AND ys.path=y.source_path WHERE y.project_id=${alias}.project_id AND y.environment=${alias}.environment AND y.entity_id=${alias}.id AND y.entity_type=${alias}.type AND y.entity_key=${alias}.canonical_key AND y.tombstone=0 AND y.conflict_status='none' AND y.hash=${alias}.content_hash AND ys.active=1 AND ys.hash=y.hash)`;}

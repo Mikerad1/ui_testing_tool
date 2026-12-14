@@ -1,3 +1,4 @@
+import { assertForgeContextResponse, ForgeContextScopeSchema, forgeContextIdentity, type ForgeContextResponse, type ForgeContextScope } from './forge-context.js';
 import { PlaywrightFollowupInput, PlaywrightFollowupReport, type PlaywrightFollowup } from './playwright-followup.js';
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
@@ -311,6 +312,54 @@ export class QaPersistence {
     ).get(project.project_id, project.environment_id, runId) as QaRunRow | undefined;
     if (!row) throw new QaPersistenceError('not_found', 'QA run was not found in this project and environment');
     return row;
+  }
+
+  #forgeContextReceipt(scopeInput: ForgeContextScope) {
+    const scope = ForgeContextScopeSchema.parse(scopeInput);
+    const project = this.#assertProject(scope.project);
+    const row = this.#findRun(project, scope.run_id);
+    const request = QaRunRequestSchema.parse(JSON.parse(row.request_json));
+    if (request.github_project_issue || request.requirement_ids.length !== 1
+        || request.requirement_ids[0] !== scope.jira_issue_key
+        || request.azure_devops_work_item_id !== scope.azure_devops_work_item_id) {
+      throw new QaPersistenceError('invalid_request', 'Forge context must match the exact tickets on the QA run');
+    }
+    const parameters = [project.project_id, project.environment_id, scope.run_id, scope.context_revision];
+    const receipt = this.#database.prepare(`
+      SELECT request_key,response_json FROM qa_forge_context
+      WHERE project_id=? AND environment_id=? AND run_id=? AND context_revision=?
+    `).get(...parameters) as { request_key: string; response_json: string } | undefined;
+    if (receipt && receipt.request_key !== forgeContextIdentity(scope)) {
+      throw new QaPersistenceError('conflict', 'Forge context revision already belongs to a different request');
+    }
+    return { scope, parameters, receipt, row };
+  }
+
+  getForgeContext(scopeInput: ForgeContextScope): ForgeContextResponse | null {
+    const { scope, receipt } = this.#forgeContextReceipt(scopeInput);
+    return receipt ? assertForgeContextResponse(scope, JSON.parse(receipt.response_json)) : null;
+  }
+
+  recordForgeContext(scopeInput: ForgeContextScope, candidate: unknown): ForgeContextResponse {
+    return this.#database.transaction(() => {
+      const { scope, parameters, receipt, row } = this.#forgeContextReceipt(scopeInput);
+      if (row.cancel_requested || row.execution_status !== 'not_started'
+          || !['generating', 'awaiting_generation', 'revising'].includes(row.generation_status)) {
+        throw new QaPersistenceError('invalid_state', 'QA run no longer accepts Forge context');
+      }
+      const previous = receipt ? assertForgeContextResponse(scope, JSON.parse(receipt.response_json)) : undefined;
+      const next = assertForgeContextResponse(scope, candidate, previous?.correlation_id);
+      if (previous?.status === 'ready' || (previous?.status === 'failed' && previous.errors.every(error => !error.retryable))) {
+        return previous;
+      }
+      // A late gather reply must not overwrite an already-correlated status.
+      this.#database.prepare(`
+        INSERT INTO qa_forge_context(project_id,environment_id,run_id,context_revision,request_key,response_json)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,environment_id,run_id,context_revision)
+        DO UPDATE SET response_json=excluded.response_json
+      `).run(...parameters, next.idempotency_key, JSON.stringify(next));
+      return next;
+    }).immediate();
   }
 
   #readCurrentScenarioSet(project: QaProjectIdentity, row: QaRunRow): { revision: string; scenarios: Scenario[]; coverage: CoverageReport; manifest_hash: string } {
