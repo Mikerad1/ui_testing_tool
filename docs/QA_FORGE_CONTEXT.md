@@ -43,3 +43,34 @@ This contract does not enable a connector by default or deploy a Forge app.
   step per call. A host can resume a pending job with the saved correlation
   ID, wait at least the advertised retry delay, and apply its run deadline.
   No import/export file, separate QA run, or browser credential is required.
+
+## Configure Studio QA runs
+
+Enable QA on the project as usual. Before starting UMB, set
+`UMB_FORGE_QA_CONNECTORS` to a JSON array of connector entries. Connector
+scopes must match the Forge installation policy. For example:
+
+```json
+[
+  {
+    "id": "forge-demo",
+    "label": "Demo Jira via Forge",
+    "project_id": "umbrella",
+    "environment_id": "qa",
+    "jira_projects": ["DEMO"],
+    "endpoint": "https://your-installation.atlassian-dev.net/your-trigger",
+    "credential_env": "UMB_FORGE_DEMO_BEARER"
+  }
+]
+```
+
+Set the named bearer as an environment secret. Studio never loads the secret,
+endpoint or raw source pack into the browser. In **Operate → QA runs**, select
+the connector and enter the exact Jira key and Azure DevOps work item ID.
+Pending work resumes on the same run; use **Retry collection** for a
+recoverable error or **Edit work records** to start a distinct request without
+changing the old one. Reopen recent runs from the same project and environment.
+Source provenance, questions recorded by the QA engine, and saved responses
+are shown on the run; saving a response does not approve a scenario or trigger
+a provider write. Scenario generation, publishing, and execution are separate
+from the read-only acquisition step.

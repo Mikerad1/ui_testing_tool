@@ -1,3 +1,4 @@
+import { QaProcessComponent } from './qa-process';
 import { HelperStatusComponent } from './helper-status';
 import { LearningsComponent } from './learnings';
 import { DevHistoryComponent } from './dev-history';
@@ -31,6 +32,7 @@ const pages = [
   { id: 'helper-status', label: 'Helper status', description: 'Check project helpers and restart the knowledge helper' },
   { id: 'runtime', label: 'Runtime config', description: 'Compare saved settings with the effective runtime' },
   { id: 'dev-history', label: 'Dev History', description: 'Review development runs and acceptance-criteria coverage' },
+  { id: 'qa-process', label: 'QA runs', description: 'Gather Forge context, track progress and review questions' },
   { id: 'qa-history', label: 'QA history', description: 'Review tested issues, pull requests and available Xray links' },
   { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
   { id: 'coordination', label: 'Coordination', description: 'Manage resource sharing and lease rules' },
@@ -40,14 +42,14 @@ type StudioPage = (typeof pages)[number]['id'];
 const pageGroups = [
   { label: 'Build', pages: ['flows', 'recording', 'sharing'] },
   { label: 'Knowledge', pages: ['discovery', 'knowledge', 'learnings'] },
-  { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-history', 'dev-history', 'coordination', 'instance'] },
+  { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-process', 'qa-history', 'dev-history', 'coordination', 'instance'] },
 ] as const;
 
 
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, HelperStatusComponent, LearningsComponent, QaHistoryComponent, QaProcessComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './workflow-orienteering.css',
   template: `
@@ -430,6 +432,11 @@ const pageGroups = [
           <umb-dev-history [projectId]="projectId"></umb-dev-history>
         </section>
       }
+      @if (page() === 'qa-process') {
+        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
+          <umb-qa-process [projectId]="projectId"></umb-qa-process>
+        </section>
+      }
       @if (page() === 'qa-history') {
         <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
           <umb-qa-history [projectId]="projectId"></umb-qa-history>
@@ -545,6 +552,7 @@ export class WorkflowStudioComponent implements OnChanges {
       qa: 'M10 3l6 2v5c0 3-2 5-6 7-4-2-6-4-6-7V5z M7 10l2 2 4-4',
       'helper-status': 'M2 10h4l2-5 4 10 2-5h4',
       'dev-history': 'M4 4h12v12H4z M7 10l2 2 4-5',
+      'qa-process': 'M5 4h10v12H5z M8 8l1 1 2-2 M8 13h4',
       'qa-history': 'M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0 M10 6v4l3 2',
       coordination: 'M3 4h5v5H3z M12 11h5v5h-5z M8 6h6v5',
       instance: 'M4 4h12v5H4z M4 11h12v5H4z M7 6.5h1m-1 7h1',

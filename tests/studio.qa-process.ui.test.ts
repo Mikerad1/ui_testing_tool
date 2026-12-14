@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { chromium } from 'playwright';
+import { parseConfigYaml } from '../src/config/config.js';
+import { Store } from '../src/memory/store.js';
+import { serve } from '../src/mcp/server.js';
+import { ForgeContextRequestSchema } from '../src/qa/forge-context.js';
+
+test('Studio QA runs uses one durable scoped Forge run, recovers from failure, and saves a clarification without approving', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-studio-qa-process-'));
+  const portServer = createServer(); portServer.listen(0, '127.0.0.1'); await once(portServer, 'listening');
+  const port = (portServer.address() as { port: number }).port;
+  await new Promise<void>(resolve => portServer.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const project = { project_id: 'demo', environment_id: 'staging' };
+  const fixtureCredential = 'SyntheticBearer'.repeat(4);
+  const settings = { UMB_FORGE_QA_CONNECTORS: JSON.stringify([
+    { id: 'fixture', label: 'Sandbox Jira', ...project, jira_projects: ['DEMO'], endpoint: 'https://forge.example.test/context', credential_env: 'UMB_FORGE_FIXTURE_BEARER' },
+    { id: 'hidden', label: 'Other Jira', ...project, environment_id: 'production', jira_projects: ['OTHER'], endpoint: 'https://forge.example.test/other', credential_env: 'UMB_FORGE_FIXTURE_BEARER' },
+  ]), UMB_FORGE_FIXTURE_BEARER: fixtureCredential };
+  const previous = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  const store = new Store(path.join(root, 'db.sqlite'), project.project_id, project.environment_id);
+  const knowledgeRoot = path.join(root, 'knowledge');
+  const configPath = path.join(root, 'umb.config.yaml');
+  let stop: (() => Promise<void>) | undefined;
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  const calls: string[] = [];
+  try {
+    await mkdir(knowledgeRoot);
+    const yaml = `version: 1
+project:
+  id: demo
+  name: Demo
+  base_url: ${origin}
+server:
+  host: 127.0.0.1
+  port: ${port}
+  auth: { mode: none, token_env: UMB_TOKEN }
+browser:
+  allowed_origins: [${origin}]
+memory:
+  database: ./db.sqlite
+  environment: staging
+knowledge: { path: ./knowledge }
+qa:
+  enabled: true
+  sources:
+    allowed_providers: [jira, azure_devops]
+    providers:
+      - { id: jira, endpoint: 'https://jira.example.test/rest/api/3', credential_env: JIRA_TOKEN }
+      - { id: azure_devops, endpoint: 'https://dev.azure.com/example', credential_env: ADO_TOKEN }
+    project_repository_mappings:
+      - project_id: DEMO
+        repositories:
+          - { provider: azure_devops, project_id: demo, repository: repo }
+  execution:
+    environments:
+      - { id: staging, base_url: '${origin}', classification: staging, safe_test_data: true }
+`;
+    await writeFile(configPath, yaml);
+    const config = parseConfigYaml(yaml);
+    const studioRoot = path.resolve('dist/studio/browser');
+    try { await readFile(path.join(studioRoot, 'index.html')); }
+    catch (error) {
+      if (process.env.UMB_REQUIRE_STUDIO_BROWSER === '1') throw error;
+      t.skip('Build Studio before running the browser test.'); return;
+    }
+    const fakeFetch: typeof fetch = async (url, init) => {
+      assert.equal(String(url), 'https://forge.example.test/context');
+      assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${fixtureCredential}`);
+      const input = ForgeContextRequestSchema.parse(JSON.parse(String(init?.body)));
+      calls.push(input.operation);
+      assert.equal(input.jira_issue_key, 'DEMO-42');
+      assert.equal(input.azure_devops_work_item_id, 812);
+      const { operation: _operation, correlation_id: _correlation, ...scope } = input;
+      if (calls.length === 1) return Response.json(null, { status: 503 });
+      if (input.operation === 'gather') return Response.json({ ...scope, status: 'pending', correlation_id: 'fixture-job', retry_after_ms: 100 }, { status: 202 });
+      assert.equal(input.correlation_id, 'fixture-job');
+      const collected_at = '2026-12-14T08:00:00Z';
+      return Response.json({ ...scope, status: 'ready', correlation_id: 'fixture-job', context: {
+        jira: { source_id: 'jira:DEMO-42', revision: 'jira-r1', collected_at, url: 'https://jira.example.test/browse/DEMO-42',
+          issue_key: 'DEMO-42', summary: 'Show invoice status', description: 'Private synthetic description, not returned to the UI' },
+        azure_devops: { source_id: 'ado:812', revision: 'ado-r5', collected_at, url: 'https://dev.azure.com/example/_workitems/edit/812',
+          work_item_id: 812, title: 'Implement status', description: '' },
+        pull_requests: [{ source_id: 'pr:1', pull_request_id: 'pr-1', revision: 'pr-r3', collected_at,
+          url: 'https://dev.azure.com/example/demo/_git/repo/pullrequest/1', status: 'merged', title: 'Status UI', files: [] }],
+        warnings: [], limits: { max_bytes: 262144, truncated: false, omitted_pull_requests: 0, omitted_diff_files: 0 },
+      } });
+    };
+    stop = await serve(config, store, {} as never, { projectRoot: root, configPath, knowledgeRoot, studioRoot, studioOperatorCode: 'fixture-code',
+      qaRuntimeOverrides: { fetch: fakeFetch } });
+    assert.equal((await fetch(`${origin}/studio/api/qa/process?project_id=demo`)).status, 401);
+    try {
+      browser = await chromium.launch({ headless: true, ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
+    } catch (error) {
+      if (process.env.UMB_REQUIRE_STUDIO_BROWSER === '1') throw error;
+      t.skip('A Chromium executable is required for the QA Process entry-point test.'); return;
+    }
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(10_000);
+    const external: string[] = [];
+    page.on('request', request => { if (!request.url().startsWith(origin)) external.push(request.url()); });
+    await page.goto(`${origin}/studio/`);
+    await page.getByLabel('Operator code').fill('fixture-code');
+    await page.getByRole('button', { name: 'Open Studio' }).click();
+    await page.getByRole('link', { name: 'QA runs', exact: true }).click();
+    await page.getByRole('heading', { name: 'Start a QA run' }).waitFor();
+    await page.getByText('Sandbox Jira', { exact: true }).waitFor({ state: 'attached' });
+    assert.equal(await page.getByText('Other Jira').count(), 0);
+    const authCookies = await page.context().cookies();
+    const authCookie = authCookies.map(cookie => cookie.name + '=' + cookie.value).join('; ');
+    const crossOrigin = await fetch(origin + '/studio/api/qa/process', {
+      method: 'POST', headers: { Origin: 'http://another.example.test', Cookie: authCookie, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    assert.equal(crossOrigin.status, 403);
+    const otherProject = await fetch(origin + '/studio/api/qa/process?project_id=another', { headers: { Cookie: authCookie } });
+    assert.equal(otherProject.status, 409);
+    const screenshot = process.env.UMB_STUDIO_SCREENSHOT_DIR;
+    if (screenshot) { await mkdir(screenshot, { recursive: true }); await page.screenshot({ path: path.join(screenshot, 'qa-intake.png') }); }
+    await page.getByLabel('Jira issue key').fill('demo-42');
+    await page.getByLabel('Azure DevOps work item ID').fill('812');
+    await page.getByRole('button', { name: 'Gather Forge context' }).click();
+    await page.getByRole('heading', { name: 'Context is incomplete' }).waitFor();
+    const saved = store.qa.listForgeRuns(project);
+    assert.equal(saved.length, 1);
+    const runId = saved[0]!.run_id;
+    await page.getByRole('button', { name: 'Retry collection' }).click();
+    await page.getByRole('heading', { name: 'Forge context ready' }).waitFor();
+    await page.getByRole('link', { name: 'Status UI', exact: true }).waitFor();
+    assert.deepEqual(calls, ['gather', 'gather', 'status']);
+    assert.equal(store.qa.listForgeRuns(project)[0]?.run_id, runId);
+    assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'not_started');
+    assert.equal(store.qa.getLatestDecision(project, runId), null);
+    assert.equal(await page.getByText('Private synthetic description', { exact: false }).count(), 0);
+    assert.deepEqual(external, []);
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-ready.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrow = page.getByRole('region', { name: 'QA Process' });
+    assert(await narrow.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-ready-mobile.png'), fullPage: true });
+    // Simulate a QA engine clarification on the same persisted run, without a new generator.
+    assert.equal(store.qa.claimGeneration(project, runId, 'fixture-worker').claimed, true);
+    store.qa.finishGeneration(project, runId, 'fixture-worker', 'blocked', 'A question needs review.', {
+      diagnostics: [{ diagnostic_id: 'question-1', kind: 'question', message: 'Which invoice statuses are in scope?' }],
+    });
+    await page.getByRole('button', { name: 'Refresh run' }).click();
+    await page.getByLabel('Which invoice statuses are in scope?').fill('Draft and approved.');
+    await page.getByRole('button', { name: 'Save response' }).click();
+    await page.getByText('Response saved to this run.').waitFor();
+    assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'not_started');
+    assert.equal(store.qa.getLatestDecision(project, runId), null);
+    await page.getByRole('button', { name: 'Edit work records' }).click();
+    assert.equal(await page.getByLabel('Jira issue key').inputValue(), 'DEMO-42');
+    await page.getByRole('button', { name: /Open DEMO-42/ }).click();
+    await page.getByText('Response saved to this run.').waitFor();
+  } finally {
+    await browser?.close();
+    await stop?.();
+    store.close();
+    for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    await rm(root, { recursive: true, force: true });
+  }
+});

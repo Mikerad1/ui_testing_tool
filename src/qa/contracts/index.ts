@@ -669,9 +669,14 @@ export const QaRunRequestSchema = z.object({
   azure_devops_work_item_id: AzureDevOpsWorkItemIdSchema.optional(),
   explicit_jira_selection: z.literal(true).optional(),
   github_project_issue: GithubProjectRunSourceSchema.optional(),
+  forge_connector_id: stableIdSchema.optional(),
   limits: z.object({ max_scenarios: z.number().int().min(1).max(100), max_evidence_chunks: z.number().int().min(0).max(500) }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   addDuplicateIssues(value.requirement_ids, ['requirement_ids'], 'Requirement IDs must be unique', ctx);
+  if (value.forge_connector_id && (value.github_project_issue || value.requirement_ids.length !== 1
+      || !value.azure_devops_work_item_id || !value.explicit_jira_selection)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['forge_connector_id'], message: 'Forge requires one explicit Jira issue and one Azure DevOps work item' });
+  }
 });
 export type QaRunRequest = z.infer<typeof QaRunRequestSchema>;
 
