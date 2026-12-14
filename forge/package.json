@@ -1,0 +1,10 @@
+{
+  "name": "umb-codegeist-forge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "commonjs",
+  "dependencies": {
+    "@forge/api": "8.6.0",
+    "@forge/kvs": "2.1.4"
+  }
+}
