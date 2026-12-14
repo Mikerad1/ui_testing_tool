@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { BrowserController } from '../src/browser/controller.js';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -15,12 +17,22 @@ import { serve } from '../src/mcp/server.js';
 import type { JiraTestPreview, JiraTestWriteFields } from '../src/studio/qa-jira-publish-contract.js';
 import { ForgeContextRequestSchema } from '../src/qa/forge-context.js';
 
-test('Studio QA runs uses one durable scoped Forge run, recovers from failure, and validates and approves only the reviewed scenario revision', async t => {
+test('Studio completes a Forge run with exact review, Jira preview, separate browser approval and regression evidence', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-studio-qa-process-'));
   const portServer = createServer(); portServer.listen(0, '127.0.0.1'); await once(portServer, 'listening');
   const port = (portServer.address() as { port: number }).port;
   await new Promise<void>(resolve => portServer.close(() => resolve()));
   const origin = `http://127.0.0.1:${port}`;
+  let appVisits = 0;
+  const app = createServer((req, res) => {
+    if (req.url === '/invoice') {
+      appVisits++;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<main><h1>Invoice</h1><p data-testid="invoice-status">Draft</p></main>');
+    } else { res.writeHead(404).end(); }
+  });
+  app.listen(0, '127.0.0.1'); await once(app, 'listening');
+  const appOrigin = 'http://127.0.0.1:' + (app.address() as { port: number }).port;
   const project = { project_id: 'demo', environment_id: 'staging' };
   const fixtureCredential = 'SyntheticBearer'.repeat(4);
   const settings = { UMB_FORGE_QA_CONNECTORS: JSON.stringify([
@@ -35,6 +47,7 @@ test('Studio QA runs uses one durable scoped Forge run, recovers from failure, a
   let stop: (() => Promise<void>) | undefined;
   let agent: Client | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let mcpBrowser: BrowserController | undefined;
   const calls: string[] = [];
   const writes: JiraTestWriteFields[] = [];
   let searchVisible = false;
@@ -42,17 +55,27 @@ test('Studio QA runs uses one durable scoped Forge run, recovers from failure, a
   const jiraEmail = 'fake@example.test', jiraToken = 'synthetic-jira-write-token';
   try {
     await mkdir(knowledgeRoot);
+    const specPath = path.join(root, 'e2e', 'invoice-status.spec.mjs');
+    await mkdir(path.dirname(specPath));
+    const existingSpec = `export async function check(page, baseUrl) {
+      await page.goto(baseUrl + '/invoice');
+      const status = page.getByTestId('invoice-status');
+      await status.waitFor({state: 'visible'});
+      if (await status.textContent() !== 'Draft') throw new Error('Expected Draft invoice status');
+    }`;
+    await writeFile(specPath, existingSpec);
     const yaml = `version: 1
 project:
   id: demo
   name: Demo
-  base_url: ${origin}
+  base_url: ${appOrigin}
 server:
   host: 127.0.0.1
   port: ${port}
   auth: { mode: none, token_env: UMB_TOKEN }
 browser:
-  allowed_origins: [${origin}]
+  allowed_origins: [${appOrigin}]
+  headless: true
 memory:
   database: ./db.sqlite
   environment: staging
@@ -70,7 +93,7 @@ qa:
           - { provider: azure_devops, project_id: demo, repository: repo }
   execution:
     environments:
-      - { id: staging, base_url: '${origin}', classification: staging, safe_test_data: true }
+      - { id: staging, base_url: '${appOrigin}', classification: staging, safe_test_data: true }
 `;
     await writeFile(configPath, yaml);
     const config = parseConfigYaml(yaml);
@@ -127,7 +150,8 @@ qa:
         warnings: [], limits: { max_bytes: 262144, truncated: false, omitted_pull_requests: 0, omitted_diff_files: 0 },
       } });
     };
-    stop = await serve(config, store, {} as never, { projectRoot: root, configPath, knowledgeRoot, studioRoot, studioOperatorCode: 'fixture-code',
+    mcpBrowser = new BrowserController(config, root);
+    stop = await serve(config, store, mcpBrowser, { projectRoot: root, configPath, knowledgeRoot, studioRoot, studioOperatorCode: 'fixture-code',
       qaRuntimeOverrides: { fetch: fakeFetch, environment: { JIRA_EMAIL: jiraEmail, JIRA_TOKEN: jiraToken } },
       qaHostAuthorization: async request => request.action === 'context_read' ? {
         review_authorized: false, evidence_read_authorized: false, context_read_authorized: true,
@@ -307,7 +331,72 @@ qa:
     assert.equal(writes.length, 1);
     assert.deepEqual(external, []);
     assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'not_started');
-    await page.getByRole('button', { name: 'Back to scenario review' }).click();
+    const claimArgs = { run_id: runId, revision: 'second-reviewed', request_id: 'forge-studio-fixture-execution' };
+    assert.equal((await call('qa_status', { run_id: runId })).forge_execution, 'needs_approval');
+    const earlyClaim = await agent.callTool({ name: 'qa_execution_start', arguments: claimArgs });
+    assert.equal((earlyClaim.structuredContent as any).error.code, 'unauthorized');
+    assert.equal(appVisits, 0, 'review and Jira approval do not open the app');
+    assert.equal(store.qa.getReportSnapshot(project, runId).execution_attempts.length, 0);
+
+    await page.getByRole('button', { name: 'Review browser execution' }).click();
+    await page.getByRole('heading', { name: 'Approve browser execution' }).waitFor();
+    await page.getByText(appOrigin, { exact: true }).waitFor();
+    await page.getByRole('region', { name: 'Execution scope' }).getByText('Show invoice status', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Approve browser execution' }).isDisabled(), true);
+    const approvalPayload = { action: 'approve_execution', project_id: 'demo', run_id: runId,
+      revision: 'second-reviewed', scope: 'a'.repeat(64), confirmed: true };
+    const postApproval = (body: object, source = origin) => fetch(origin + '/studio/api/qa/process', {
+      method: 'POST', headers: { Origin: source, Cookie: authCookie, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.equal((await postApproval(approvalPayload, 'http://unrelated.example.test')).status, 403);
+    assert.equal((await postApproval(approvalPayload)).status, 409, 'unrelated or stale scope cannot authorize a run');
+    assert(await narrow.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-execution-approval-mobile.png'), fullPage: true });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-execution-approval.png'), fullPage: true });
+    await page.getByLabel('I approve this execution scope.').check();
+    await page.getByRole('button', { name: 'Approve browser execution' }).click();
+    await page.getByText('Approved. Waiting for the agent.', { exact: true }).waitFor();
+    assert.equal(appVisits, 0);
+    assert.equal((await call('qa_status', { run_id: runId })).forge_execution, 'approved');
+    const claimed = await call('qa_execution_start', claimArgs);
+    assert.deepEqual(claimed.approved_scenario_ids, ['show-status']);
+    assert.equal(claimed.created, true);
+    assert.equal((await call('qa_execution_start', claimArgs)).created, false);
+    const competing = await agent.callTool({ name: 'qa_execution_start', arguments: { ...claimArgs, request_id: 'compete' } });
+    assert.equal(competing.isError, true);
+    assert.equal(appVisits, 0, 'claim does not launch a browser visit on its own');
+    if (screenshot) {
+      await page.getByRole('button', { name: 'Refresh execution' }).click();
+      await page.getByRole('heading', { name: 'Execution progress' }).waitFor();
+      await page.screenshot({ path: path.join(screenshot, 'qa-execution-in-progress.png'), fullPage: true });
+    }
+    await mcpBrowser.start();
+    await call('browser_navigate', { url: appOrigin + '/invoice', wait_until: 'domcontentloaded' });
+    const assertion = await call('test_assert', { target: { by: 'test_id', value: 'invoice-status' }, condition: 'text', expected: 'Draft', match: 'exact' });
+    await call('qa_execution_record', { run_id: runId, execution_id: claimed.execution_id, scenario_id: 'show-status',
+      outcome: 'passed', request_id: 'only-observed-assertion', evidence_refs: assertion.qa_evidence_refs });
+    assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'completed');
+
+    // Reuse an existing spec from the fixture checkout and execute it on the synthetic app only.
+    const fixturePage = await browser.newPage();
+    const regression = await import(pathToFileURL(specPath).href) as { check(page: typeof fixturePage, baseUrl: string): Promise<void> };
+    await regression.check(fixturePage, appOrigin);
+    await fixturePage.close();
+    assert.equal(await readFile(specPath, 'utf8'), existingSpec);
+    await call('qa_record_playwright_followup', { run_id: runId, execution_id: claimed.execution_id, report: {
+      status: 'generated', verification: 'passed', files: [{ path: 'e2e/invoice-status.spec.mjs', change: 'reused', scenario_ids: ['show-status'] }],
+    } });
+    await page.getByRole('button', { name: 'Refresh execution' }).click();
+    await page.getByText('e2e/invoice-status.spec.mjs', { exact: true }).waitFor();
+    await page.getByText('Reused · Passed', { exact: true }).waitFor();
+    await page.getByText(assertion.run_id, { exact: true }).waitFor();
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-execution-results.png'), fullPage: true });
+    await page.getByRole('button', { name: 'Open QA history' }).click();
+    await page.getByText('e2e/invoice-status.spec.mjs', { exact: true }).waitFor();
+    await page.getByText('Reused · show-status', { exact: true }).waitFor();
+    await page.getByRole('link', { name: 'QA runs', exact: true }).click();
+    await page.getByRole('button', { name: /Open DEMO-42/ }).click();
     await page.getByRole('button', { name: 'Edit work records' }).click();
     assert.equal(await page.getByLabel('Jira issue key').inputValue(), 'DEMO-42');
     await page.getByRole('button', { name: /Open DEMO-42/ }).click();
@@ -317,6 +406,8 @@ qa:
     await agent?.close();
     await browser?.close();
     await stop?.();
+    await mcpBrowser?.close();
+    await new Promise<void>(resolve => app.close(() => resolve()));
     store.close();
     for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     await rm(root, { recursive: true, force: true });

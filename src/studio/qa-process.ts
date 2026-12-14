@@ -1,3 +1,5 @@
+import { studioQaExecutionView } from './qa-execution-view.js';
+import type { forgeExecutionTarget } from '../qa/forge-execution.js';
 import { ContextPackBuildResultSchema } from '../qa/context-pack-builder.js';
 import { forgeAgentQuestions, forgeRunScope } from '../qa/forge-generation.js';
 import type { StudioQaProcessSetup, StudioQaProcessView } from './qa-process-contract.js';
@@ -25,6 +27,9 @@ export const StudioQaProcessWriteSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('advance'), project_id: id, run_id: id }).strict(),
   z.object({ action: z.literal('respond'), project_id: id, run_id: id,
     question_id: z.string().regex(/^[a-f0-9]{64}$/), answer: z.string().trim().min(1).max(500),
+  }).strict(),
+  z.object({ action: z.literal('approve_execution'), project_id: id, run_id: id, revision: z.string().min(1).max(256),
+    scope: z.string().regex(/^[a-f0-9]{64}$/u), confirmed: z.literal(true),
   }).strict(),
   z.object({ action: z.literal('review'), project_id: id, run_id: id, revision: z.string().min(1).max(256),
     request_id: z.string().uuid(), decision: z.enum(['approve_and_execute', 'request_changes', 'reject']),
@@ -87,7 +92,7 @@ export class StudioQaProcess {
     }) : [], recent: enabled ? store.listForgeRuns(project) : [] };
   }
 
-  view(store: QaPersistence, project: QaProjectIdentity, runId: string, offset = 0): StudioQaProcessView {
+  view(store: QaPersistence, project: QaProjectIdentity, runId: string, offset = 0, executionTarget?: ReturnType<typeof forgeExecutionTarget>): StudioQaProcessView {
     const run = store.getRun(project, runId);
     const scope = forgeScopeForStudioRun(run);
     const receipt = store.getForgeContext(scope);
@@ -123,6 +128,7 @@ export class StudioQaProcess {
       })),
     } : undefined;
     const registeredQuestions = forgeAgentQuestions(run, contextRevision);
+    const execution = review?.approved ? studioQaExecutionView(store, project, runId, executionTarget, offset) : undefined;
     return { run_id: runId, connector_id: scope.connector_id, issue_key: scope.jira_issue_key, work_item_id: scope.azure_devops_work_item_id,
       collection: receipt?.status ?? 'queued', lifecycle: run.lifecycle, summary: sanitizeDiagnosticText(run.summary, 300),
       retry_after_ms: receipt?.status === 'pending' ? receipt.retry_after_ms : 1_500,
@@ -130,7 +136,7 @@ export class StudioQaProcess {
       truncated: receipt?.status === 'ready' && receipt.context.limits.truncated,
       sources, questions: [...registeredQuestions, ...questionRows(run)], scenario_count: run.scenarios.length,
       ...(contextRevision ? { context_revision: contextRevision } : {}),
-      warnings, ...(review ? { review } : {}),
+      warnings, ...(review ? { review } : {}), ...(execution ? { execution } : {}),
       retryable: !run.cancel_requested && (receipt?.status !== 'failed' || receipt.errors.some(error => error.retryable)),
       can_respond: !run.cancel_requested && run.lifecycle.execution_status === 'not_started'
         && ['awaiting_generation', 'blocked'].includes(run.lifecycle.generation_status),
@@ -153,7 +159,7 @@ export class StudioQaProcess {
       });
       return this.view(store, project, started.run_id);
     }
-    if (input.action === 'review') throw new QaPersistenceError('invalid_state', 'Review requires the authenticated Studio review route.');
+    if (input.action === 'review' || input.action === 'approve_execution') throw new QaPersistenceError('invalid_state', 'Review requires the authenticated Studio review route.');
     const run = store.getRun(project, input.run_id);
     const scope = forgeScopeForStudioRun(run);
     if (input.action === 'respond') {

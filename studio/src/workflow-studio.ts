@@ -434,12 +434,12 @@ const pageGroups = [
       }
       @if (page() === 'qa-process') {
         <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
-          <umb-qa-process [projectId]="projectId"></umb-qa-process>
+          <umb-qa-process [projectId]="projectId" (historyRun)="showQaHistory($event)"></umb-qa-process>
         </section>
       }
       @if (page() === 'qa-history') {
         <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
-          <umb-qa-history [projectId]="projectId"></umb-qa-history>
+          <umb-qa-history [projectId]="projectId" [initialRunId]="historyRunId()"></umb-qa-history>
         </section>
       }
       <section class="studio-page feature-page orienteering-feature coordination-page" [hidden]="page() !== 'coordination'" aria-labelledby="studio-page-title">
@@ -578,6 +578,8 @@ export class WorkflowStudioComponent implements OnChanges {
       if (this.projectId === projectId) this.browserError.set(error instanceof Error ? error.message : 'Could not open the project browser.');
     } finally { this.browserOpening.set(false); }
   }
+  readonly historyRunId = signal('');
+  showQaHistory(runId: string): void { this.historyRunId.set(runId); this.openPage('qa-history'); }
   showHelperStatus(): void { this.openPage('helper-status'); }
   private openPage(page: StudioPage): void {
     this.pageMenu()?.nativeElement.removeAttribute('open');
@@ -591,6 +593,7 @@ export class WorkflowStudioComponent implements OnChanges {
   navigate(page: StudioPage, event: MouseEvent): void {
     if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     event.preventDefault();
+    this.historyRunId.set('');
     this.openPage(page);
   }
   private focusPageHeading(): void { requestAnimationFrame(() => this.pageHeading()?.nativeElement.focus()); }
