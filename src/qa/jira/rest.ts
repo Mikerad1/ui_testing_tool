@@ -142,7 +142,7 @@ function normalizePlainText(value: string): JiraNormalizedText {
   return { text: value.replace(/\r\n?/g, '\n').trim(), references: [] };
 }
 
-function normalizeContent(value: unknown, fieldPath: string): JiraNormalizedText | null {
+export function normalizeContent(value: unknown, fieldPath: string): JiraNormalizedText | null {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string') return normalizePlainText(value);
   if (Array.isArray(value)) {

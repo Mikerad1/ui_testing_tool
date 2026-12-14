@@ -152,6 +152,7 @@ export type AzureDevOpsWorkItemDiscoveryResult = {
   work_item_title_truncated: boolean;
   work_item_description_truncated: boolean;
   linked_pull_request_count: number;
+  omitted_linked_pull_request_count: number;
   jira_key_evidence: boolean;
   /** Selected Jira issues explicitly evidenced by the work item or an eligible linked PR. */
   matched_jira_keys: string[];
@@ -192,7 +193,9 @@ type PullRequestRecord = {
 
 type ChangePage = { changeEntries?: unknown[]; nextSkip?: number; nextTop?: number };
 type AzureDevOpsAdapterOptions = {
-  config: Pick<Config, 'qa' | 'project'>;
+  config: { qa?: Pick<NonNullable<Config['qa']>, 'enabled' | 'sources'>; project: Pick<Config['project'], 'id'> };
+  strict_work_item_scope?: { project_id: string; project_name: string };
+  include_pr_comments?: boolean;
   env?: NodeJS.ProcessEnv;
   fetch?: typeof globalThis.fetch;
   limits?: Partial<AzureDevOpsLimits>;
@@ -208,9 +211,13 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
   private readonly env: NodeJS.ProcessEnv;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly limits: AzureDevOpsLimits;
+  private readonly includePrComments: boolean;
+  private readonly strictWorkItemScope: AzureDevOpsAdapterOptions['strict_work_item_scope'];
 
   constructor(options: AzureDevOpsAdapterOptions) {
     this.qa = options.config.qa;
+    this.strictWorkItemScope = options.strict_work_item_scope;
+    this.includePrComments = options.include_pr_comments !== false;
     this.projectId = options.config.project.id;
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -392,6 +399,9 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       throw error;
     }
     const fields = asRecord(workItem.fields) ?? {};
+    if (this.strictWorkItemScope && fields['System.TeamProject'] !== this.strictWorkItemScope.project_name) {
+      throw new AzureDevOpsAdapterError('permission_denied', 'The work item is outside the configured Azure DevOps project.');
+    }
     const workItemTitle = stringValue(fields['System.Title']) ?? '';
     const workItemDescription = stringValue(fields['System.Description']) ?? '';
     const workItemTitleTruncated = workItemTitle.length > 500;
@@ -441,6 +451,9 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     const linkedKeyMentions: string[] = [];
     const jiraKeysByPullRequest = new Map<string, string[]>();
     const processed = await mapConcurrent(allReferences, 3, async reference => {
+      if (this.strictWorkItemScope && (reference.project_id.toLowerCase() !== this.strictWorkItemScope.project_id.toLowerCase()
+        || !repos.some(repo => repo.project_id.toLowerCase() === reference.project_id.toLowerCase()
+          && repo.repository.toLowerCase() === reference.repository_id.toLowerCase()))) return { kind: 'out_of_scope' as const };
       let detail: Record<string, unknown>;
       try {
         detail = await this.getLinkedPullRequest(reference);
@@ -546,6 +559,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       work_item_title_truncated: workItemTitleTruncated,
       work_item_description_truncated: workItemDescriptionTruncated,
       linked_pull_request_count: allReferences.length,
+      omitted_linked_pull_request_count: references.size - allReferences.length,
       jira_key_evidence: missingJiraKeys.length === 0,
       matched_jira_keys: matchedJiraKeys,
       missing_jira_keys: missingJiraKeys,
@@ -671,7 +685,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
   }
 
   private async getWorkItem(id: number): Promise<Record<string, unknown>> {
-    const url = this.organizationApiUrl(['_apis', 'wit', 'workitems', String(id)], {
+    const url = this.organizationApiUrl([...(this.strictWorkItemScope ? [this.strictWorkItemScope.project_id] : []), '_apis', 'wit', 'workitems', String(id)], {
       '$expand': 'relations',
       'api-version': API_VERSION,
     });
@@ -683,7 +697,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
   }
 
   private async getLinkedPullRequest(reference: AzureDevOpsPullRequestArtifactReference): Promise<Record<string, unknown>> {
-    const url = this.organizationApiUrl(['_apis', 'git', 'repositories', reference.repository_id, 'pullRequests', String(reference.pull_request_id)], {
+    const url = this.organizationApiUrl([...(this.strictWorkItemScope ? [this.strictWorkItemScope.project_id] : []), '_apis', 'git', 'repositories', reference.repository_id, 'pullRequests', String(reference.pull_request_id)], {
       includeCommits: 'true',
       includeWorkItemRefs: 'true',
       maxCommentLength: String(this.limits.max_description_chars),
@@ -721,6 +735,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       const status = response.status;
       if (status === 401) throw new AzureDevOpsAdapterError('authentication_failed', 'Azure DevOps rejected the configured credential.');
       if (status === 403) throw new AzureDevOpsAdapterError('permission_denied', 'Azure DevOps denied read access to the configured repository.');
+      if (status === 413) throw new AzureDevOpsAdapterError('response_too_large', 'Azure DevOps response exceeded the configured adapter bound.');
       if (status === 404) throw new AzureDevOpsAdapterError('not_found', 'The configured Azure DevOps resource was not found.');
       if (status === 429) {
         const retryAfter = Number(response.headers.get('retry-after'));
@@ -843,7 +858,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
 
     let comments: AzureDevOpsComment[] = [];
     let commentsTruncated = false;
-    try {
+    if (this.includePrComments) try {
       const threadsUrl = this.apiUrl(record.repo, ['pullrequests', String(record.id), 'threads'], { 'api-version': API_VERSION });
       const threads = recordArray(asRecord(await this.getJson(threadsUrl))?.value);
       commentsTruncated = threads.length > this.limits.max_comment_threads;
@@ -1178,13 +1193,17 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+export async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
   const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     await response.body?.cancel();
     throw new ResponseLimitError();
   }
-  if (!response.body) return JSON.parse(await response.text()) as unknown;
+  if (!response.body?.getReader) {
+    const body = await response.text();
+    if (Buffer.byteLength(body) > maxBytes) throw new ResponseLimitError();
+    return JSON.parse(body) as unknown;
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;

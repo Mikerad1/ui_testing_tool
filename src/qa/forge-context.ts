@@ -70,6 +70,7 @@ const context = z.object({
   pull_requests: z.array(providerSource.extend({
     pull_request_id: id,
     title: z.string().max(500),
+    description: z.string().max(8_000).optional(),
     status: z.enum(['merged', 'open', 'abandoned', 'unknown']),
     files: z.array(z.object({
       path: z.string().min(1).max(1024),

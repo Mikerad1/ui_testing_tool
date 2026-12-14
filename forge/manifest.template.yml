@@ -1,0 +1,22 @@
+modules:
+  webtrigger:
+    - key: umb-context
+      function: gather-context
+      urlFormat: v2
+      response:
+        type: dynamic
+  function:
+    - key: gather-context
+      handler: index.gather
+permissions:
+  scopes:
+    - read:jira-work
+    - storage:app
+  external:
+    fetch:
+      backend:
+        - https://dev.azure.com
+app:
+  id: ari:cloud:ecosystem::app/REPLACE_AFTER_FORGE_REGISTER
+  runtime:
+    name: nodejs24.x
