@@ -377,7 +377,7 @@ export class QaOrchestrator {
 
   refreshContext(project: QaProjectIdentity, runId: string, requestId: string): QaRunSnapshot {
     if (this.#store.getRun(project, runId).request.forge_connector_id) {
-      throw new QaOrchestrationError({ code: 'invalid_output', message: 'Manage Forge context from the Studio QA runs page.', retryable: false });
+      throw new QaOrchestrationError({ code: 'invalid_output', stage: 'collection', message: 'Manage Forge context from the Studio QA runs page.', retryable: false });
     }
     if (this.#store.queueContextRefresh(project, runId, requestId)) this.#enqueue(project, runId);
     return deepFreeze(this.#store.getRun(project, runId));
