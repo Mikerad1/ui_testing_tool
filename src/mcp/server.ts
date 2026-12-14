@@ -1,3 +1,4 @@
+import { StudioQaProcess, StudioQaProcessWriteSchema } from '../studio/qa-process.js';
 import { PlaywrightFollowupInput } from '../qa/playwright-followup.js';
 import { JiraRestAdapter } from '../qa/jira/rest.js';
 import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
@@ -180,6 +181,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     const overrides=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
     qaRuntimes.set(project.config.project.id,new QaProjectRuntime({config:project.config,store:project.store,projectRoot:project.projectRoot,host_generated:options.qaProfile!=='legacy'},overrides));
   }
+  const studioQaProcess=new StudioQaProcess(process.env,projectId=>{
+    const project=projectById.get(projectId);
+    const overrides=project&&(typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides);
+    return overrides?.fetch;
+  });
   const coordinationEntries=await Promise.all(projects.map(async project=>({projectId:project.config.project.id,rules:await CoordinationRules.load(project)})));
   const coordination=new CoordinationManager(coordinationEntries,multiProject);
   const maxBrowserContexts=options.maxBrowserContexts??8;
@@ -1021,6 +1027,44 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               }
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
             });return;
+          }
+          if(requestPath==='/studio/api/qa/process'&&(req.method==='GET'||req.method==='POST')){
+            if(req.method==='POST'&&!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const projectId=auth.selectedProjectId, project=projectId?projectById.get(projectId):undefined;
+            if(!project||!projectId){studioJson(res,409,{error:'project_selection_required'});return;}
+            const identity={project_id:projectId,environment_id:project.store.memoryEnvironment};
+            const enabled=Boolean(project.config.qa?.enabled);
+            const cookie=studioCookie(req), revision=auth.projectRevision;
+            const stillSelected=()=>studioAuthCurrent(auth,cookie,revision)&&auth.selectedProjectId===projectId;
+            try{
+              if(req.method==='GET'){
+                const url=new URL(req.url??'/', 'http://localhost');
+                if(url.searchParams.get('project_id')!==projectId){studioJson(res,409,{error:'project_changed'});return;}
+                const runId=url.searchParams.get('run_id');
+                if(runId){
+                  if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId)){studioJson(res,400,{error:'invalid_request'});return;}
+                  if(!enabled){studioJson(res,409,{error:'qa_disabled'});return;}
+                  studioJson(res,200,studioQaProcess.view(project.store.qa,identity,runId));return;
+                }
+                studioJson(res,200,studioQaProcess.list(project.store.qa,identity,enabled));return;
+              }
+              if(!enabled){studioJson(res,409,{error:'qa_disabled',message:'Enable QA for the selected project in QA policy.'});return;}
+              let raw:unknown;try{raw=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+              const input=StudioQaProcessWriteSchema.safeParse(raw);
+              if(!input.success){studioJson(res,400,{error:'invalid_request',message:'Check the connector, Jira issue key and work item ID.'});return;}
+              if(input.data.project_id!==projectId||!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
+              const result=await studioQaProcess.write(project.store.qa,identity,input.data,stillSelected);
+              if(!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
+              studioJson(res,200,result);return;
+            }catch(error){
+              const code=error instanceof Error&&'code' in error?error.code:'';
+              const safe=['not_found','conflict','invalid_state','invalid_request','connector_unavailable','capacity_exceeded','project_changed'];
+              if(typeof code==='string'&&safe.includes(code)&&error instanceof Error){
+                studioJson(res,code==='not_found'?404:code==='invalid_request'?400:409,{error:code,message:error.message});return;
+              }
+              studioJson(res,500,{error:'qa_process_unavailable',message:'QA could not read this run. Refresh and try again.'});return;
+            }
           }
           if(req.method==='POST'&&requestPath==='/studio/api/qa/history/jira-status'){
             if(!requireSameOriginWrite())return;

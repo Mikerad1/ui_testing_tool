@@ -319,7 +319,8 @@ export class QaPersistence {
     const project = this.#assertProject(scope.project);
     const row = this.#findRun(project, scope.run_id);
     const request = QaRunRequestSchema.parse(JSON.parse(row.request_json));
-    if (request.github_project_issue || request.requirement_ids.length !== 1
+    if ((request.forge_connector_id && request.forge_connector_id !== scope.connector_id)
+        || request.github_project_issue || request.requirement_ids.length !== 1
         || request.requirement_ids[0] !== scope.jira_issue_key
         || request.azure_devops_work_item_id !== scope.azure_devops_work_item_id) {
       throw new QaPersistenceError('invalid_request', 'Forge context must match the exact tickets on the QA run');
@@ -333,6 +334,38 @@ export class QaPersistence {
       throw new QaPersistenceError('conflict', 'Forge context revision already belongs to a different request');
     }
     return { scope, parameters, receipt, row };
+  }
+
+  listForgeRuns(projectInput: unknown): { run_id: string; issue_key: string; created_at: string }[] {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare(`
+      SELECT run_id,json_extract(request_json,'$.requirement_ids[0]') AS issue_key,created_at
+      FROM qa_runs WHERE project_id=? AND environment_id=? AND json_type(request_json,'$.forge_connector_id')='text'
+      ORDER BY created_at DESC, run_id DESC LIMIT 15
+    `).all(project.project_id, project.environment_id) as { run_id: string; issue_key: string; created_at: string }[];
+  }
+
+  saveForgeOperatorResponse(projectInput: unknown, runId: string, questionKey: string, answer: string): void {
+    const project = this.#assertProject(projectInput);
+    if (!/^[a-f0-9]{64}$/.test(questionKey) || !answer.trim() || answer.length > 500) {
+      throw new QaPersistenceError('invalid_request', 'The question or response is invalid');
+    }
+    this.#database.transaction(() => {
+      const row = this.#findRun(project, runId);
+      const request = QaRunRequestSchema.parse(JSON.parse(row.request_json));
+      if (!request.forge_connector_id || row.cancel_requested || row.execution_status !== 'not_started'
+        || row.generation_status === 'approved_for_execution' || row.generation_status === 'rejected') {
+        throw new QaPersistenceError('invalid_state', 'This QA run is no longer accepting responses');
+      }
+      const progress = JSON.parse(row.progress_json) as Record<string, unknown>;
+      const existing = progress.forge_operator_responses as Record<string, string> | undefined;
+      if (Object.keys(existing ?? {}).length >= 30 && !existing?.[questionKey]) {
+        throw new QaPersistenceError('capacity_exceeded', 'This run has reached its saved response limit');
+      }
+      progress.forge_operator_responses = { ...existing, [questionKey]: answer.trim() };
+      this.#database.prepare('UPDATE qa_runs SET progress_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?')
+        .run(boundedJson(progress, 50_000, 'QA progress'), this.#nowIso(), project.project_id, project.environment_id, runId);
+    }).immediate();
   }
 
   getForgeContext(scopeInput: ForgeContextScope): ForgeContextResponse | null {

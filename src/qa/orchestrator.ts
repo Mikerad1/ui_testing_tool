@@ -367,7 +367,7 @@ export class QaOrchestrator {
   start(requestInput: QaRunRequest): QaStartResult {
     const request = QaRunRequestSchema.parse(requestInput) as QaRunRequest;
     const result = this.#store.startRun(request);
-    if (result.created) this.#enqueue(request.project, result.run_id);
+    if (result.created && !request.forge_connector_id) this.#enqueue(request.project, result.run_id);
     return result;
   }
 
@@ -376,6 +376,9 @@ export class QaOrchestrator {
   }
 
   refreshContext(project: QaProjectIdentity, runId: string, requestId: string): QaRunSnapshot {
+    if (this.#store.getRun(project, runId).request.forge_connector_id) {
+      throw new QaOrchestrationError({ code: 'invalid_output', stage: 'collection', message: 'Manage Forge context from the Studio QA runs page.', retryable: false });
+    }
     if (this.#store.queueContextRefresh(project, runId, requestId)) this.#enqueue(project, runId);
     return deepFreeze(this.#store.getRun(project, runId));
   }
@@ -388,7 +391,7 @@ export class QaOrchestrator {
   /** Resume only a run already recovered during runtime startup. */
   resumeRecovered(project: QaProjectIdentity, runId: string): QaRunSnapshot {
     const snapshot = this.#store.getRun(project, runId);
-    if (snapshot.resumable) this.#enqueue(project, runId);
+    if (snapshot.resumable && !snapshot.request.forge_connector_id) this.#enqueue(project, runId);
     return deepFreeze(snapshot);
   }
 
