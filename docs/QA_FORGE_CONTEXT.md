@@ -96,3 +96,29 @@ coverage and evidence warnings. Request a targeted revision or explicitly
 approve only the selected scenarios in the displayed scenario-set revision.
 A changed revision invalidates old approval input. The approval creates no Jira
 issue, opens no browser and records no test result.
+
+## Publish reviewed scenarios to Jira
+
+In **Studio → Operate → QA runs**, approve the exact scenario selection and
+choose **Review Jira publication**. The existing Jira QA provider must match
+the Jira Cloud site from Forge. Configure its credential using `JIRA_EMAIL`
+and the provider's credential variable (default `JIRA_API_TOKEN`). The
+operator needs permission to browse the project and create issues. The Forge
+read bearer is not used to publish.
+
+Studio lists the source project's createable issue types using the
+[Jira Cloud create metadata API][jira-create]. Pick a type, expand each
+scenario to verify the exact Jira fields, and explicitly approve the
+publication. Jira can apply its own field defaults. Subtasks and types
+whose required custom fields lack defaults are not supported. Publication
+does not start the browser. Xray's existing separately approved import is
+optional; choose one publishing path for the selection.
+
+Studio records a durable claim before creating each issue. Reopening the
+same run preserves confirmed links. If a create response is lost, retry
+to look up the exact label from the preview. Jira search is eventually
+consistent: an empty search result never authorizes another create after
+an uncertain attempt. A definitive Jira rejection can be retried after
+resolving the problem.
+
+[jira-create]: https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-createmeta-projectidorkey-issuetypes-get

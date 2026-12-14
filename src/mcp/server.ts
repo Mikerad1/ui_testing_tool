@@ -1,3 +1,4 @@
+import { JiraTestPublicationRequest, studioJiraTestPublication } from '../studio/qa-jira-publish.js';
 import { sanitizeDiagnosticText } from '../browser/diagnostics.js';
 import { ForgeQuestions } from '../qa/forge-generation.js';
 import { StudioQaProcess, StudioQaProcessWriteSchema, forgeStudioReviewRequest } from '../studio/qa-process.js';
@@ -1038,6 +1039,36 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               }
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
             });return;
+          }
+          if(requestPath==='/studio/api/qa/process/jira-publication'&&req.method==='POST'){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession(), cookie=studioCookie(req);
+            if(!auth||!cookie){studioJson(res,401,{error:'unauthorized'});return;}
+            const projectId=auth.selectedProjectId, project=projectId?projectById.get(projectId):undefined;
+            const qa=project?.config.qa, jira=qa?.sources?.providers.find(provider=>provider.id==='jira');
+            if(!project||!projectId||!qa?.enabled||!jira||!qa.sources?.allowed_providers.includes('jira')){
+              studioJson(res,409,{error:'jira_not_configured',message:'Enable Jira in the selected project’s QA policy before publishing.'});return;
+            }
+            const revision=auth.projectRevision;
+            const stillSelected=()=>studioAuthCurrent(auth,cookie,revision)&&auth.selectedProjectId===projectId;
+            let raw:unknown;try{raw=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            const input=JiraTestPublicationRequest.safeParse(raw);
+            if(!input.success){studioJson(res,400,{error:'invalid_request',message:'Preview the selected issue type and confirm the Jira write.'});return;}
+            if(input.data.project_id!==projectId||!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
+            try{
+              const override=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
+              const result=await studioJiraTestPublication({store:project.store.qa,identity:{project_id:projectId,environment_id:project.store.memoryEnvironment},
+                input:input.data, provider:jira, sessionKey:createHmac('sha256',studioHolderSalt).update(JSON.stringify([cookie,revision])).digest('hex'),
+                stillSelected, xrayEnabled:qa.xray?.enabled, fetcher:override?.fetch??options.jiraFetch, environment:override?.environment});
+              if(!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
+              studioJson(res,200,result);return;
+            }catch(error){
+              const code=error instanceof Error&&'code' in error?error.code:'';
+              if(typeof code==='string'&&['not_found','stale_revision','invalid_state','project_changed'].includes(code)&&error instanceof Error){
+                studioJson(res,code==='not_found'?404:409,{error:code,message:error.message});return;
+              }
+              studioJson(res,500,{error:'jira_publication_unavailable',message:'Studio could not verify the Jira publication. Refresh the preview before trying again.'});return;
+            }
           }
           if(requestPath==='/studio/api/qa/process'&&(req.method==='GET'||req.method==='POST')){
             if(req.method==='POST'&&!requireSameOriginWrite())return;

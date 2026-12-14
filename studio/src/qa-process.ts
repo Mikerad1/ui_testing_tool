@@ -1,10 +1,11 @@
 import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, computed, signal } from '@angular/core';
+import { QaJiraPublishComponent } from './qa-jira-publish';
 import { Button } from '@ui-sdk/angular/button';
 import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '../../src/studio/qa-process-contract';
 
 @Component({
   selector: 'umb-qa-process',
-  imports: [Button],
+  imports: [Button, QaJiraPublishComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './qa-process.css',
   template: `
@@ -12,9 +13,9 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
       <header class="process-title">
         <div>
           <h2>{{heading()}}</h2>
-          <p>{{run() ? 'Scope, source evidence and review status for this QA run.' : 'Enter exact work records. Forge gathers live context directly into this run.'}}</p>
+          <p>{{publishing() ? 'Choose the exact Jira destination and review the write before creating tests.' : run() ? 'Scope, source evidence and review status for this QA run.' : 'Enter exact work records. Forge gathers live context directly into this run.'}}</p>
         </div>
-        <span class="status" [attr.data-state]="run()?.collection || 'idle'" role="status">{{statusLabel()}}</span>
+        <span class="status" [attr.data-state]="run()?.collection || 'idle'" role="status">{{publishing() ? 'Review before write' : statusLabel()}}</span>
       </header>
 
       <ol class="stages" aria-label="QA process stages">
@@ -25,7 +26,10 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
         }
       </ol>
       @if (error()) { <div class="notice failure" role="alert">{{error()}}</div> }
-      @if (run(); as active) {
+      @if (publishing() && run()?.review?.approved && run(); as active) {
+        <button uiButton type="button" (click)="publishing.set(false)">Back to scenario review</button>
+        <umb-qa-jira-publish [projectId]="projectId" [runId]="active.run_id" [revision]="active.review!.revision" />
+      } @else if (run(); as active) {
         @if (active.collection === 'failed') {
           <div class="notice failure" role="alert">
             <strong>Context collection stopped.</strong> No scenarios were approved, published, or executed by this action.
@@ -108,7 +112,10 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
                   </form>
                 </aside>
               } @else {
-                <aside class="notice">{{review.approved ? 'This selection is approved. Publication and execution use separate actions.' : 'The prior revision is shown for reference. Review the next validated revision before approving.'}}</aside>
+                <aside class="notice">
+                  <p>{{review.approved ? 'This selection is approved. Publication and execution use separate actions.' : 'The prior revision is shown for reference. Review the next validated revision before approving.'}}</p>
+                  @if (review.approved) { <button uiButton type="button" (click)="publishing.set(true)">Review Jira publication</button> }
+                </aside>
               }
             </div>
           </section>
@@ -248,6 +255,7 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
   readonly busy = signal(false);
   readonly selected = signal<string[]>([]);
   readonly confirmed = signal(false);
+  readonly publishing = signal(false);
   readonly error = signal('');
   readonly selection = signal({ connector: '', issue: '', workItem: '' });
   readonly available = computed(() => this.setup()?.connectors.filter(item => item.available) ?? []);
@@ -256,12 +264,13 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
   readonly step = computed(() => {
     const run = this.run();
     if (!run) return 0;
+    if (this.publishing() && run.review?.approved) return 3;
     if (run.collection !== 'ready') return 1;
     return run.lifecycle.execution_status === 'not_started' ? 2 : 4;
   });
   readonly heading = computed(() => {
     const run = this.run();
-    return !run ? 'Start a QA run' : run.collection === 'failed' ? 'Context is incomplete'
+    return this.publishing() ? 'Publish reviewed tests' : !run ? 'Start a QA run' : run.collection === 'failed' ? 'Context is incomplete'
       : run.collection === 'ready' ? 'Forge context ready' : 'Gathering Forge context';
   });
   readonly statusLabel = computed(() => {
@@ -284,6 +293,7 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
     this.run.set(null);
     this.selected.set([]);
     this.setup.set(null);
+    this.publishing.set(false);
     this.selection.set({ connector: '', issue: '', workItem: '' });
     this.startAttempt = undefined;
     this.busy.set(false);
@@ -380,6 +390,7 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
     this.clearTimer();
     this.selection.set({ connector: run.connector_id, issue: run.issue_key, workItem: String(run.work_item_id) });
     this.run.set(null);
+    this.publishing.set(false);
     this.selected.set([]);
     this.startAttempt = undefined;
     void this.load();
