@@ -1,3 +1,4 @@
+import { forgeAgentQuestions } from './forge-generation.js';
 import { ticketDiscussionEvidence, type TicketDiscussion } from './ticket-comments.js';
 import { createHash } from 'node:crypto';
 import {
@@ -87,6 +88,7 @@ export interface TicketCollectionPort {
   collect(input: {
     project: QaProjectIdentity;
     request: QaRunRequest;
+    run_id?: string;
   }): Promise<QaStageResponse<{
     requirement_sources: readonly RequirementTextSource[];
     source_refs: readonly SourceRef[];
@@ -332,6 +334,7 @@ function exceptionFailure(stage: QaOrchestrationStage, error: unknown): QaOrches
 export class QaOrchestrator {
   readonly #store: QaRunStore;
   readonly #collector: TicketCollectionPort;
+  readonly #preparingForge = new Set<string>();
   readonly #retrieval: RetrievalPort;
   readonly #generation: GenerationCoordinatorPort;
   readonly #scheduler: QaScheduler;
@@ -369,6 +372,23 @@ export class QaOrchestrator {
     const result = this.#store.startRun(request);
     if (result.created && !request.forge_connector_id) this.#enqueue(request.project, result.run_id);
     return result;
+  }
+
+  prepareForgeGeneration(project: QaProjectIdentity, runId: string): void {
+    const snapshot = this.#store.getRun(project, runId);
+    if (!snapshot.request.forge_connector_id) throw new Error('This is not a Forge QA run.');
+    const key = JSON.stringify([project.project_id, project.environment_id, runId]);
+    if (!snapshot.resumable || snapshot.cancel_requested || this.#preparingForge.has(key)) return;
+    this.#preparingForge.add(key);
+    try {
+      this.#scheduler.enqueue(runId, async () => {
+        try { await this.#runGeneration(project, runId); }
+        finally { this.#preparingForge.delete(key); }
+      });
+    } catch (error) {
+      this.#preparingForge.delete(key);
+      throw error;
+    }
   }
 
   status(project: QaProjectIdentity, runId: string): QaRunSnapshot {
@@ -514,6 +534,9 @@ export class QaOrchestrator {
     try { build = ContextPackBuildResultSchema.parse(contextStage.payload) as ContextPackBuildResult; }
     catch { return { valid: false, diagnostics: [{ code: 'error_invalid_context', message: 'Bounded context does not match the current QA context contract.' }] }; }
     const requirements = [...new Map(build.batches.flatMap(batch => batch.context.requirements).map(item => [item.requirement_id, item])).values()];
+    if (forgeAgentQuestions(current, input.context_revision).some(question => !question.answer)) {
+      return { valid: false, diagnostics: [{ code: 'error_pending_clarification', message: 'Respond to the agent questions in Studio before validating these scenarios.' }] };
+    }
     const evidenceIds = new Set(build.batches.flatMap(batch => batch.context.evidence.map(item => item.evidence_id)));
     const evidenceSources = new Set(build.batches.flatMap(batch => batch.context.evidence.map(item => item.source_ref.source_id)));
     const priorById = new Map(current.scenarios.map(scenario => [scenario.scenario_id, scenario]));
@@ -624,7 +647,7 @@ export class QaOrchestrator {
       const refreshId = typeof initial.progress.context_refresh_id === 'string' ? initial.progress.context_refresh_id : undefined;
       const refreshInput = refreshId ? { context_refresh_id: refreshId } : {};
       this.#progress(project, runId, owner, 'collection', 0, 5);
-      const collection = await this.#stage(project, runId, owner, deadline, 'collection', { request: initial.request, ...refreshInput }, async () => await this.#collector.collect({ project, request: initial.request }));
+      const collection = await this.#stage(project, runId, owner, deadline, 'collection', { request: initial.request, ...refreshInput }, async () => await this.#collector.collect({ project, request: initial.request, run_id: runId }));
       if (!collection.ok) return this.#finishFailure(project, runId, owner, collection.error);
       if (collection.value.requirement_sources.length === 0) return this.#finishFailure(project, runId, owner, localFailure('collection', 'missing_source', 'No ticket requirement source was collected.'));
       this.#progress(project, runId, owner, 'requirements', 1, 5);
@@ -686,7 +709,7 @@ export class QaOrchestrator {
             limits: this.#contextPackLimits,
             token_counter: this.#tokenCounter,
             created_at: retrieved.created_at,
-            mcp_response_budget: { max_response_bytes: 65_536 },
+            mcp_response_budget: { max_response_bytes: initial.request.forge_connector_id ? 52_000 : 65_536 },
           });
           const value = { ...built, ...refreshInput };
           const token_usage = {

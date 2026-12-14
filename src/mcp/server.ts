@@ -1,4 +1,6 @@
-import { StudioQaProcess, StudioQaProcessWriteSchema } from '../studio/qa-process.js';
+import { sanitizeDiagnosticText } from '../browser/diagnostics.js';
+import { ForgeQuestions } from '../qa/forge-generation.js';
+import { StudioQaProcess, StudioQaProcessWriteSchema, forgeStudioReviewRequest } from '../studio/qa-process.js';
 import { PlaywrightFollowupInput } from '../qa/playwright-followup.js';
 import { JiraRestAdapter } from '../qa/jira/rest.js';
 import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
@@ -463,6 +465,15 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         strictTool('qa_validate','Validate host-generated BDD scenarios against the current bounded context revision, Gherkin syntax, evidence references, duplicate rules, and full requirement coverage. Valid scenarios become an immutable review revision.',z.object({run_id:z.string().min(1).max(128),context_revision:z.string().min(1).max(256),scenario_set_revision:z.string().min(1).max(256),scenarios:z.array(z.unknown()).min(1).max(100),token_usage:z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),z.number().int().min(0).max(1_000_000_000)).optional()}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),request=McpQaValidateRequestSchema.parse({contract_version:1,project:qaIdentity(project),...a});
           return qaResponse(McpQaValidateResponseSchema,await port.validate(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_request_clarification','Post up to five focused questions for the operator of an existing Forge QA run. This only saves questions to Studio; it does not authorize review or execute tests.',z.object({
+          run_id:z.string().min(1).max(128),context_revision:z.string().regex(/^[a-f0-9]{64}$/),questions:ForgeQuestions,
+        }).strict(),async a=>{
+          const project=requireQaProject(),scope=qaIdentity(project);
+          const authorization=await qaHostAuthorization(project,a.run_id,{action:'context_read',context:{context_revision:a.context_revision}});
+          if(!authorization?.context_read_authorized)qaError('unauthorized','Clarifications require authorization for the exact Forge context.');
+          const count=project.store.qa.recordForgeQuestions(scope,a.run_id,a.context_revision,a.questions.map((text:string)=>sanitizeDiagnosticText(text,400).slice(0,400)));
+          return {run_id:a.run_id,question_count:count,status:'awaiting_operator'};
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_cancel','Cancel generation/revision or request a cooperative stop for active QA execution.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaCancelRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,idempotency_key:`qa-cancel:${a.run_id}`});
@@ -1045,7 +1056,9 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 if(runId){
                   if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId)){studioJson(res,400,{error:'invalid_request'});return;}
                   if(!enabled){studioJson(res,409,{error:'qa_disabled'});return;}
-                  studioJson(res,200,studioQaProcess.view(project.store.qa,identity,runId));return;
+                  const offset=Number(url.searchParams.get('scenario_offset')??'0');
+                  if(!Number.isSafeInteger(offset)||offset<0||offset>100){studioJson(res,400,{error:'invalid_request'});return;}
+                  studioJson(res,200,studioQaProcess.view(project.store.qa,identity,runId,offset));return;
                 }
                 studioJson(res,200,studioQaProcess.list(project.store.qa,identity,enabled));return;
               }
@@ -1054,12 +1067,20 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               const input=StudioQaProcessWriteSchema.safeParse(raw);
               if(!input.success){studioJson(res,400,{error:'invalid_request',message:'Check the connector, Jira issue key and work item ID.'});return;}
               if(input.data.project_id!==projectId||!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
+              const runtime=qaRuntimes.get(projectId);
+              if(input.data.action==='review'){
+                if(!runtime||!cookie){studioJson(res,409,{error:'qa_runtime_unavailable',message:'Review requires the active QA runtime.'});return;}
+                const review=forgeStudioReviewRequest(identity,input.data);
+                await runtime.reviewForgeInStudio(review,createHmac('sha256',studioHolderSalt).update(cookie).digest('hex'));
+                studioJson(res,200,studioQaProcess.view(project.store.qa,identity,input.data.run_id));return;
+              }
               const result=await studioQaProcess.write(project.store.qa,identity,input.data,stillSelected);
+              if(input.data.action==='advance'&&result.collection==='ready'&&stillSelected())runtime?.prepareForgeGeneration(identity,result.run_id);
               if(!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
               studioJson(res,200,result);return;
             }catch(error){
               const code=error instanceof Error&&'code' in error?error.code:'';
-              const safe=['not_found','conflict','invalid_state','invalid_request','connector_unavailable','capacity_exceeded','project_changed'];
+              const safe=['not_found','conflict','stale_revision','invalid_state','invalid_request','connector_unavailable','capacity_exceeded','project_changed'];
               if(typeof code==='string'&&safe.includes(code)&&error instanceof Error){
                 studioJson(res,code==='not_found'?404:code==='invalid_request'?400:409,{error:code,message:error.message});return;
               }

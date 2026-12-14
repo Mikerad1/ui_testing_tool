@@ -31,6 +31,88 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
             <strong>Context collection stopped.</strong> No scenarios were approved, published, or executed by this action.
           </div>
         }
+        @if (active.review; as review) {
+          <section class="panel review-panel" aria-labelledby="qa-review-heading">
+            <header class="process-title">
+              <div><h3 id="qa-review-heading">Review scenarios</h3><p class="revision">Scenario-set revision: <code>{{review.revision}}</code></p></div>
+              <span class="status" [attr.data-state]="review.approved ? 'ready' : 'queued'">{{review.approved ? 'Approved' : 'Validated draft'}}</span>
+            </header>
+            <div class="coverage" aria-label="Requirement coverage">
+              <strong>{{review.coverage.percent}}%</strong><span>{{review.coverage.covered}} of {{review.coverage.total}} requirements covered</span>
+              @if (review.coverage.missing.length) { <span>Uncovered: {{review.coverage.missing.join(', ')}}</span> }
+            </div>
+            @if (active.warnings.length) {
+              <div class="notice warning"><strong>Evidence to review</strong><ul>
+                @for (warning of active.warnings; track warning) { <li>{{warning}}</li> }
+              </ul></div>
+            }
+            <div class="review-grid">
+              <div>
+                <ul class="scenario-list" aria-label="Validated scenarios">
+                  @for (scenario of review.scenarios; track scenario.id) {
+                    <li>
+                      <div class="scenario-title">
+                        @if (active.lifecycle.generation_status === 'awaiting_review') {
+                          <label><input type="checkbox" [checked]="selected().includes(scenario.id)" (change)="toggle(scenario.id)" [disabled]="busy()"> Approve {{scenario.title}}</label>
+                        } @else {
+                          <strong>{{scenario.title}}</strong>
+                          @if (review.approved && review.selected_ids.includes(scenario.id)) { <span class="source-kind">Approved</span> }
+                        }
+                        <small class="revision">{{scenario.id}}</small>
+                      </div>
+                      <details [open]="$first">
+                        <summary>BDD steps, requirements and evidence</summary>
+                        <p>{{scenario.description}}</p>
+                        <ol class="gherkin">
+                          @for (step of scenario.steps; track $index) { <li><strong>{{humanize(step.keyword)}}</strong> {{step.text}}</li> }
+                        </ol>
+                        <div class="criteria-links">
+                          @for (requirement of scenario.requirements; track requirement.id) {
+                            <div><strong>{{requirement.title}}</strong>
+                              @if (requirement.url) { <a [href]="requirement.url" target="_blank" rel="noopener noreferrer">Jira source</a> }
+                              @if (requirement.criteria.length) { <ul>@for (criterion of requirement.criteria; track $index) { <li>{{criterion}}</li> }</ul> }
+                            </div>
+                          }
+                        </div>
+                        @if (scenario.evidence_ids.length) { <p class="revision">Evidence: {{scenario.evidence_ids.join(', ')}}</p> }
+                        @for (assumption of scenario.assumptions; track $index) { <p>Assumption: {{assumption}}</p> }
+                      </details>
+                    </li>
+                  }
+                </ul>
+                @if (active.scenario_count > 5) {
+                  <nav class="actions" aria-label="Scenario pages">
+                    <button uiButton type="button" [disabled]="review.offset === 0 || busy()" (click)="page(review.offset - 5)">Previous</button>
+                    <span>{{review.offset + 1}}–{{review.offset + review.scenarios.length}} of {{active.scenario_count}}</span>
+                    <button uiButton type="button" [disabled]="review.offset + 5 >= active.scenario_count || busy()" (click)="page(review.offset + 5)">Next</button>
+                  </nav>
+                }
+              </div>
+              @if (active.lifecycle.generation_status === 'awaiting_review') {
+                <aside class="review-actions" aria-label="Review decision">
+                  <form (submit)="requestChanges($event, changeTarget.value, feedback.value)">
+                    <h4>Request a targeted change</h4>
+                    <label>Scenario
+                      <select #changeTarget required>
+                        @for (scenario of review.scenarios; track scenario.id) { <option [value]="scenario.id">{{scenario.title}}</option> }
+                      </select>
+                    </label>
+                    <label>What should change? <textarea #feedback required maxlength="500" rows="3"></textarea></label>
+                    <button uiButton type="submit" [disabled]="busy()">Request changes</button>
+                  </form>
+                  <form (submit)="approve($event, confirmed())">
+                    <h4>Approve this revision</h4>
+                    <p>{{selected().length}} selected. Approval makes an execution handoff available, but does not run the browser or publish tests.</p>
+                    <label class="confirm-label"><input #confirmReview type="checkbox" required [checked]="confirmed()" (change)="confirmed.set(confirmReview.checked)" [disabled]="busy() || !selected().length"> I reviewed this exact revision and approve the selected scenarios.</label>
+                    <button uiButton type="submit" class="primary" [disabled]="busy() || !selected().length">Approve selected scenarios</button>
+                  </form>
+                </aside>
+              } @else {
+                <aside class="notice">{{review.approved ? 'This selection is approved. Publication and execution use separate actions.' : 'The prior revision is shown for reference. Review the next validated revision before approving.'}}</aside>
+              }
+            </div>
+          </section>
+        }
         <div class="columns" [class.review]="active.collection === 'ready'">
           <section class="panel" aria-labelledby="qa-source-heading">
             <h3 id="qa-source-heading">{{active.collection === 'ready' ? 'Source provenance' : 'Collection progress'}}</h3>
@@ -50,11 +132,12 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
                 }
               </ul>
             }
-            @if (active.problems.length || active.truncated) {
+            @if (active.problems.length || active.truncated || (active.warnings.length && !active.review)) {
               <div class="notice warning">
                 <strong>{{active.collection === 'ready' ? 'Some evidence is incomplete' : 'What stopped collection'}}</strong>
                 <ul>
                   @for (problem of active.problems; track $index) { <li>{{problemText(problem.code, problem.source)}}</li> }
+                  @if (!active.review) { @for (warning of active.warnings; track warning) { <li>{{warning}}</li> } }
                   @if (active.truncated) { <li>Forge applied collection limits. Check the linked sources for omitted evidence.</li> }
                 </ul>
               </div>
@@ -66,6 +149,9 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
               <button uiButton type="button" (click)="edit(active)" [disabled]="busy()">Edit work records</button>
               @if (active.collection === 'ready') {
                 <button uiButton type="button" (click)="open(active.run_id)" [disabled]="busy()">Refresh run</button>
+                @if (!active.context_revision && active.lifecycle.generation_status === 'generating') {
+                  <button uiButton type="button" (click)="prepare()" [disabled]="busy()">Prepare context for agent</button>
+                }
               }
             </div>
           </section>
@@ -77,6 +163,9 @@ import type { StudioQaProcessSetup as Setup, StudioQaProcessView as Run } from '
               <div><dt>Scenarios</dt><dd>{{agentState(active)}}</dd></div>
               <div><dt>Execution</dt><dd>{{humanize(active.lifecycle.execution_status)}}</dd></div>
             </dl>
+            @if (active.lifecycle.generation_status === 'awaiting_generation') {
+              <p class="notice">Ask your UMB-connected agent to resume QA run <code class="revision">{{active.run_id}}</code>. Use this ID rather than starting another run.</p>
+            }
             @if (active.lifecycle.generation_status === 'blocked') {
               <p class="notice warning" role="status">{{active.summary}} Review any questions below or edit the work records.</p>
             }
@@ -157,6 +246,8 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
   readonly run = signal<Run | null>(null);
   readonly loading = signal(false);
   readonly busy = signal(false);
+  readonly selected = signal<string[]>([]);
+  readonly confirmed = signal(false);
   readonly error = signal('');
   readonly selection = signal({ connector: '', issue: '', workItem: '' });
   readonly available = computed(() => this.setup()?.connectors.filter(item => item.available) ?? []);
@@ -191,6 +282,7 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
     this.stop();
     this.controller = new AbortController();
     this.run.set(null);
+    this.selected.set([]);
     this.setup.set(null);
     this.selection.set({ connector: '', issue: '', workItem: '' });
     this.startAttempt = undefined;
@@ -239,12 +331,43 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
 
   async open(run_id: string): Promise<void> {
     this.polls = 0;
-    await this.action(undefined, run_id);
+    await this.action(undefined, run_id, 0);
   }
 
   async advance(): Promise<void> {
     const run = this.run();
     if (run?.retryable && run.collection !== 'ready') await this.action({ action: 'advance', run_id: run.run_id });
+  }
+
+  async prepare(): Promise<void> {
+    const run = this.run();
+    if (run) await this.action({ action: 'advance', run_id: run.run_id });
+  }
+
+  async page(offset: number): Promise<void> {
+    const run = this.run();
+    if (run) await this.action(undefined, run.run_id, offset);
+  }
+
+  toggle(id: string): void {
+    this.confirmed.set(false);
+    this.selected.update(items => items.includes(id) ? items.filter(item => item !== id) : [...items, id]);
+  }
+
+  async approve(event: Event, confirmed: boolean): Promise<void> {
+    event.preventDefault();
+    const run = this.run();
+    if (!confirmed || !run?.review || !this.selected().length || run.lifecycle.generation_status !== 'awaiting_review') return;
+    await this.action({ action: 'review', run_id: run.run_id, revision: run.review.revision, request_id: crypto.randomUUID(),
+      decision: 'approve_and_execute', scenario_ids: this.selected(), confirmed: true });
+  }
+
+  async requestChanges(event: Event, scenarioId: string, comment: string): Promise<void> {
+    event.preventDefault();
+    const run = this.run();
+    if (!run?.review || !comment.trim() || run.lifecycle.generation_status !== 'awaiting_review') return;
+    await this.action({ action: 'review', run_id: run.run_id, revision: run.review.revision, request_id: crypto.randomUUID(),
+      decision: 'request_changes', scenario_ids: [scenarioId], feedback: [{ scenario_id: scenarioId, comment: comment.trim() }], confirmed: true });
   }
 
   async respond(event: Event, question_id: string, answer: string): Promise<void> {
@@ -257,6 +380,7 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
     this.clearTimer();
     this.selection.set({ connector: run.connector_id, issue: run.issue_key, workItem: String(run.work_item_id) });
     this.run.set(null);
+    this.selected.set([]);
     this.startAttempt = undefined;
     void this.load();
   }
@@ -289,7 +413,7 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
     return `${names[source] || 'Provider'}: ${messages[code] || 'Check the connector and work records.'}`;
   }
 
-  private async action(body?: Record<string, unknown>, runId?: string): Promise<void> {
+  private async action(body?: Record<string, unknown>, runId?: string, offset = 0): Promise<void> {
     const signal = this.controller?.signal;
     if (this.busy() || !signal || signal.aborted) return;
     this.clearTimer();
@@ -297,18 +421,27 @@ export class QaProcessComponent implements OnChanges, OnDestroy {
     this.error.set('');
     let next: Run | undefined;
     try {
-      next = await this.api<Run>(signal, body, runId);
-      if (!signal.aborted) this.run.set(next);
+      next = await this.api<Run>(signal, body, runId, offset);
+      if (!signal.aborted) {
+        const current = this.run();
+        if (current?.run_id !== next.run_id || current?.review?.revision !== next.review?.revision
+            || current?.lifecycle.generation_status !== next.lifecycle.generation_status) { this.selected.set([]); this.confirmed.set(false); }
+        this.run.set(next);
+      }
     } catch (error) { if (!signal.aborted) this.showError(error); }
     finally { if (!signal.aborted) this.busy.set(false); }
     if (next && !signal.aborted && next.retryable && (next.collection === 'pending' || next.collection === 'queued') && this.polls++ < 20) {
       this.timer = setTimeout(() => void this.advance(), Math.max(500, next.retry_after_ms));
+    } else if (next && !signal.aborted && next.collection === 'ready'
+        && ['generating', 'awaiting_generation', 'revising'].includes(next.lifecycle.generation_status) && this.polls++ < 30) {
+      const id = next.run_id;
+      this.timer = setTimeout(() => void this.action(undefined, id), 2_000);
     }
   }
   private showError(error: unknown): void { this.error.set(error instanceof Error ? error.message : 'QA Process could not be loaded.'); }
-  private async api<T>(signal: AbortSignal, body?: Record<string, unknown>, runId?: string): Promise<T> {
+  private async api<T>(signal: AbortSignal, body?: Record<string, unknown>, runId?: string, offset = 0): Promise<T> {
     const query = new URLSearchParams({ project_id: this.projectId });
-    if (runId) query.set('run_id', runId);
+    if (runId) { query.set('run_id', runId); query.set('scenario_offset', String(offset)); }
     const response = await fetch('/studio/api/qa/process' + (body ? '' : '?' + query), {
       signal, credentials: 'same-origin', ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...body, project_id: this.projectId }) } : {}),

@@ -1,3 +1,4 @@
+import { ForgeQuestions } from './forge-generation.js';
 import { assertForgeContextResponse, ForgeContextScopeSchema, forgeContextIdentity, type ForgeContextResponse, type ForgeContextScope } from './forge-context.js';
 import { PlaywrightFollowupInput, PlaywrightFollowupReport, type PlaywrightFollowup } from './playwright-followup.js';
 import { Buffer } from 'node:buffer';
@@ -343,6 +344,27 @@ export class QaPersistence {
       FROM qa_runs WHERE project_id=? AND environment_id=? AND json_type(request_json,'$.forge_connector_id')='text'
       ORDER BY created_at DESC, run_id DESC LIMIT 15
     `).all(project.project_id, project.environment_id) as { run_id: string; issue_key: string; created_at: string }[];
+  }
+
+  recordForgeQuestions(projectInput: unknown, runId: string, revision: string, input: unknown): number {
+    const project = this.#assertProject(projectInput);
+    const texts = ForgeQuestions.parse(input);
+    return this.#database.transaction(() => {
+      const run = this.getRun(project, runId);
+      if (!run.request.forge_connector_id || run.lifecycle.generation_status !== 'awaiting_generation' || run.cancel_requested) {
+        throw new QaPersistenceError('invalid_state', 'This Forge run is not accepting agent questions.');
+      }
+      if (this.readStageResult(project, runId, 'context_pack')?.payload_hash !== revision) {
+        throw new QaPersistenceError('stale_revision', 'Agent questions refer to a stale context revision.');
+      }
+      const prior = run.progress['forge_agent_questions'] as { revision?: string; texts?: string[] } | undefined;
+      const merged = [...new Set([...(prior?.revision === revision ? prior.texts ?? [] : []), ...texts])];
+      if (merged.length > 5) throw new QaPersistenceError('capacity_exceeded', 'This context revision already has five clarification questions.');
+      const progress = { ...run.progress, forge_agent_questions: { revision, texts: merged } };
+      this.#database.prepare('UPDATE qa_runs SET progress_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?')
+        .run(boundedJson(progress, 50_000, 'QA progress'), this.#nowIso(), project.project_id, project.environment_id, runId);
+      return merged.length;
+    }).immediate();
   }
 
   saveForgeOperatorResponse(projectInput: unknown, runId: string, questionKey: string, answer: string): void {

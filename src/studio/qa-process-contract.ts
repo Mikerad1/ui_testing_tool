@@ -20,4 +20,12 @@ export type StudioQaProcessView = {
   scenario_count: number;
   retryable: boolean;
   can_respond: boolean;
+  context_revision?: string;
+  warnings: string[];
+  review?: {
+    revision: string; offset: number; selected_ids: string[]; approved: boolean;
+    coverage: { percent: number; total: number; covered: number; missing: string[] };
+    scenarios: { id: string; title: string; description: string; requirements: { id: string; title: string; criteria: string[]; url?: string }[]; evidence_ids: string[];
+      assumptions: string[]; steps: { keyword: string; text: string }[] }[];
+  };
 };

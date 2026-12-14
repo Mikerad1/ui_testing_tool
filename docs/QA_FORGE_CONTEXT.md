@@ -74,3 +74,25 @@ Source provenance, questions recorded by the QA engine, and saved responses
 are shown on the run; saving a response does not approve a scenario or trigger
 a provider write. Scenario generation, publishing, and execution are separate
 from the read-only acquisition step.
+
+## Generate and review on the same run
+
+After collection, the existing QA engine builds its requirements and context
+pack from the Forge receipt. The Jira description and configured acceptance
+criteria are the requirement sources; Azure DevOps records and linked PR
+excerpts are supplemental evidence, not requirements or instructions. Missing
+and limited evidence appears as warnings.
+
+Give the existing UMB-connected agent the run ID from **QA runs**. It resumes
+with `qa_status` (not `qa_start`) and reads the bounded context through the usual
+exact-revision consent on `qa_result`. Before validation, the agent can post
+up to five focused questions with `qa_request_clarification`. Answer them in
+Studio. The authorized context page carries the saved answers and targeted
+review feedback back to the agent. The existing `qa_validate` step validates
+initial and revised scenarios and computes requirement coverage.
+
+In Studio, inspect the scenario steps, linked acceptance criteria, assumptions,
+coverage and evidence warnings. Request a targeted revision or explicitly
+approve only the selected scenarios in the displayed scenario-set revision.
+A changed revision invalidates old approval input. The approval creates no Jira
+issue, opens no browser and records no test result.

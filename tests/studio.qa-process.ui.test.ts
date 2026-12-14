@@ -1,3 +1,6 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { qaMcpAuthorizationScopeHash } from '../src/qa/mcp.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -11,7 +14,7 @@ import { Store } from '../src/memory/store.js';
 import { serve } from '../src/mcp/server.js';
 import { ForgeContextRequestSchema } from '../src/qa/forge-context.js';
 
-test('Studio QA runs uses one durable scoped Forge run, recovers from failure, and saves a clarification without approving', async t => {
+test('Studio QA runs uses one durable scoped Forge run, recovers from failure, and validates and approves only the reviewed scenario revision', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-studio-qa-process-'));
   const portServer = createServer(); portServer.listen(0, '127.0.0.1'); await once(portServer, 'listening');
   const port = (portServer.address() as { port: number }).port;
@@ -29,6 +32,7 @@ test('Studio QA runs uses one durable scoped Forge run, recovers from failure, a
   const knowledgeRoot = path.join(root, 'knowledge');
   const configPath = path.join(root, 'umb.config.yaml');
   let stop: (() => Promise<void>) | undefined;
+  let agent: Client | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   const calls: string[] = [];
   try {
@@ -85,16 +89,21 @@ qa:
       const collected_at = '2026-12-14T08:00:00Z';
       return Response.json({ ...scope, status: 'ready', correlation_id: 'fixture-job', context: {
         jira: { source_id: 'jira:DEMO-42', revision: 'jira-r1', collected_at, url: 'https://jira.example.test/browse/DEMO-42',
-          issue_key: 'DEMO-42', summary: 'Show invoice status', description: 'Private synthetic description, not returned to the UI' },
+          issue_key: 'DEMO-42', summary: 'Show invoice status', acceptance_criteria: 'Given an invoice exists, when the invoice is opened, then its status is displayed.', description: 'Private synthetic description, not returned to the UI' },
         azure_devops: { source_id: 'ado:812', revision: 'ado-r5', collected_at, url: 'https://dev.azure.com/example/_workitems/edit/812',
           work_item_id: 812, title: 'Implement status', description: '' },
-        pull_requests: [{ source_id: 'pr:1', pull_request_id: 'pr-1', revision: 'pr-r3', collected_at,
-          url: 'https://dev.azure.com/example/demo/_git/repo/pullrequest/1', status: 'merged', title: 'Status UI', files: [] }],
+        pull_requests: [{ source_id: 'pr:1', pull_request_id: 'pr-1', revision: 'd'.repeat(40), collected_at,
+          url: 'https://dev.azure.com/example/demo/_git/repo/pullrequest/1', status: 'merged', title: 'Status UI', files: [{ path: '/src/invoice.ts', patch: '@@ -1,1 +1,1 @@\n-old\n+showStatus', truncated: false }] }],
         warnings: [], limits: { max_bytes: 262144, truncated: false, omitted_pull_requests: 0, omitted_diff_files: 0 },
       } });
     };
     stop = await serve(config, store, {} as never, { projectRoot: root, configPath, knowledgeRoot, studioRoot, studioOperatorCode: 'fixture-code',
-      qaRuntimeOverrides: { fetch: fakeFetch } });
+      qaRuntimeOverrides: { fetch: fakeFetch },
+      qaHostAuthorization: async request => request.action === 'context_read' ? {
+        review_authorized: false, evidence_read_authorized: false, context_read_authorized: true,
+        context_read_scope_hash: qaMcpAuthorizationScopeHash(request),
+      } : undefined,
+    });
     assert.equal((await fetch(`${origin}/studio/api/qa/process?project_id=demo`)).status, 401);
     try {
       browser = await chromium.launch({ headless: true, ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
@@ -144,22 +153,85 @@ qa:
     const narrow = page.getByRole('region', { name: 'QA Process' });
     assert(await narrow.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
     if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-ready-mobile.png'), fullPage: true });
-    // Simulate a QA engine clarification on the same persisted run, without a new generator.
-    assert.equal(store.qa.claimGeneration(project, runId, 'fixture-worker').claimed, true);
-    store.qa.finishGeneration(project, runId, 'fixture-worker', 'blocked', 'A question needs review.', {
-      diagnostics: [{ diagnostic_id: 'question-1', kind: 'question', message: 'Which invoice statuses are in scope?' }],
-    });
+    agent = new Client({ name: 'fixture-agent', version: '1.0' });
+    await agent.connect(new StreamableHTTPClientTransport(new URL(origin + '/mcp')));
+    const call = async (name: string, args: Record<string, unknown>, ok = true) => {
+      const response = await agent!.callTool({ name, arguments: args });
+      const result = response.structuredContent as { ok: boolean; data: any };
+      assert.equal(result.ok, ok, JSON.stringify(response));
+      return result.data;
+    };
+    const run = store.qa.getRun(project, runId);
+    assert.equal(run.lifecycle.generation_status, 'awaiting_generation');
+    const status = await call('qa_status', { run_id: runId });
+    assert.match(status.context_revision, /^[a-f0-9]{64}$/);
+    const contextArgs = { run_id: runId, section: 'context', context_revision: status.context_revision };
+    const context = await call('qa_result', contextArgs);
+    const batch = context.context_batches[0].context;
+    assert.ok(batch.requirements.length > 0);
+    assert.ok(batch.evidence.some((item: { content: string }) => item.content.includes('showStatus')));
+    await call('qa_request_clarification', { run_id: runId, context_revision: status.context_revision,
+      questions: ['Which invoice statuses are in scope?'] });
+    const requirementIds = batch.requirements.map((item: { requirement_id: string }) => item.requirement_id);
+    const scenarios = [{
+      scenario_id: 'show-status', title: 'Show invoice status', description: 'Read the status for an existing invoice.',
+      requirement_ids: requirementIds, evidence_ids: [batch.evidence[0].evidence_id],
+      steps: [
+        { step_id: 'setup', keyword: 'given', instruction: 'An invoice exists', requirement_ids: requirementIds },
+        { step_id: 'open', keyword: 'when', instruction: 'The invoice is opened', requirement_ids: requirementIds },
+        { step_id: 'check', keyword: 'then', instruction: 'The invoice status is displayed', requirement_ids: requirementIds },
+      ],
+    }];
+    const validate = (revision: string, selected = scenarios) => call('qa_validate', { run_id: runId,
+      context_revision: status.context_revision, scenario_set_revision: revision, scenarios: selected });
+    const early = await validate('initial');
+    assert.equal(early.valid, false);
+    assert.equal(early.diagnostics[0].code, 'error_pending_clarification');
     await page.getByRole('button', { name: 'Refresh run' }).click();
     await page.getByLabel('Which invoice statuses are in scope?').fill('Draft and approved.');
     await page.getByRole('button', { name: 'Save response' }).click();
     await page.getByText('Response saved to this run.').waitFor();
+    const clarified = await call('qa_result', contextArgs);
+    assert.deepEqual(clarified.forge_review_notes.clarifications, [{ question: 'Which invoice statuses are in scope?', answer: 'Draft and approved.' }]);
+    assert.equal((await validate('first-reviewed')).valid, true);
+    await page.getByRole('button', { name: 'Refresh run' }).click();
+    await page.getByRole('heading', { name: 'Review scenarios' }).waitFor();
+    await page.getByLabel('What should change?').fill('Make the draft status explicit.');
+    await page.getByRole('button', { name: 'Request changes' }).click();
+    await page.getByText('The prior revision is shown for reference.', { exact: false }).waitFor();
+    assert.equal(store.qa.getRun(project, runId).lifecycle.generation_status, 'awaiting_generation');
+    const revisionContext = await call('qa_result', contextArgs);
+    assert.equal(revisionContext.forge_review_notes.feedback[0].comment, 'Make the draft status explicit.');
+    const revised = structuredClone(scenarios);
+    revised[0]!.steps[2]!.instruction = 'The invoice status is displayed as draft';
+    assert.equal((await validate('second-reviewed', revised)).valid, true);
+    const stale = await fetch(origin + '/studio/api/qa/process', {
+      method: 'POST', headers: { Origin: origin, Cookie: authCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'review', project_id: 'demo', run_id: runId, revision: 'first-reviewed',
+        request_id: crypto.randomUUID(), decision: 'approve_and_execute', scenario_ids: ['show-status'], confirmed: true }),
+    });
+    assert.equal(stale.status, 409);
     assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'not_started');
-    assert.equal(store.qa.getLatestDecision(project, runId), null);
+    await page.getByRole('button', { name: 'Refresh run' }).click();
+    await page.getByText('second-reviewed', { exact: true }).waitFor();
+    await page.getByLabel('Approve Show invoice status').check();
+    await page.getByLabel('I reviewed this exact revision and approve the selected scenarios.').check();
+    await page.getByRole('button', { name: 'Approve selected scenarios' }).click();
+    await page.getByText('This selection is approved.', { exact: false }).waitFor();
+    assert.equal(store.qa.getLatestDecision(project, runId)?.scenario_set_revision, 'second-reviewed');
+    assert.equal(store.qa.getLatestDecision(project, runId)?.host_authorization?.explicit_human_approval, true);
+    assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'not_started');
+    assert.deepEqual(calls, ['gather', 'gather', 'status']);
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-reviewed-mobile.png'), fullPage: true });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-reviewed-desktop.png'), fullPage: true });
     await page.getByRole('button', { name: 'Edit work records' }).click();
     assert.equal(await page.getByLabel('Jira issue key').inputValue(), 'DEMO-42');
     await page.getByRole('button', { name: /Open DEMO-42/ }).click();
-    await page.getByText('Response saved to this run.').waitFor();
+    await page.getByText('This selection is approved.', { exact: false }).waitFor();
+
   } finally {
+    await agent?.close();
     await browser?.close();
     await stop?.();
     store.close();

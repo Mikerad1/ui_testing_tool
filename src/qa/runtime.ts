@@ -1,3 +1,4 @@
+import { collectForgeReceipt, forgeRunScope, forgeAgentQuestions } from './forge-generation.js';
 import { QA_TICKET_COMMENT_LIMIT, boundTicketDiscussion, type TicketDiscussion } from './ticket-comments.js';
 import type { PlaywrightFollowupInput } from './playwright-followup.js';
 import { GitHubQaReportPublisher, type GitHubPublicationArguments, type GitHubPublicationPreview } from './github-report-publisher.js';
@@ -315,7 +316,12 @@ export class QaProjectRuntime {
       fetcher: overrides.fetch,
     }) : undefined;
     const jiraCollector = jira ? new JiraConfiguredPullRequestCollector({ config: input.config, jira, ado, github: github || undefined }) : undefined;
-    const collector = overrides.collector ?? { collect: (request: Parameters<TicketCollectionPort['collect']>[0]) => {
+    const collector = { collect: (request: Parameters<TicketCollectionPort['collect']>[0]) => {
+      if (request.request.forge_connector_id) {
+        const scope = request.run_id ? forgeRunScope(input.store.qa.getRun(request.project, request.run_id)) : undefined;
+        return Promise.resolve(collectForgeReceipt(scope ? input.store.qa.getForgeContext(scope) : null));
+      }
+      if (overrides.collector) return overrides.collector.collect(request);
       if (request.request.github_project_issue && boardReader && boardPrs) return collectGitHubProjectIssue(request, boardReader, boardPrs);
       if (!request.request.github_project_issue && jiraCollector) return jiraCollector.collect(request);
       return Promise.resolve(failedCollection('missing_source', 'The selected QA ticket provider is not configured.'));
@@ -613,7 +619,16 @@ export class QaProjectRuntime {
         if (!batch) throw new QaMcpError('not_found', 'No QA context batches remain on this page.');
         const contextBatch = { batch_id: `qa-batch-${batch.batch_index}`, index: batch.batch_index, total: build.batches.length, requirement_ids: batch.context.requirements.map(item => item.requirement_id), context: batch.context };
         const next = offset + 1 < build.batches.length ? this.#encodeCursor(project, request.run_id, offset + 1, cursorRevision) : undefined;
-        return McpQaResultResponseSchema.parse({ ...base, section: 'context', context_revision: contextStage!.payload_hash, context_batches: [contextBatch], ...(next ? { next_cursor: next } : {}) });
+        const decision = report.latest_decision;
+        const notes = runSnapshot.request.forge_connector_id && offset === 0 ? {
+          clarifications: forgeAgentQuestions(runSnapshot, contextStage!.payload_hash).flatMap(q => q.answer
+            ? [{ question: q.text, answer: q.answer }] : []),
+          feedback: decision?.decision === 'request_changes' ? decision.feedback.slice(0, 5).map(item => ({
+            ...item, comment: item.comment.slice(0, 500),
+          })) : [],
+        } : undefined;
+        return McpQaResultResponseSchema.parse({ ...base, section: 'context', context_revision: contextStage!.payload_hash,
+          context_batches: [contextBatch], ...(notes ? { forge_review_notes: notes } : {}), ...(next ? { next_cursor: next } : {}) });
       }
       const attempt = report.execution_attempts.at(-1);
       if (!report.latest_decision || report.latest_decision.decision !== 'approve_and_execute' || !attempt || !['claimed', 'completed', 'partial', 'blocked', 'cancelled'].includes(attempt.status)) {
@@ -908,6 +923,32 @@ export class QaProjectRuntime {
         scenario_count: selected.length, test_issues: created.test_issues, summary: created.summary,
       });
     } catch (error) { throw toQaMcpError(error); }
+  }
+
+  prepareForgeGeneration(project: QaProjectIdentity, runId: string): void {
+    const identity = this.#assertMcpProject(project);
+    const run = this.#store.qa.getRun(identity, runId);
+    const scope = forgeRunScope(run);
+    if (scope && this.#store.qa.getForgeContext(scope)?.status === 'ready') this.#orchestrator.prepareForgeGeneration(identity, runId);
+  }
+
+  async reviewForgeInStudio(request: McpQaReviewRequest, studioSession: string): Promise<McpQaReviewResponse> {
+    const project = this.#assertMcpProject(request.project);
+    if (!forgeRunScope(this.#store.qa.getRun(project, request.run_id))) throw new QaMcpError('not_found', 'This is not a Forge QA run.');
+    const session_id = `studio:${studioSession}`;
+    const scope_hash = qaMcpAuthorizationScopeHash({
+      project, session_id, run_id: request.run_id, action: 'review',
+      review: { decision: request.decision, revision: request.revision, scenario_ids: request.scenario_ids ?? [],
+        feedback_sha256: qaMcpFeedbackHash(request.feedback), feedback_count: request.feedback?.length ?? 0 },
+    });
+    return this.#mcpReview(request, {
+      session_id, max_page_size: 25, max_response_bytes: this.#config.qa!.limits.max_result_page_bytes,
+      host_authorization: {
+        review_authorized: true, review_authorization_scope_hash: scope_hash, evidence_read_authorized: false,
+        ...(request.decision === 'approve_and_execute' ? { execution_authorization: { source: 'authenticated_host',
+          explicit_human_approval: true, authorization_id: randomUUID(), authorized_at: this.#clock().toISOString(), scope_hash } } : {}),
+      },
+    });
   }
 
   async reportView(projectInput: QaProjectIdentity, runId: string, cursor?: string, limit = 10): Promise<QaReportResultView> {

@@ -1,10 +1,12 @@
+import { ContextPackBuildResultSchema } from '../qa/context-pack-builder.js';
+import { forgeAgentQuestions, forgeRunScope } from '../qa/forge-generation.js';
 import type { StudioQaProcessSetup, StudioQaProcessView } from './qa-process-contract.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { sanitizeDiagnosticText } from '../browser/diagnostics.js';
-import { AzureDevOpsWorkItemIdSchema, type QaProjectIdentity } from '../qa/contracts/index.js';
+import { AzureDevOpsWorkItemIdSchema, McpQaReviewRequestSchema, type QaProjectIdentity } from '../qa/contracts/index.js';
 import { advanceForgeContext } from '../qa/forge-context-bridge.js';
-import { createForgeContextClient, type ForgeContextScope } from '../qa/forge-context.js';
+import { createForgeContextClient } from '../qa/forge-context.js';
 import { QaPersistenceError, type QaPersistence, type QaRunSnapshot } from '../qa/persistence.js';
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
@@ -23,6 +25,12 @@ export const StudioQaProcessWriteSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('advance'), project_id: id, run_id: id }).strict(),
   z.object({ action: z.literal('respond'), project_id: id, run_id: id,
     question_id: z.string().regex(/^[a-f0-9]{64}$/), answer: z.string().trim().min(1).max(500),
+  }).strict(),
+  z.object({ action: z.literal('review'), project_id: id, run_id: id, revision: z.string().min(1).max(256),
+    request_id: z.string().uuid(), decision: z.enum(['approve_and_execute', 'request_changes', 'reject']),
+    scenario_ids: z.array(id).min(1).max(100),
+    confirmed: z.literal(true),
+    feedback: z.array(z.object({ scenario_id: id, comment: z.string().trim().min(1).max(500) }).strict()).min(1).max(5).optional(),
   }).strict(),
 ]);
 export type StudioQaProcessWrite = z.infer<typeof StudioQaProcessWriteSchema>;
@@ -44,11 +52,10 @@ function questionRows(run: QaRunSnapshot) {
   return [...questions.values()];
 }
 
-export function forgeScopeForStudioRun(run: QaRunSnapshot): ForgeContextScope {
-  const { forge_connector_id, requirement_ids, azure_devops_work_item_id } = run.request;
-  if (!forge_connector_id || !requirement_ids[0] || !azure_devops_work_item_id) throw new QaPersistenceError('not_found', 'This is not a Forge QA run.');
-  return { contract_version: 1, run_id: run.run_id, project: run.project, connector_id: forge_connector_id,
-    jira_issue_key: requirement_ids[0], azure_devops_work_item_id, context_revision: 'initial' };
+export function forgeScopeForStudioRun(run: QaRunSnapshot) {
+  const scope = forgeRunScope(run);
+  if (!scope) throw new QaPersistenceError('not_found', 'This is not a Forge QA run.');
+  return scope;
 }
 
 export class StudioQaProcess {
@@ -80,7 +87,7 @@ export class StudioQaProcess {
     }) : [], recent: enabled ? store.listForgeRuns(project) : [] };
   }
 
-  view(store: QaPersistence, project: QaProjectIdentity, runId: string): StudioQaProcessView {
+  view(store: QaPersistence, project: QaProjectIdentity, runId: string, offset = 0): StudioQaProcessView {
     const run = store.getRun(project, runId);
     const scope = forgeScopeForStudioRun(run);
     const receipt = store.getForgeContext(scope);
@@ -91,15 +98,42 @@ export class StudioQaProcess {
       ...receipt.context.pull_requests.map(pr => ({ kind: 'Pull request', label: pr.title || 'Linked pull request',
         detail: `${pr.status} · ${pr.files.length} changed files returned`, url: pr.url, revision: pr.revision })),
     ] : [];
+    const stage = store.readStageResult(project, runId, 'context_pack');
+    const contextRevision = stage?.payload_hash;
+    const context = ContextPackBuildResultSchema.safeParse(stage?.payload);
+    const batches = context.success ? context.data.batches : [];
+    const requirements = new Map(batches.flatMap(batch => batch.context.requirements).map(req => [req.requirement_id, req]));
+    const warnings = [...new Set(batches.flatMap(batch => batch.context.warnings ?? [])
+      .map(warning => sanitizeDiagnosticText(warning.message, 250)))].slice(0, 12);
+    const reviewed = store.getLatestDecision(project, runId);
+    const review = run.scenario_set_revision && run.coverage ? {
+      revision: run.scenario_set_revision, offset, selected_ids: reviewed?.scenario_set_revision === run.scenario_set_revision
+        ? reviewed.selected_scenario_ids : [], approved: reviewed?.decision === 'approve_and_execute' && reviewed.scenario_set_revision === run.scenario_set_revision,
+      coverage: { percent: run.coverage.coverage_percent, total: run.coverage.total_requirements,
+        covered: run.coverage.covered_requirement_ids.length, missing: run.coverage.uncovered_requirement_ids.slice(0, 25) },
+      scenarios: run.scenarios.slice(offset, offset + 5).map(scenario => ({
+        id: scenario.scenario_id, title: scenario.title, description: scenario.description,
+        requirements: scenario.requirement_ids.map(id => {
+          const requirement = requirements.get(id);
+          return { id, title: requirement?.title ?? id, criteria: (requirement?.acceptance_criteria ?? []).slice(0, 8),
+            url: sources.find(source => source.kind === 'Jira')?.url };
+        }), evidence_ids: [...(scenario.evidence_ids ?? [])],
+        steps: scenario.steps.map(step => ({ keyword: step.keyword ?? 'and', text: step.instruction })),
+        assumptions: [...(scenario.assumptions ?? [])],
+      })),
+    } : undefined;
+    const registeredQuestions = forgeAgentQuestions(run, contextRevision);
     return { run_id: runId, connector_id: scope.connector_id, issue_key: scope.jira_issue_key, work_item_id: scope.azure_devops_work_item_id,
       collection: receipt?.status ?? 'queued', lifecycle: run.lifecycle, summary: sanitizeDiagnosticText(run.summary, 300),
       retry_after_ms: receipt?.status === 'pending' ? receipt.retry_after_ms : 1_500,
       problems: receipt?.status === 'failed' ? receipt.errors : receipt?.status === 'ready' ? receipt.context.warnings : [],
       truncated: receipt?.status === 'ready' && receipt.context.limits.truncated,
-      sources, questions: questionRows(run), scenario_count: run.scenarios.length,
+      sources, questions: [...registeredQuestions, ...questionRows(run)], scenario_count: run.scenarios.length,
+      ...(contextRevision ? { context_revision: contextRevision } : {}),
+      warnings, ...(review ? { review } : {}),
       retryable: !run.cancel_requested && (receipt?.status !== 'failed' || receipt.errors.some(error => error.retryable)),
       can_respond: !run.cancel_requested && run.lifecycle.execution_status === 'not_started'
-        && run.lifecycle.generation_status !== 'approved_for_execution' && run.lifecycle.generation_status !== 'rejected',
+        && ['awaiting_generation', 'blocked'].includes(run.lifecycle.generation_status),
     };
   }
 
@@ -119,10 +153,15 @@ export class StudioQaProcess {
       });
       return this.view(store, project, started.run_id);
     }
+    if (input.action === 'review') throw new QaPersistenceError('invalid_state', 'Review requires the authenticated Studio review route.');
     const run = store.getRun(project, input.run_id);
     const scope = forgeScopeForStudioRun(run);
     if (input.action === 'respond') {
-      if (!questionRows(run).some(q => q.id === input.question_id)) throw new QaPersistenceError('conflict', 'This question changed. Refresh the run and review the latest question.');
+      const registered = forgeAgentQuestions(run, store.readStageResult(project, input.run_id, 'context_pack')?.payload_hash);
+      if (registered.some(q => q.id === input.question_id) && run.lifecycle.generation_status !== 'awaiting_generation') {
+        throw new QaPersistenceError('invalid_state', 'This clarification is already part of a reviewed scenario revision.');
+      }
+      if (![...registered, ...questionRows(run)].some(q => q.id === input.question_id)) throw new QaPersistenceError('conflict', 'This question changed. Refresh the run and review the latest question.');
       store.saveForgeOperatorResponse(project, input.run_id, input.question_id, input.answer);
       return this.view(store, project, input.run_id);
     }
@@ -150,4 +189,10 @@ export class StudioQaProcess {
       return this.view(store, project, input.run_id);
     } finally { this.#active.delete(key); }
   }
+}
+
+export function forgeStudioReviewRequest(project: QaProjectIdentity, input: Extract<StudioQaProcessWrite, { action: 'review' }>) {
+  return McpQaReviewRequestSchema.parse({ contract_version: 1, project, run_id: input.run_id, revision: input.revision,
+    decision: input.decision, scenario_ids: input.scenario_ids, request_id: input.request_id,
+    ...(input.feedback ? { feedback: input.feedback } : {}) });
 }
