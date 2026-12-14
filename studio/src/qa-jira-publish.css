@@ -1,0 +1,21 @@
+.publish-columns{align-items:start}
+.destination,.field-detail{margin:0;display:grid;gap:8px}
+.destination{grid-template-columns:1.6fr .7fr 1fr}
+.destination div,.field-detail div{min-width:0;overflow-wrap:anywhere}
+.destination dt,.field-detail dt{font-size:12px;color:var(--studio-muted);font-weight:650}
+.destination dd,.field-detail dd{margin:3px 0 0}
+.field-detail{padding:10px 0 2px}
+.field-detail dd p+p{margin-top:5px}
+.preview-list{margin:0;padding:0;list-style:none;border-top:1px solid var(--studio-line)}
+.preview-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px;padding:12px 0;border-bottom:1px solid var(--studio-line)}
+.preview-list summary{cursor:pointer;font-weight:700;overflow-wrap:anywhere}
+.preview-list summary:focus-visible{outline:2px solid var(--studio-course);outline-offset:3px}
+.preview-list a{color:var(--studio-course);text-underline-offset:2px;font-weight:650}
+.count{color:var(--studio-muted);font-variant-numeric:tabular-nums;margin-inline-start:4px}
+.publication-message{grid-column:1/-1}
+.item-status{font-size:11px;font-weight:650;white-space:nowrap;color:var(--studio-muted)}
+.item-status[data-state=check_jira],.item-status[data-state=rejected]{color:var(--studio-warning)}
+.confirm-scope{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;gap:8px;overflow-wrap:anywhere}
+.confirm-scope input{margin:2px 0 0;accent-color:var(--studio-course)}
+.xray-note{border-top:1px solid var(--studio-line);padding-top:10px}
+@media(max-width:520px){.destination{grid-template-columns:1fr}.preview-list li{grid-template-columns:1fr}}

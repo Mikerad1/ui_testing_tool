@@ -12,6 +12,7 @@ import { chromium } from 'playwright';
 import { parseConfigYaml } from '../src/config/config.js';
 import { Store } from '../src/memory/store.js';
 import { serve } from '../src/mcp/server.js';
+import type { JiraTestPreview, JiraTestWriteFields } from '../src/studio/qa-jira-publish-contract.js';
 import { ForgeContextRequestSchema } from '../src/qa/forge-context.js';
 
 test('Studio QA runs uses one durable scoped Forge run, recovers from failure, and validates and approves only the reviewed scenario revision', async t => {
@@ -35,6 +36,10 @@ test('Studio QA runs uses one durable scoped Forge run, recovers from failure, a
   let agent: Client | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   const calls: string[] = [];
+  const writes: JiraTestWriteFields[] = [];
+  let searchVisible = false;
+  const jira = 'https://umb-fixture.atlassian.net';
+  const jiraEmail = 'fake@example.test', jiraToken = 'synthetic-jira-write-token';
   try {
     await mkdir(knowledgeRoot);
     const yaml = `version: 1
@@ -57,7 +62,7 @@ qa:
   sources:
     allowed_providers: [jira, azure_devops]
     providers:
-      - { id: jira, endpoint: 'https://jira.example.test/rest/api/3', credential_env: JIRA_TOKEN }
+      - { id: jira, endpoint: 'https://umb-fixture.atlassian.net', credential_env: JIRA_TOKEN }
       - { id: azure_devops, endpoint: 'https://dev.azure.com/example', credential_env: ADO_TOKEN }
     project_repository_mappings:
       - project_id: DEMO
@@ -76,6 +81,31 @@ qa:
       t.skip('Build Studio before running the browser test.'); return;
     }
     const fakeFetch: typeof fetch = async (url, init) => {
+      const target = new URL(String(url));
+      if (target.origin === jira) {
+        assert.equal(new Headers(init?.headers).get('authorization'), 'Basic ' + Buffer.from(jiraEmail + ':' + jiraToken).toString('base64'));
+        assert.equal(init?.redirect, 'manual');
+        const issueTypes = '/rest/api/3/issue/createmeta/DEMO/issuetypes';
+        if (target.pathname === issueTypes) {
+          const startAt = Number(target.searchParams.get('startAt'));
+          return Response.json({ startAt, total: 3, issueTypes: startAt === 0 ? [{ id: '10001', name: 'Task', subtask: false }] :
+            [{ id: '10002', name: 'Needs environment', subtask: false }, { id: '10003', name: 'Subtask', subtask: true }] });
+        }
+        if (target.pathname === issueTypes + '/10001' || target.pathname === issueTypes + '/10002') {
+          const fields = ['summary', 'description', 'labels', ...(target.pathname.endsWith('/10002') ? ['customfield_101'] : [])]
+            .map(fieldId => ({ fieldId, name: fieldId === 'customfield_101' ? 'Environment code' : fieldId, required: fieldId !== 'labels', operations: ['set'] }));
+          return Response.json({ startAt: 0, total: fields.length, fields });
+        }
+        if (target.pathname === '/rest/api/3/search/jql') {
+          const search = JSON.parse(String(init?.body));
+          assert.match(search.jql, /^project = "DEMO" AND labels = "umb-qa-[a-f0-9]{64}"$/);
+          return Response.json({ isLast: true, issues: searchVisible && writes[0] ? [{ key: 'DEMO-901', fields: { labels: writes[0].labels } }] : [] });
+        }
+        assert.equal(target.pathname, '/rest/api/3/issue');
+        assert.equal(init?.method, 'POST');
+        writes.push(JSON.parse(String(init?.body)).fields);
+        throw new Error('Synthetic Jira created the issue but the response was lost');
+      }
       assert.equal(String(url), 'https://forge.example.test/context');
       assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${fixtureCredential}`);
       const input = ForgeContextRequestSchema.parse(JSON.parse(String(init?.body)));
@@ -88,7 +118,7 @@ qa:
       assert.equal(input.correlation_id, 'fixture-job');
       const collected_at = '2026-12-14T08:00:00Z';
       return Response.json({ ...scope, status: 'ready', correlation_id: 'fixture-job', context: {
-        jira: { source_id: 'jira:DEMO-42', revision: 'jira-r1', collected_at, url: 'https://jira.example.test/browse/DEMO-42',
+        jira: { source_id: 'jira:DEMO-42', revision: 'jira-r1', collected_at, url: 'https://umb-fixture.atlassian.net/browse/DEMO-42',
           issue_key: 'DEMO-42', summary: 'Show invoice status', acceptance_criteria: 'Given an invoice exists, when the invoice is opened, then its status is displayed.', description: 'Private synthetic description, not returned to the UI' },
         azure_devops: { source_id: 'ado:812', revision: 'ado-r5', collected_at, url: 'https://dev.azure.com/example/_workitems/edit/812',
           work_item_id: 812, title: 'Implement status', description: '' },
@@ -98,7 +128,7 @@ qa:
       } });
     };
     stop = await serve(config, store, {} as never, { projectRoot: root, configPath, knowledgeRoot, studioRoot, studioOperatorCode: 'fixture-code',
-      qaRuntimeOverrides: { fetch: fakeFetch },
+      qaRuntimeOverrides: { fetch: fakeFetch, environment: { JIRA_EMAIL: jiraEmail, JIRA_TOKEN: jiraToken } },
       qaHostAuthorization: async request => request.action === 'context_read' ? {
         review_authorized: false, evidence_read_authorized: false, context_read_authorized: true,
         context_read_scope_hash: qaMcpAuthorizationScopeHash(request),
@@ -225,6 +255,59 @@ qa:
     if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-reviewed-mobile.png'), fullPage: true });
     await page.setViewportSize({ width: 1440, height: 900 });
     if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-reviewed-desktop.png'), fullPage: true });
+    const endpoint = origin + '/studio/api/qa/process/jira-publication';
+    const publishApi = (value: Record<string, unknown>, requestOrigin = origin) => fetch(endpoint, {
+      method: 'POST', headers: { Origin: requestOrigin, Cookie: authCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: 'demo', run_id: runId, revision: 'second-reviewed', ...value }),
+    });
+    assert.equal((await publishApi({ action: 'destinations' }, 'http://foreign.example.test')).status, 403);
+    assert.equal((await publishApi({ action: 'destinations', project_id: 'other' })).status, 409);
+    assert.equal((await publishApi({ action: 'destinations', revision: 'first-reviewed' })).status, 409);
+    const unsuitable = await publishApi({ action: 'preview', issue_type_id: '10002' });
+    assert.equal(unsuitable.status, 409);
+    assert.match((await unsuitable.json()).message, /Environment code/);
+    assert.equal((await publishApi({ action: 'preview', issue_type_id: '10003' })).status, 409);
+    assert.equal((await publishApi({ action: 'publish', issue_type_id: '10001', confirmed: false })).status, 400);
+
+    await page.getByRole('button', { name: 'Review Jira publication' }).click();
+    await page.getByRole('heading', { name: 'Publish reviewed tests' }).waitFor();
+    await page.getByLabel('Jira issue type').selectOption('10001');
+    assert.equal(await page.getByRole('option', { name: 'Subtask' }).count(), 0);
+    const previewResponse = page.waitForResponse(r => r.url() === endpoint && r.request().postDataJSON().action === 'preview');
+    await page.getByRole('button', { name: 'Preview Jira fields' }).click();
+    const planned = await (await previewResponse).json() as JiraTestPreview;
+    await page.locator('summary').filter({ hasText: 'Show invoice status' }).click();
+    await page.getByText('THEN The invoice status is displayed as draft', { exact: true }).waitFor();
+    assert.deepEqual(writes, []);
+    const invalid = await publishApi({ action: 'publish', issue_type_id: '10001', confirmed: true,
+      approval_token: planned.approval_token.replace(/[a-f0-9]$/, c => c === 'a' ? 'b' : 'a') });
+    assert.equal(invalid.status, 409);
+    assert.deepEqual(writes, []);
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-publish-desktop.png'), fullPage: true });
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await narrow.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+    if (screenshot) await page.screenshot({ path: path.join(screenshot, 'qa-publish-mobile.png'), fullPage: true });
+    const confirmWrite = page.getByLabel(/I approve this exact preview/);
+    assert.equal(await page.getByRole('button', { name: 'Approve and publish to Jira' }).isDisabled(), true);
+    await confirmWrite.check();
+    await page.getByRole('button', { name: 'Approve and publish to Jira' }).click();
+    await page.getByText('Jira did not confirm creation.', { exact: false }).waitFor();
+    assert.deepEqual(writes, [planned.issues[0]!.fields]);
+    assert.equal(store.qa.jiraTestIssue(project, runId, jira + '/DEMO', 'show-status')?.issue_key, null);
+
+    await confirmWrite.check();
+    await page.getByRole('button', { name: 'Retry or check Jira' }).click();
+    await page.getByText('A prior attempt has no confirmed issue key yet.', { exact: false }).waitFor();
+    assert.equal(writes.length, 1, 'delay in Jira search does not permit a duplicate');
+    searchVisible = true;
+    await confirmWrite.check();
+    await page.getByRole('button', { name: 'Retry or check Jira' }).click();
+    await page.getByRole('link', { name: 'DEMO-901' }).waitFor();
+    assert.equal(store.qa.jiraTestIssue(project, runId, jira + '/DEMO', 'show-status')?.issue_key, 'DEMO-901');
+    assert.equal(writes.length, 1);
+    assert.deepEqual(external, []);
+    assert.equal(store.qa.getRun(project, runId).lifecycle.execution_status, 'not_started');
+    await page.getByRole('button', { name: 'Back to scenario review' }).click();
     await page.getByRole('button', { name: 'Edit work records' }).click();
     assert.equal(await page.getByLabel('Jira issue key').inputValue(), 'DEMO-42');
     await page.getByRole('button', { name: /Open DEMO-42/ }).click();
