@@ -122,3 +122,23 @@ an uncertain attempt. A definitive Jira rejection can be retried after
 resolving the problem.
 
 [jira-create]: https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-createmeta-projectidorkey-issuetypes-get
+
+## Execute reviewed scenarios
+
+Open **Review browser execution** on the approved run. Check the selected
+environment, browser, scenario revision and selection, then approve one
+attempt. This is separate from scenario review and any Jira write. The
+approval permits the next attempt for 15 minutes; it does not launch an
+agent or browser by itself.
+
+In your UMB-connected agent, resume the same run ID using the QA workflow
+skill. The agent claims the existing execution manifest, uses the existing
+UMB browser and assertion tools, and records each tested scenario's result.
+A repeated claim does not replay the browser. Reconcile interrupted attempts
+before approving another one.
+
+Refresh **Browser execution** or open the linked QA History entry to see
+recorded outcomes and assertion references. If the app checkout already
+uses Playwright, the agent can reuse, update, or add regression specs for
+observed passing scenarios. Studio shows the reported relative paths,
+scenario mapping and verification separately from the browser QA verdict.

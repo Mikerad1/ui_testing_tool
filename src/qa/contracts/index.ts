@@ -913,6 +913,7 @@ export const McpQaStatusResponseSchema = z.object({
   project: QaProjectIdentitySchema,
   run_id: stableIdSchema,
   context_revision: revisionSchema.optional(),
+  forge_execution: z.enum(['awaiting_review', 'needs_approval', 'approved', 'in_progress', 'finished']).optional(),
   lifecycle: QaRunLifecycleSchema,
   updated_at: timestampSchema,
   stage: z.enum(['queued', 'collection', 'requirements', 'context_pack', 'generation', 'validation', 'review', 'execution']).optional(),

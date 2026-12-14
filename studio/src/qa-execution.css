@@ -1,0 +1,16 @@
+.execution-target{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.7fr) minmax(0,1.6fr);gap:12px;margin:0}
+.execution-target dt{color:var(--studio-muted);font-size:12px;font-weight:650}
+.execution-target dd{margin:3px 0 0;overflow-wrap:anywhere}
+.run-progress{display:grid;gap:5px}
+.run-progress progress{width:100%;height:10px;accent-color:var(--studio-course)}
+.execution-scenarios{margin:0;padding:0;list-style:none;border-top:1px solid var(--studio-line)}
+.execution-scenarios>li{border-bottom:1px solid var(--studio-line);padding:11px 0;overflow-wrap:anywhere}
+.execution-scenarios small{display:block;margin-top:2px}
+.execution-evidence,.run-preflight{margin:5px 0 0;padding-left:18px;color:var(--studio-muted)}
+.execution-evidence li{padding:3px 0}
+.execution-evidence code{color:var(--studio-ink);overflow-wrap:anywhere}
+.execution-confirm{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;gap:8px}
+.execution-confirm input{margin:2px 0 0;accent-color:var(--studio-course)}
+.spec-verification{margin-inline-start:8px}
+.notice code,.trace code{overflow-wrap:anywhere}
+@media(max-width:530px){.execution-target{grid-template-columns:1fr}}

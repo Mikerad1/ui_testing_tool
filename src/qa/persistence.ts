@@ -1,3 +1,4 @@
+import { forgeExecutionCanRequest, forgeExecutionScope, hasForgeExecutionApproval } from './forge-execution.js';
 import { ForgeQuestions } from './forge-generation.js';
 import { assertForgeContextResponse, ForgeContextScopeSchema, forgeContextIdentity, type ForgeContextResponse, type ForgeContextScope } from './forge-context.js';
 import { PlaywrightFollowupInput, PlaywrightFollowupReport, type PlaywrightFollowup } from './playwright-followup.js';
@@ -113,6 +114,7 @@ export type QaExecutionAttemptSnapshot = {
   scenario_set_revision: string;
   selected_scenario_revisions: ExecutionHandoffManifest['selected_scenario_revisions'];
   results: QaExecutionResultInput[];
+  playwright?: PlaywrightFollowup;
 };
 export type QaReportRunSnapshot = {
   run: QaRunSnapshot;
@@ -678,8 +680,8 @@ export class QaPersistence {
       const sourceRows = this.#database.prepare(`SELECT source_ref_json FROM qa_run_sources
         WHERE project_id=? AND environment_id=? AND run_id=? AND source_type='implementation'
         ORDER BY recorded_at DESC, source_id LIMIT 250`).all(...scope) as { source_ref_json: string }[];
-      const owners = this.#database.prepare(`SELECT attempt_id, owner_id, playwright_followup_json FROM qa_execution_attempts
-        WHERE project_id=? AND environment_id=? AND run_id=?`).all(...scope) as { attempt_id: string; owner_id: string; playwright_followup_json: string | null }[];
+      const owners = this.#database.prepare(`SELECT attempt_id, owner_id FROM qa_execution_attempts
+        WHERE project_id=? AND environment_id=? AND run_id=?`).all(...scope) as { attempt_id: string; owner_id: string }[];
       const ownerByAttempt = new Map(owners.map(row => [row.attempt_id, row]));
       const scenarioTitle = this.#database.prepare(`SELECT json_extract(scenario_json, '$.title') AS title FROM qa_scenarios
         WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_id=? AND revision=?`);
@@ -698,7 +700,7 @@ export class QaPersistence {
             attempt_id: attempt.attempt_id, attempt_number: attempt.attempt_number, status: attempt.status,
             started_at: attempt.started_at, finished_at: attempt.finished_at,
             owner_id: ownerByAttempt.get(attempt.attempt_id)?.owner_id,
-            playwright: readPlaywrightFollowup(ownerByAttempt.get(attempt.attempt_id)?.playwright_followup_json),
+            playwright: attempt.playwright,
             scenarios: attempt.selected_scenario_revisions.map(scenario => ({
               scenario_id: scenario.scenario_id,
               title: (scenarioTitle.get(...scope, scenario.scenario_id, scenario.revision) as { title: string } | undefined)?.title ?? scenario.scenario_id,
@@ -717,7 +719,7 @@ export class QaPersistence {
       const run = this.getRun(project, runId);
       const latestDecision = this.getLatestDecision(project, runId) ?? undefined;
       const attempts = this.#database.prepare(
-        'SELECT attempt_id,attempt_number,status,started_at,finished_at,summary,manifest_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY attempt_number ASC',
+        'SELECT attempt_id,attempt_number,status,started_at,finished_at,summary,manifest_json,playwright_followup_json FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY attempt_number ASC',
       ).all(project.project_id, project.environment_id, runId) as Array<{
         attempt_id: string;
         attempt_number: number;
@@ -726,6 +728,7 @@ export class QaPersistence {
         finished_at: string | null;
         summary: string | null;
         manifest_json: string;
+        playwright_followup_json: string | null;
       }>;
       const resultRows = this.#database.prepare(
         'SELECT attempt_id,result_json FROM qa_execution_results WHERE project_id=? AND environment_id=? AND run_id=? ORDER BY created_at ASC,request_id ASC',
@@ -763,6 +766,7 @@ export class QaPersistence {
           scenario_set_revision: manifest.scenario_set_revision,
           selected_scenario_revisions: manifest.selected_scenario_revisions,
           results: resultsByAttempt.get(attempt.attempt_id) ?? [],
+          ...(attempt.playwright_followup_json ? { playwright: readPlaywrightFollowup(attempt.playwright_followup_json) } : {}),
         };
       });
       return { run, ...(latestDecision ? { latest_decision: latestDecision } : {}), execution_attempts: executionAttempts };
@@ -1389,7 +1393,31 @@ export class QaPersistence {
     return rows.map(row => ExecutionReferenceSchema.parse(parseJson(row.reference_json, 'validated reference')) as ExecutionReference);
   }
 
-  claimExecution(projectInput: unknown, runId: string, manifestInput: unknown, ownerInput: string): QaExecutionClaim {
+  /** Issue a short-lived permit for one exact upcoming Forge attempt. Only Studio calls this. */
+  approveForgeExecution(projectInput: unknown, runId: string, revision: string, targetHash: string, scope: string): void {
+    const project = this.#assertProject(projectInput);
+    const now = this.#nowIso();
+    this.#database.transaction(() => {
+      const { run, latest_decision: decision, execution_attempts } = this.getReportSnapshot(project, runId);
+      const last = execution_attempts.at(-1);
+      if (!run.request.forge_connector_id || !decision || decision.decision !== 'approve_and_execute' ||
+          decision.scenario_set_revision !== revision || run.scenario_set_revision !== revision || run.cancel_requested) {
+        throw new QaPersistenceError('stale_revision', 'Approve the current Forge scenario selection before authorizing a browser run.');
+      }
+      if (!forgeExecutionCanRequest(run.lifecycle.execution_status, last?.status)) {
+        throw new QaPersistenceError('invalid_state', 'An attempt is active, complete, or needs reconciliation. Refresh the run before approving.');
+      }
+      const attempt_number = (last?.attempt_number ?? 0) + 1;
+      if (forgeExecutionScope(project, runId, decision, targetHash, attempt_number) !== scope) {
+        throw new QaPersistenceError('stale_revision', 'The execution scope changed. Review the target and approved scenarios again.');
+      }
+      const approval = { scope, target_hash: targetHash, attempt_number, approved_at: now, expires_at: new Date(Date.parse(now) + 15 * 60_000).toISOString() };
+      this.#database.prepare('UPDATE qa_runs SET progress_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?')
+        .run(boundedJson({ ...run.progress, forge_execution_approval: approval }, 50_000, 'QA progress'), now, project.project_id, project.environment_id, runId);
+    }).immediate();
+  }
+
+  claimExecution(projectInput: unknown, runId: string, manifestInput: unknown, ownerInput: string, forgeTargetHash?: string): QaExecutionClaim {
     const project = this.#assertProject(projectInput);
     const owner = stableOwner(ownerInput);
     let manifest: ExecutionHandoffManifest;
@@ -1433,9 +1461,13 @@ export class QaPersistence {
         throw new QaPersistenceError(code === 'invalid_reference' ? 'invalid_reference' : code === 'environment_mismatch' ? 'environment_mismatch' : 'stale_revision', 'QA execution handoff is stale or contains an unvalidated reference');
       }
       const existing = this.#database.prepare(
-        'SELECT attempt_id,attempt_number,status,manifest_hash,manifest_json,started_at FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND idempotency_key=?',
-      ).get(project.project_id, project.environment_id, runId, manifest.idempotency_key) as { attempt_id: string; attempt_number: number; status: string; manifest_hash: string; manifest_json: string; started_at: string } | undefined;
+        'SELECT attempt_id,attempt_number,status,manifest_hash,manifest_json,started_at,owner_id FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=? AND idempotency_key=?',
+      ).get(project.project_id, project.environment_id, runId, manifest.idempotency_key) as { attempt_id: string; attempt_number: number; status: string; manifest_hash: string; manifest_json: string; started_at: string; owner_id: string } | undefined;
+      const forge = Boolean(QaRunRequestSchema.parse(parseJson(run.request_json, 'QA run request')).forge_connector_id);
       if (existing) {
+        if (forge && (existing.owner_id !== owner || !forgeTargetHash)) {
+          throw new QaPersistenceError('unauthorized', 'This Forge attempt belongs to its original MCP session and configured environment.');
+        }
         if (existing.manifest_hash !== manifestHash) throw new QaPersistenceError('conflict', 'Execution start idempotency key was used with a different handoff');
         if (existing.status === 'interrupted') throw new QaPersistenceError('execution_reconciliation_required', 'Interrupted QA execution must be reconciled before retrying');
         return { attempt_id: existing.attempt_id, attempt_number: existing.attempt_number, created: false, started_at: existing.started_at, manifest };
@@ -1453,6 +1485,13 @@ export class QaPersistence {
       const attemptNumber = ((this.#database.prepare(
         'SELECT max(attempt_number) attempt_number FROM qa_execution_attempts WHERE project_id=? AND environment_id=? AND run_id=?',
       ).get(project.project_id, project.environment_id, runId) as { attempt_number: number | null }).attempt_number ?? 0) + 1;
+      if (forge) {
+        const progress = parseJson<Record<string, unknown>>(run.progress_json, 'QA progress');
+        if (run.cancel_requested || !forgeTargetHash || !hasForgeExecutionApproval(progress,
+          forgeExecutionScope(project, runId, manifest.decision, forgeTargetHash, attemptNumber), forgeTargetHash, attemptNumber, now)) {
+          throw new QaPersistenceError('unauthorized', 'Approve browser execution for this exact Forge run in Studio → QA runs → Run.');
+        }
+      }
       const attemptId = this.#newId();
       this.#database.prepare(
         'INSERT INTO qa_execution_attempts(project_id,environment_id,run_id,attempt_id,attempt_number,idempotency_key,manifest_hash,manifest_json,owner_id,status,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',

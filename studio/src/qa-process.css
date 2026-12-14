@@ -74,3 +74,4 @@ summary{cursor:pointer;font-weight:600;color:var(--studio-course)}
 .criteria-links>div{border:1px solid var(--studio-line);padding:8px 10px;border-radius:6px;overflow-wrap:anywhere}
 .criteria-links a{margin-left:8px}
 .criteria-links ul{margin:4px 0 0;padding-left:18px}
+.review-actions{justify-content:flex-start;margin-top:10px}

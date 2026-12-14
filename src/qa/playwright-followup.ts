@@ -12,7 +12,7 @@ export const PlaywrightFollowupReport = z.discriminatedUnion('status', [
     verification: z.enum(['not_run', 'discovered', 'passed', 'failed']),
     files: z.array(z.object({
       path: testPath,
-      change: z.enum(['added', 'updated']),
+      change: z.enum(['added', 'updated', 'reused']),
       scenario_ids: z.array(id).min(1).max(100),
     }).strict()).min(1).max(20),
   }).strict(),

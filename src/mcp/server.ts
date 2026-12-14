@@ -1,3 +1,4 @@
+import { forgeExecutionTarget } from '../qa/forge-execution.js';
 import { JiraTestPublicationRequest, studioJiraTestPublication } from '../studio/qa-jira-publish.js';
 import { sanitizeDiagnosticText } from '../browser/diagnostics.js';
 import { ForgeQuestions } from '../qa/forge-generation.js';
@@ -1077,6 +1078,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!project||!projectId){studioJson(res,409,{error:'project_selection_required'});return;}
             const identity={project_id:projectId,environment_id:project.store.memoryEnvironment};
             const enabled=Boolean(project.config.qa?.enabled);
+            const executionTarget=forgeExecutionTarget(project.config,identity);
             const cookie=studioCookie(req), revision=auth.projectRevision;
             const stillSelected=()=>studioAuthCurrent(auth,cookie,revision)&&auth.selectedProjectId===projectId;
             try{
@@ -1089,7 +1091,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                   if(!enabled){studioJson(res,409,{error:'qa_disabled'});return;}
                   const offset=Number(url.searchParams.get('scenario_offset')??'0');
                   if(!Number.isSafeInteger(offset)||offset<0||offset>100){studioJson(res,400,{error:'invalid_request'});return;}
-                  studioJson(res,200,studioQaProcess.view(project.store.qa,identity,runId,offset));return;
+                  studioJson(res,200,studioQaProcess.view(project.store.qa,identity,runId,offset,executionTarget));return;
                 }
                 studioJson(res,200,studioQaProcess.list(project.store.qa,identity,enabled));return;
               }
@@ -1099,16 +1101,21 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(!input.success){studioJson(res,400,{error:'invalid_request',message:'Check the connector, Jira issue key and work item ID.'});return;}
               if(input.data.project_id!==projectId||!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
               const runtime=qaRuntimes.get(projectId);
+              if(input.data.action==='approve_execution'){
+                if(!executionTarget||!runtime){studioJson(res,409,{error:'execution_unavailable',message:'Select a configured QA environment that matches this project’s browser origin.'});return;}
+                project.store.qa.approveForgeExecution(identity,input.data.run_id,input.data.revision,executionTarget.hash,input.data.scope);
+                studioJson(res,200,studioQaProcess.view(project.store.qa,identity,input.data.run_id,0,executionTarget));return;
+              }
               if(input.data.action==='review'){
                 if(!runtime||!cookie){studioJson(res,409,{error:'qa_runtime_unavailable',message:'Review requires the active QA runtime.'});return;}
                 const review=forgeStudioReviewRequest(identity,input.data);
                 await runtime.reviewForgeInStudio(review,createHmac('sha256',studioHolderSalt).update(cookie).digest('hex'));
-                studioJson(res,200,studioQaProcess.view(project.store.qa,identity,input.data.run_id));return;
+                studioJson(res,200,studioQaProcess.view(project.store.qa,identity,input.data.run_id,0,executionTarget));return;
               }
               const result=await studioQaProcess.write(project.store.qa,identity,input.data,stillSelected);
               if(input.data.action==='advance'&&result.collection==='ready'&&stillSelected())runtime?.prepareForgeGeneration(identity,result.run_id);
               if(!stillSelected()){studioJson(res,409,{error:'project_changed'});return;}
-              studioJson(res,200,result);return;
+              studioJson(res,200,studioQaProcess.view(project.store.qa,identity,result.run_id,0,executionTarget));return;
             }catch(error){
               const code=error instanceof Error&&'code' in error?error.code:'';
               const safe=['not_found','conflict','stale_revision','invalid_state','invalid_request','connector_unavailable','capacity_exceeded','project_changed'];

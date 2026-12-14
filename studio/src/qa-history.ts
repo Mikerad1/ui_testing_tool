@@ -44,7 +44,7 @@ type Detail = {
     @if (error()) { <p class="error" role="alert">{{error()}}</p> }
     @if (loading()) { <p role="status">Loading QA history…</p> }
     @if (!loading() && !error() && !rows().length) { <p class="empty">No matching QA runs. Try a different search or clear the status filter.</p> }
-    @if (rows().length) {
+    @if (rows().length || selected()) {
       <div class="history-grid">
       <section class="run-list" aria-labelledby="qa-runs-title">
       <div class="list-heading"><h2 id="qa-runs-title">QA runs</h2><span>Project + environment</span></div>
@@ -66,9 +66,10 @@ type Detail = {
         <button uiButton type="button" (click)="load(offset() + 25)" [disabled]="!hasMore() || loading()">Next</button>
       </nav>
       </section>
-      @if (selectedRow(); as chosen) {
+      @if (selected()) {
+              @let chosen = selectedRow();
               <section class="details" id="qa-history-details" aria-labelledby="qa-run-details-heading">
-                <header class="detail-heading"><div><h2 id="qa-run-details-heading">{{chosen.issue_keys.join(', ') || 'QA run'}}</h2><small>{{chosen.run_id}}</small></div><span class="badge" [attr.data-status]="chosen.execution_status">{{label(chosen.execution_status)}}</span></header>
+                <header class="detail-heading"><div><h2 id="qa-run-details-heading">{{chosen?.issue_keys?.join(', ') || detail()?.stories?.[0]?.key || 'QA run'}}</h2><small>{{selected()}}</small></div>@if (chosen) { <span class="badge" [attr.data-status]="chosen.execution_status">{{label(chosen.execution_status)}}</span> }</header>
                 @if (detailError()) { <p class="error" role="alert">{{detailError()}}</p> }
                 @else if (detail(); as run) {
                   @if (run.jira_status_available) {
@@ -133,7 +134,7 @@ type Detail = {
                             <p class="hint"><strong>{{verificationLabel(automation.verification)}}</strong> · Reported by the agent. This does not change the QA verdict.</p>
                             <ul aria-label="Playwright test files">
                               @for (file of automation.files; track file.path) {
-                                <li><code>{{file.path}}</code><small>{{label(file.change)}} · {{file.scenario_ids.length}} {{file.scenario_ids.length === 1 ? 'scenario' : 'scenarios'}}</small></li>
+                                <li><code>{{file.path}}</code><small>{{label(file.change)}} · {{file.scenario_ids.join(', ')}}</small></li>
                               }
                             </ul>
                           } @else { <p class="hint">Skipped · {{skipLabel(automation.reason)}}</p> }
@@ -153,6 +154,7 @@ type Detail = {
 })
 export class QaHistoryComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) projectId = '';
+  @Input() initialRunId = '';
   readonly rows = signal<Row[]>([]);
   readonly offset = signal(0);
   readonly hasMore = signal(false);
@@ -176,7 +178,9 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
 
   ngOnChanges(): void {
     this.rows.set([]);
-    void this.load(0);
+    const initial = this.initialRunId;
+    const project = this.projectId;
+    void this.load(0).then(() => { if (initial && initial === this.initialRunId && project === this.projectId) void this.open(initial); });
   }
 
   ngOnDestroy(): void {
@@ -191,7 +195,7 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
   }
 
   verificationLabel(status: Extract<PlaywrightFollowup, { status: 'generated' }>['verification']): string {
-    return { not_run: 'Written, not run', discovered: 'Discovery checked, not run', passed: 'Playwright passed', failed: 'Playwright failed' }[status];
+    return { not_run: 'Not run', discovered: 'Discovery checked, not run', passed: 'Playwright passed', failed: 'Playwright failed' }[status];
   }
 
   skipLabel(reason: Extract<PlaywrightFollowup, { status: 'skipped' }>['reason']): string {

@@ -1,3 +1,4 @@
+import { forgeExecutionTarget, forgeExecutionScope, hasForgeExecutionApproval } from './forge-execution.js';
 import { collectForgeReceipt, forgeRunScope, forgeAgentQuestions } from './forge-generation.js';
 import { QA_TICKET_COMMENT_LIMIT, boundTicketDiscussion, type TicketDiscussion } from './ticket-comments.js';
 import type { PlaywrightFollowupInput } from './playwright-followup.js';
@@ -505,11 +506,25 @@ export class QaProjectRuntime {
       const failureCode = isRecord(snapshot.failure) && typeof snapshot.failure.code === 'string' ? snapshot.failure.code : undefined;
       const blocker = mapBlockerCode(failureCode);
       const contextStage = this.#store.qa.readStageResult(snapshot.project, request.run_id, 'context_pack');
+      let forge_execution: 'awaiting_review' | 'needs_approval' | 'approved' | 'in_progress' | 'finished' | undefined;
+      if (forgeRunScope(snapshot)) {
+        const report = this.#store.qa.getReportSnapshot(snapshot.project, request.run_id);
+        const last = report.execution_attempts.at(-1);
+        const decision = report.latest_decision;
+        const target = forgeExecutionTarget(this.#config, snapshot.project);
+        const next = (last?.attempt_number ?? 0) + 1;
+        forge_execution = last?.status === 'claimed' ? 'in_progress'
+          : last?.status === 'completed' || snapshot.cancel_requested ? 'finished'
+          : decision?.decision !== 'approve_and_execute' ? 'awaiting_review'
+          : target && hasForgeExecutionApproval(snapshot.progress, forgeExecutionScope(snapshot.project, request.run_id, decision, target.hash, next),
+              target.hash, next, this.#clock().toISOString()) ? 'approved' : 'needs_approval';
+      }
       return McpQaStatusResponseSchema.parse({
         contract_version: 1,
         project: snapshot.project,
         run_id: snapshot.run_id,
         ...(contextStage ? { context_revision: contextStage.payload_hash } : {}),
+        ...(forge_execution ? { forge_execution } : {}),
         lifecycle: snapshot.lifecycle,
         updated_at: snapshot.updated_at,
         stage,
@@ -775,7 +790,7 @@ export class QaProjectRuntime {
       const reviewed = this.#orchestrator.review(project, request.run_id, decision);
       if (!reviewed.handoff) throw new QaMcpError('invalid_state', 'An approved scenario handoff is unavailable.');
       const manifest = ExecutionHandoffManifestSchema.parse({ ...reviewed.handoff, idempotency_key: request.request_id });
-      const claim = this.#store.qa.claimExecution(project, request.run_id, manifest, context.session_id);
+      const claim = this.#store.qa.claimExecution(project, request.run_id, manifest, context.session_id, forgeExecutionTarget(this.#config, project)?.hash);
       const scenarios = this.#orchestrator.status(project, request.run_id).scenarios;
       const ids = claim.manifest.decision.selected_scenario_ids;
       const first = scenarios.filter(scenario => ids.includes(scenario.scenario_id)).slice(0, Math.min(request.limit, context.max_page_size, 25));
