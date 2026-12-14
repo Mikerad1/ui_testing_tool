@@ -54,6 +54,7 @@ test('reads the exact configured Jira issue and preserves normalized ADF referen
   assert.match(issue.acceptance_criteria_fields[0]?.value?.text ?? '', /Invalid payment shows an error/);
   assert.equal(issue.source_ref.source_type, 'requirement');
   assert.match(issue.source_ref.revision, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(issue.source_ref.locator, 'https://jira.example.test/browse/QA-42');
   assert.equal(requests.length, 1);
   assert.equal(requests[0]?.url.origin, 'https://jira.example.test');
   assert.equal(requests[0]?.url.pathname, '/rest/api/3/issue/QA-42');
