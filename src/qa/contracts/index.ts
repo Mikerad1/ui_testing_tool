@@ -1004,10 +1004,17 @@ export const McpQaResultResponseSchema = z.object({
   scenario_set_revision: revisionSchema.optional(),
   evidence: z.array(mcpQaEvidenceExcerptSchema).max(25).optional(),
   context_batches: z.array(McpQaContextBatchSchema).max(5).optional(),
+  forge_review_notes: z.object({
+    clarifications: z.array(z.object({ question: z.string().min(1).max(400), answer: z.string().min(1).max(500) }).strict()).max(5),
+    feedback: z.array(ReviewFeedbackSchema).max(5),
+  }).strict().optional(),
   handoff_scenarios: z.array(ScenarioSchema).max(25).optional(),
   local_references: z.array(mcpQaOpaqueReferenceSchema).max(100).optional(),
   next_cursor: z.string().min(1).max(256).optional(),
 }).strict().superRefine((value, ctx) => {
+  if (value.forge_review_notes && value.section !== 'context') {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['forge_review_notes'], message: 'Operator notes require authorized context access' });
+  }
   if (value.section === 'summary' && (value.scenarios || value.scenario_details || value.scenario_set_revision || value.evidence || value.context_batches || value.handoff_scenarios || value.next_cursor)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['section'], message: 'Summary results cannot contain section pages' });
   }
