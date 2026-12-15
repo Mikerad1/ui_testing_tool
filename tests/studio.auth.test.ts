@@ -283,7 +283,9 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await page.getByLabel('Capture result as').waitFor();
         await page.getByRole('button',{name:/\+ Action/}).click();
         await page.getByRole('button',{name:/Click a control: step_1/}).waitFor();
-        await page.getByLabel('Timeout (ms)').fill('5000');
+        const timeout = page.getByLabel('Timeout (ms)');
+        await timeout.fill('120000');
+        assert.equal(await timeout.evaluate((input: HTMLInputElement) => input.validity.valid), true);
         await page.locator('.settings-details summary').click();
         await page.getByRole('heading',{name:'Preconditions'}).waitFor();
         await page.getByRole('button',{name:/Add precondition/}).click();
@@ -297,7 +299,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await knowledge.getByLabel('Add record').isDisabled(),true,'knowledge edits are paused while the open flow has unsaved changes');
         await page.getByRole('link',{name:'Flow has unsaved changes'}).click();
         await page.getByRole('heading',{name:'Flows',level:1}).waitFor();
-        assert.equal(await page.getByLabel('Timeout (ms)').inputValue(),'5000','the unsaved flow survives page navigation');
+        assert.equal(await page.getByLabel('Timeout (ms)').inputValue(),'120000','the unsaved flow survives page navigation');
         await page.getByRole('button',{name:'Save draft'}).click();
         await page.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
         await page.getByRole('button',{name:/Record payment/}).click();
@@ -312,6 +314,8 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
           if (!response.ok) throw new Error(`Could not read saved workflow draft: ${response.status}`);
           return await response.json() as {files: Array<{path: string; content: string; is_draft: boolean}>};
         });
+        const savedInvoice = draft.files.find(file => file.path === 'knowledge/workflows/create-invoice.yaml');
+        assert.match(savedInvoice?.content ?? '', /timeout_ms["\s]*:\s*120000/);
         const savedPayment = draft.files.find(file => file.path === 'knowledge/workflows/record-payment.yaml');
         assert.equal(savedPayment?.is_draft, true, 'the branch edit is saved in the draft, not published');
         const savedSteps = parseWorkflowDocument(parse(savedPayment!.content)).steps;

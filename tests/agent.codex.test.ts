@@ -51,6 +51,28 @@ test('skill instructions hold phase boundaries and actual tool names', () => {
   assert.match(CODEX_SKILL, /^---\nname: umb-ui-testing\ndescription: .+\n---/);
 });
 
+test('each installed UI testing skill guides prerequisite recovery without changing QA assertions', async () => fixture(async (cwd, home) => {
+  const locations = {
+    codex: '.agents/skills',
+    copilot: '.github/skills',
+    claude: '.claude/skills',
+  } as const;
+  for (const runtime of ['codex', 'copilot', 'claude'] as const) {
+    await installAgentSkill({ runtime, scope: 'project', cwd, home });
+    const content = await readFile(path.join(cwd, locations[runtime], 'umb-ui-testing', 'SKILL.md'), 'utf8');
+    for (const required of [
+      'published flows as a guide, not a script',
+      'workflow_guidance({ goal: \'create payment\' })',
+      'invoice flow',
+      'verify the payment exists',
+      'unchanged assertion',
+      'two distinct, evidence-backed approaches',
+      'never blindly replay a save/payment',
+      'do not create it to force a pass',
+    ]) assert.ok(content.includes(required), `${runtime}: ${required}`);
+  }
+}));
+
 test('QA workflow skill defines bounded MCP flow, revision-bound approval, and same-host runner handoff',()=>{
   assert.match(QA_WORKFLOW_SKILL,/^---\nname: umb-qa-workflow\ndescription: .+\n---/);
   for(const required of [
