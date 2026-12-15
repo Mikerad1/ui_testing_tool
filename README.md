@@ -384,6 +384,8 @@ Use the Studio sidebar (or **Navigate** on smaller windows) to switch between Fl
 
 Select **Open project browser** in the Studio app bar to launch or return to your browser for the selected project. Use it for **Screen discovery** or **Recording** without starting an agent test. It stays open when you switch Studio pages; switching projects or signing out closes it. Agents using MCP keep their own browser sessions.
 
+In **Flows**, select a step and set **Timeout (ms)** to give it more time during replay. For two minutes, enter `120000`. Blank uses the 30-second default, and the maximum is `300000` (5 minutes). Steps share a five-minute flow-run budget. An MCP client may also have its own request timeout.
+
 In **Flows**, select a workflow and choose **Delete workflow**. A draft-only workflow is removed from the draft. A published workflow stays available until you confirm **Publish with deletions**. Use **Undo deletion** to restore the published copy before publishing. Remove any surviving subflow references or Coordination workflow rules before deletion.
 
 

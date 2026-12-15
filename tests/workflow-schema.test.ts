@@ -27,7 +27,6 @@ test('rejects invalid action discriminants, irrelevant fields, IDs, and missing 
     (x:any)=>x.steps[4].retries=4,
     (x:any)=>x.steps[1].retries=2,
     (x:any)=>x.on_failure.stop=false,
-    (x:any)=>x.steps[4].timeout_ms=30001,
   ]){const doc=validDoc();mutate(doc);rejects(doc);}
 });
 test('accepts only whole-field declared variable references and static environment names',()=>{
@@ -89,4 +88,15 @@ test('reconciliation validation catches unresolved workflow screen, element, and
     workflow.start_screen='login';workflow.requires.role='missing-role';await write([workflow]);await assert.rejects(()=>validateKnowledge(root));
     workflow.requires.role='member';workflow.steps[0].target.element='missing-element';await write([workflow]);await assert.rejects(()=>validateKnowledge(root));
   }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('flow action timeouts accept two minutes and remain bounded to five', () => {
+  for (const timeout_ms of [120_000, 300_000]) {
+    const doc = validDoc();
+    doc.steps[0] = {...doc.steps[0], timeout_ms};
+    assert.equal(parseWorkflowDocument(doc).steps[0]?.timeout_ms, timeout_ms);
+  }
+  const doc = validDoc();
+  doc.steps[0] = {...doc.steps[0], timeout_ms: 300_001};
+  rejects(doc);
 });

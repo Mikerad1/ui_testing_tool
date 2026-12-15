@@ -1,3 +1,4 @@
+import { MAX_WORKFLOW_ACTION_TIMEOUT_MS } from './timeouts.js';
 import { z } from 'zod';
 import { NLP_METADATA_KEY } from '../memory/learning-types.js';
 
@@ -39,7 +40,7 @@ const assertion = z.discriminatedUnion('condition', [
   z.object({...assertionBase,condition:z.literal('url_matches'),expected:boundedText.min(1)}).strict(),
   z.object({...assertionBase,condition:z.literal('count'),target,expected:z.number().int().min(0).max(10000)}).strict(),
 ]);
-const timeout=z.number().int().min(1).max(30_000).optional();
+const timeout=z.number().int().min(1).max(MAX_WORKFLOW_ACTION_TIMEOUT_MS).optional();
 const commonStep={id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,next:safeId.optional()};
 const stepSchemas=[
   z.object({...commonStep,action:z.literal('navigate'),path:z.string().min(1).max(2048).refine(x=>x.startsWith('/')&&!x.startsWith('//')&&!/^[a-z][a-z\d+.-]*:/i.test(x),'Expected a project-relative path')}).strict(),

@@ -1,3 +1,4 @@
+import { DEFAULT_WORKFLOW_ACTION_TIMEOUT_MS, MAX_WORKFLOW_ACTION_TIMEOUT_MS } from '../../src/workflow/timeouts.js';
 import { HelperStatusComponent } from './helper-status';
 import { LearningsComponent } from './learnings';
 import { DevHistoryComponent } from './dev-history';
@@ -289,7 +290,7 @@ const pageGroups = [
                   <div class="step-heading"><span class="type-pill" [class]="'type-pill ' + nodeKind(step)">{{nodeKindLabel(step)}}</span><button class="delete-step" type="button" (click)="removeStep(step.id)" aria-label="Remove this step">Remove</button></div>
                   <label>Step label<input type="text" maxlength="120" [value]="step.label ?? ''" (input)="setStepField(step.id, 'label', inputValue($event))" placeholder="Optional label"></label>
                 <label>Stable step ID<input type="text" [value]="step.id" readonly><small>References use this ID. It stays fixed.</small></label>
-                <label>Timeout (ms)<input type="number" min="1" max="30000" [value]="step.timeout_ms ?? ''" (input)="setOptionalNumberField(step.id, 'timeout_ms', inputValue($event))" placeholder="30000"><small>Leave empty to use the 30-second default.</small></label>
+                <label>Timeout (ms)<input type="number" min="1" [max]="maxActionTimeoutMs" [value]="step.timeout_ms ?? ''" (input)="setOptionalNumberField(step.id, 'timeout_ms', inputValue($event))" [placeholder]="defaultActionTimeoutMs.toString()"><small>Use milliseconds (120,000 = 2 minutes). Leave blank for the 30-second default. A flow run has a 5-minute budget.</small></label>
 
                   @if (nodeKind(step) === 'action') {
                     <label>Action<select [value]="step.action" (change)="changeAction(step.id, inputValue($event))"><option value="navigate">Navigate</option><option value="click">Click</option><option value="fill">Fill</option><option value="type">Type</option><option value="press">Press</option><option value="select">Select</option><option value="scroll">Scroll</option><option value="wait">Wait</option></select></label>
@@ -486,6 +487,8 @@ const pageGroups = [
   `,`.choice-inventory{display:grid;gap:7px;margin:10px 0;padding:8px;border:1px solid #3c5258;border-radius:5px;background:#14262e}.inventory-heading{display:flex;justify-content:space-between;gap:8px;color:#d6e0dc;font-size:9px}.inventory-heading span{color:#9aafb0}.choice-inventory>label{display:grid;gap:4px;color:#bfcccd;font-size:9px}.choice-inventory select{width:100%;min-height:28px;padding:5px 7px;border:1px solid #41565f;border-radius:4px;background:#192c36;color:#edf3f1;font-size:9px}.observed-option{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px;padding:6px;border:1px solid #30454e;border-radius:4px;background:#10212a}.observed-option.disabled-option{opacity:.65}.observed-name{display:grid;gap:2px;min-width:0}.observed-name b{overflow:hidden;color:#e0e8e4;font-size:9px;text-overflow:ellipsis}.observed-name small{color:#9bafb0;font-size:8px}.observed-option code{max-width:110px;overflow:hidden;color:#b7cfca;font:8px ui-monospace,monospace;text-overflow:ellipsis}.observed-option button{padding:4px 6px;border:1px solid #53686e;border-radius:4px;background:#20353e;color:#e8b08a;font-size:8px;cursor:pointer}.observed-option button:disabled{opacity:.45;cursor:not-allowed}.coverage-summary{margin:2px 0 0;color:#a9c6b6;font-size:8px}.coverage-warning{margin:0;padding:6px;border:1px solid #716045;border-radius:4px;color:#e6c995;font-size:8px;line-height:1.45}.checkpoint-confirm{display:flex!important;align-items:center;gap:6px;padding:5px 0;color:#c9d3ca!important;font-size:8px!important}.checkpoint-confirm input{width:13px!important;height:13px!important;min-height:0!important;padding:0;accent-color:#e8b08a}.checkpoint-confirm:has(input:disabled){opacity:.5}.suffix-help{color:#90a4a9;font-size:8px;line-height:1.45}`]
 })
 export class WorkflowStudioComponent implements OnChanges {
+  readonly defaultActionTimeoutMs = DEFAULT_WORKFLOW_ACTION_TIMEOUT_MS;
+  readonly maxActionTimeoutMs = MAX_WORKFLOW_ACTION_TIMEOUT_MS;
   @Input() projectId = '';
   @Input() projectName = 'Workspace';
   @Input() instanceMode = false;
