@@ -1,0 +1,19 @@
+[package]
+name = "umb-desktop"
+version = "4.0.0"
+edition = "2021"
+description = "UMB Desktop"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+rfd = { version = "0.17", features = ["common-controls-v6"] }
+serde_json = "1"
+url = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

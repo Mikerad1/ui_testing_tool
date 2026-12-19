@@ -25,6 +25,7 @@ import { checkForUpdate, updateBundle, updateCheckEnabled } from './updater.js';
 import { registerAgentCommands } from '../agent/cli.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { StudioDraftManager, StudioRecoveryRestartError } from '../studio/drafts.js';
+import { connectDesktopStdio } from '../desktop/bridge.js';
 
 async function recoverStudioYamlTransaction(projectRoot:string,configPath:string,knowledgeRoot:string):Promise<void>{
   const recovered=await new StudioDraftManager({projectRoot,configPath,knowledgeRoot}).recoverBeforeStartup();
@@ -181,8 +182,13 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
   }catch(error){console.error(`Serve failed: ${(error as Error).message}`);process.exitCode=1;}
   finally{process.off('SIGINT',signal);process.off('SIGTERM',signal);try{await lifecycle.shutdown();}catch(error){console.error(`Shutdown failed: ${(error as Error).message}`);process.exitCode=1;}}
  });
- cli.command('mcp').option('--stdio','Use local subprocess stdio transport').option('--config <path>','Config file','umb.config.yaml').action(async o => {
+ cli.command('mcp').option('--stdio','Use local subprocess stdio transport').option('--desktop-only','Connect only to a running desktop workspace').option('--config <path>','Config file','umb.config.yaml').action(async o => {
   if(!o.stdio){console.error('Specify --stdio for the local subprocess transport.');process.exitCode=1;return;}
+  try {
+    if (await connectDesktopStdio(o.config)) return;
+    if (o.desktopOnly) throw Error('Open the project in UMB Desktop before connecting.');
+  }
+  catch (error) { console.error(`MCP connection failed: ${(error as Error).message}`); process.exitCode=1; return; }
    const deferredKnowledge = new Set<string>();
    let store:Store|undefined,browser:BrowserController|undefined,learningWriter:ReturnType<typeof createLearningWriter>|undefined,stop:(()=>Promise<void>)|undefined;
   let lock:Awaited<ReturnType<typeof acquireProjectLock>>|undefined;

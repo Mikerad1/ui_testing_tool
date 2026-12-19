@@ -100,7 +100,7 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;quietStudio?:boolean;onSessionCountChange?:(count:number)=>void;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
@@ -219,7 +219,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const releaseSession=async(session:Session,closeTransport:boolean)=>{
     if(session.cleanup)return session.cleanup;
     if(session.closed)return;
-    session.closed=true;if(session.timer)clearTimeout(session.timer);sessions.delete(session.id);
+    session.closed=true;if(session.timer)clearTimeout(session.timer);sessions.delete(session.id);options.onSessionCountChange?.(sessions.size);
     session.cleanup=(async()=>{await session.queue;coordination.releaseSession(session.id);if(closeTransport)try{await session.transport.close();}catch{}try{await session.server.close();}finally{if(session.ownsBrowser&&session.sessionBrowser){await session.sessionBrowser.close().catch(()=>{});session.sessionBrowser=undefined;activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}}})();
     return session.cleanup;
   };
@@ -646,10 +646,10 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     for(const kind of ['screen','workflow']){const template=new ResourceTemplate(`umb://memory/${kind}/{id}`,{list:undefined});mcp.registerResource(`memory-${kind}`,template,{mimeType:'application/json'},(uri,vars)=>{const record=store.getByTypeKey(kind,String(vars.id)),trusted=record?store.getTrustedNode((record as any).id,{trustYamlSeeds:config.memory.trust_yaml_seeds}):null;if(!trusted)throw Error('Unknown trusted memory resource');return jsonResource(uri.href,trusted);});}
     session.transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
-      onsessioninitialized: id => { session.id = id; sessions.set(id, session); armIdle(session); },
+      onsessioninitialized: id => { session.id = id; sessions.set(id, session); options.onSessionCountChange?.(sessions.size); armIdle(session); },
       onsessionclosed: async id => {
         session.id=id;
-        if(session.cleanup){session.closed=true;sessions.delete(id);await mcp.close();return;}
+        if(session.cleanup){session.closed=true;sessions.delete(id);options.onSessionCountChange?.(sessions.size);await mcp.close();return;}
         await releaseSession(session,false);
       }
     });
@@ -834,6 +834,17 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!requireSameOriginWrite())return;
             let body:any;try{body=await readJsonBody(req);}catch{studioJson(res,400,{error:'invalid_request'});return;}
             if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.operator_code!=='string'||!sameSecret(body.operator_code,studioOperatorCode!)){studioJson(res,401,{error:'unauthorized'});return;}
+            // Only the desktop shell renews its session this way. Keep the selected
+            // project and recording state while rotating the expiration time.
+            const existingId=options.quietStudio?studioCookie(req):undefined;
+            const existing=existingId?studioSessions.get(existingId):undefined;
+            if(existingId&&existing&&existing.expiresAt>=Date.now()){
+              if(existing.timer)clearTimeout(existing.timer);
+              existing.expiresAt=Date.now()+STUDIO_SESSION_TTL_MS;
+              existing.timer=setTimeout(()=>expireStudioAuth(existingId,existing,'Studio session expired. Recording stopped; review captured steps if you sign in again.'),STUDIO_SESSION_TTL_MS);existing.timer.unref();
+              res.setHeader('Set-Cookie',`${STUDIO_SESSION_COOKIE}=${existingId}; HttpOnly; SameSite=Strict; Path=/studio; Max-Age=${Math.floor(STUDIO_SESSION_TTL_MS/1000)}`);
+              studioJson(res,200,state(existing));return;
+            }
             const id=randomBytes(32).toString('base64url'),session:StudioAuthSession={expiresAt:Date.now()+STUDIO_SESSION_TTL_MS,projectRevision:0};
             if(!multiProject)session.selectedProjectId=projects[0]!.config.project.id;
             studioSessions.set(id,session);session.timer=setTimeout(()=>expireStudioAuth(id,session,'Studio session expired. Recording stopped; review captured steps if you sign in again.'),STUDIO_SESSION_TTL_MS);session.timer.unref();
@@ -1516,11 +1527,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     }
   });
   await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(config.server.port, config.server.host, resolve); });
-  if(studioOperatorCode){
+  if(studioOperatorCode&&!options.quietStudio){
     const displayHost=config.server.host==='::1'?'[::1]':config.server.host;
     console.error(`UMB Studio available at http://${displayHost}:${config.server.port}/studio/`);
     console.error(`UMB Studio operator code (shown once; enter in Studio, never share): ${studioOperatorCode}`);
-  }else if(!options.stdio){
+  }else if(!options.stdio&&!studioOperatorCode){
     console.error('UMB Studio is not built; run "npm --prefix studio ci" and "npm run studio:build" to enable the local UI.');
   }
   const knowledgeWatchers:KnowledgeWatchHandle[]=[];

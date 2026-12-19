@@ -6,6 +6,8 @@ UMB is a local TypeScript CLI and MCP server for testing a web application throu
 
 ## Prerequisites and install
 
+For a graphical Windows or Linux installation, see [UMB Desktop](docs/desktop.md). The desktop app opens the existing Studio and hosts the same local MCP service.
+
 - A web application and a compatible MCP client.
 - For a release bundle: Windows x64 or Linux x64; download and extract [`umb-windows-x64.zip` or `umb-linux-x64.tar.gz`](https://github.com/Mikerad1/ui_testing_tool/releases/latest). Bundles include Node.js and production dependencies, not Playwright browser binaries.
 - For source: Node.js 20+ and a checkout; use the commands below. The source-install path also uses the repository's pinned Playwright package.

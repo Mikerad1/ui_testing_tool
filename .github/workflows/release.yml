@@ -28,6 +28,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.16'
+      - uses: dtolnay/rust-toolchain@stable
       - name: Verify release tag
         if: github.event_name == 'push'
         shell: bash
@@ -80,6 +81,17 @@ jobs:
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Node runtime hash verification failed' }
           Expand-Archive -LiteralPath $archive -DestinationPath $runtimeRoot
           "NODE_RUNTIME_DIR=$(Join-Path $runtimeRoot "node-$version-win-x64")" >> $env:GITHUB_ENV
+      - name: Package Windows desktop installer
+        shell: pwsh
+        run: |
+          npm run desktop:package -- --platform windows --node-runtime "$env:NODE_RUNTIME_DIR" --memory-sidecar "$env:RUNNER_TEMP\memory-sidecar" --output "$env:RUNNER_TEMP\desktop-windows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-desktop-windows-x64
+          path: |
+            ${{ runner.temp }}/desktop-windows/umb-desktop-windows-x64.exe
+            ${{ runner.temp }}/desktop-windows/umb-desktop-windows-x64.exe.sha256
+          if-no-files-found: error
       - name: Package, compress, extract, relocate, corrupt-model test copy, and firewall-test
         shell: pwsh
         run: |
@@ -142,6 +154,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.16'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2 file
       - name: Verify release tag
         if: github.event_name == 'push'
         run: |
@@ -188,6 +205,16 @@ jobs:
           echo "$EXPECTED_SHA  $RUNNER_TEMP/$NODE_ARCHIVE" | sha256sum --check
           tar -xJf "$RUNNER_TEMP/$NODE_ARCHIVE" -C "$RUNNER_TEMP/node-runtime"
           echo "NODE_RUNTIME_DIR=$RUNNER_TEMP/node-runtime/node-${NODE_VERSION}-linux-x64" >> "$GITHUB_ENV"
+      - name: Package Linux desktop AppImage
+        run: |
+          npm run desktop:package -- --platform linux --node-runtime "$NODE_RUNTIME_DIR" --memory-sidecar "$RUNNER_TEMP/memory-sidecar" --output "$RUNNER_TEMP/desktop-linux"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-desktop-linux-x64
+          path: |
+            ${{ runner.temp }}/desktop-linux/umb-desktop-linux-x64.AppImage
+            ${{ runner.temp }}/desktop-linux/umb-desktop-linux-x64.AppImage.sha256
+          if-no-files-found: error
       - name: Package, compress, extract, relocate, corrupt-model test copy, and network-namespace-test
         run: |
           chmod +x scripts/offline-archive-smoke-linux.sh

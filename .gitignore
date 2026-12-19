@@ -11,3 +11,5 @@ coverage/
 .workflow-origin-export-*/
 __pycache__/
 *.py[cod]
+src-tauri/target/
+src-tauri/gen/
