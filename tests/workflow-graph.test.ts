@@ -153,6 +153,20 @@ test('an expected missing-invoice negative check is an assertion, never a recove
   assert.equal((result.step_attempts as any[]).find(item => item.stepId === 'assert-no-invoice')?.assertionPassed, true);
 });
 
+test('strict locator failures name the workflow step and matching reason', async () => {
+  const workflow = parseWorkflowDocument({
+    schema_version: 1, kind: 'workflow', id: 'strict-locator-errors', name: 'Strict locator errors',
+    steps: [{ id: 'submit-invoice', action: 'click', target: { by: 'role', role: 'button', name: 'Submit' } }],
+  });
+  for (const message of ['Target is missing (matches: 0)', 'Target is ambiguous (matches: 2)']) {
+    const setup = fakeRunner(new Map([[workflow.id, workflow]]));
+    (setup.browser as any).act = async () => { throw new Error(message); };
+    const result = await runWorkflow({ store: setup.store, browser: setup.browser, session: { id: 'strict-locator', closed: false }, workflowId: workflow.id, expectedRevision: 5, authorize: async () => undefined });
+    assert.equal(result.status, 'failed');
+    assert.equal(result.errorCode, 'target_invalid');
+    assert.equal(result.error_message, `Step submit-invoice failed: ${message}`);
+  }
+});
 test('repeated subflow calls have distinct bounded report IDs while legacy root IDs stay stable', async () => {
   const workflows = await parsedFixtures();
   const parent = parseWorkflowDocument({
