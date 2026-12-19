@@ -80,27 +80,28 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
       const rail=page.locator('umb-flow-groups-rail');
       const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
       if(screenshots)await mkdir(screenshots,{recursive:true});
-      const assertStudioColor=async (locator: import('playwright').Locator, property: 'color' | 'backgroundColor', token: string)=>{
-        const [actual,expected]=await locator.evaluate(async (element,{property,token})=>{
+      const assertStudioColor=async (selector: string, property: 'color' | 'backgroundColor', token: string)=>{
+        const expected=await page.evaluate(token=>{
           const probe=document.createElement('span');
           probe.style.color='var('+token+')';document.body.append(probe);
-          const expected=getComputedStyle(probe).color;probe.remove();
-          const deadline=performance.now()+5000;
-          let actual=getComputedStyle(element)[property];
-          while(actual!==expected && performance.now()<deadline){
-            await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
-            actual=getComputedStyle(element)[property];
-          }
-          return [actual,expected];
-        },{property,token});
-        assert.equal(actual,expected,property+' should use '+token);
+          const color=getComputedStyle(probe).color;probe.remove();return color;
+        },token);
+        try {
+          await page.waitForFunction(({selector,property,expected})=>{
+            const element=document.querySelector(selector);
+            return !!element && getComputedStyle(element)[property]===expected;
+          },{selector,property,expected},{polling:50,timeout:10000});
+        } catch (error) {
+          const actual=await page.locator(selector).evaluate(element=>getComputedStyle(element)[property]).catch(()=>'<missing>');
+          assert.fail(property+' of '+selector+' should use '+token+' ('+expected+'), got '+actual);
+        }
       };
       await page.setViewportSize({width:1440,height:900});
-      await assertStudioColor(rail.locator('.flow-link.active'),'backgroundColor','--studio-course-pale');
-      await assertStudioColor(rail.locator('.flow-link.active .flow-icon'),'backgroundColor','--studio-course');
+      await assertStudioColor('umb-flow-groups-rail .flow-link.active','backgroundColor','--studio-course-pale');
+      await assertStudioColor('umb-flow-groups-rail .flow-link.active .flow-icon','backgroundColor','--studio-course');
       await rail.getByRole('button',{name:'Create group'}).click();
-      await assertStudioColor(rail.locator('form'),'backgroundColor','--studio-canvas');
-      await assertStudioColor(rail.getByLabel('Group name'),'color','--studio-ink');
+      await assertStudioColor('umb-flow-groups-rail .group-form','backgroundColor','--studio-canvas');
+      await assertStudioColor('umb-flow-groups-rail .group-form input','color','--studio-ink');
       if(screenshots)await page.screenshot({path:path.join(screenshots,'flow-group-form.png')});
       await page.setViewportSize({width:390,height:844});
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'The group form fits a narrow screen');
@@ -109,7 +110,7 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
       await rail.getByLabel('Group name').fill('Payment flows');
       await rail.locator('form').getByRole('button',{name:'Save',exact:true}).click();
       await rail.getByLabel('Actions for Payment flows').click();
-      await assertStudioColor(rail.locator('.action-menu'),'backgroundColor','--studio-surface');
+      await assertStudioColor('umb-flow-groups-rail .action-menu','backgroundColor','--studio-surface');
       if(screenshots)await page.screenshot({path:path.join(screenshots,'flow-group-actions.png')});
       await rail.getByRole('button',{name:'Add subgroup'}).focus();
       await page.keyboard.press('Escape');
