@@ -149,7 +149,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         const nav=page.getByRole('navigation',{name:'Studio pages'});
         assert.equal(await page.locator('.desktop-nav').isVisible(),true,'desktop uses the Studio sidebar');
         for(const group of ['Build','Knowledge','Operate']) await nav.getByText(group,{exact:true}).waitFor();
-        await page.getByRole('button',{name:/Create invoice/}).click();
+        await page.getByRole('button',{name:'Create invoice create-invoice',exact:true}).click();
         const steps=page.getByRole('navigation',{name:'Accessible step list'});
         const chooseStep=steps.getByRole('button',{name:/capture-invoice-number/});
         await chooseStep.press('Enter');
@@ -164,10 +164,10 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         if(screenshots){
           await mkdir(screenshots,{recursive:true});
           await page.setViewportSize({width:1760,height:1120});
-          await page.getByRole('button',{name:/Record payment/}).click();
+          await page.getByRole('button',{name:'Record payment record-payment',exact:true}).click();
           await page.locator('.node-card[aria-label*="invoice-choice"]').click();
           await page.screenshot({path:path.join(screenshots,'workflow-desktop.png'),fullPage:true});
-          await page.getByRole('button',{name:/Create invoice/}).click();
+          await page.getByRole('button',{name:'Create invoice create-invoice',exact:true}).click();
         }
         await page.setViewportSize({width:900,height:950});
         assert.equal(await steps.isVisible(),true);
@@ -278,7 +278,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         catch { throw new Error(`Runtime config apply did not complete: ${await page.locator('.runtime-panel').innerText()}`); }
         assert.equal(await consoleErrors.isChecked(),false,'the Angular workbench displays the newly effective value after a reviewed no-restart apply');
         await nav.getByRole('link',{name:'Flows',exact:true}).click();
-        await page.getByRole('button',{name:/Create invoice/}).click();
+        await page.getByRole('button',{name:'Create invoice create-invoice',exact:true}).click();
         await page.locator('.node-card[aria-label*="capture-invoice-number"]').click();
         await page.getByLabel('Capture result as').waitFor();
         await page.getByRole('button',{name:/\+ Action/}).click();
@@ -302,7 +302,7 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         assert.equal(await page.getByLabel('Timeout (ms)').inputValue(),'120000','the unsaved flow survives page navigation');
         await page.getByRole('button',{name:'Save draft'}).click();
         await page.getByText('Draft saved and validated. It is not active until you publish it.').waitFor();
-        await page.getByRole('button',{name:/Record payment/}).click();
+        await page.getByRole('button',{name:'Record payment record-payment',exact:true}).click();
         await page.locator('.node-card[aria-label*="invoice-choice"]').click();
         await page.getByRole('button',{name:/\+ Action/}).click();
         await page.getByRole('button',{name:/Click a control: step_1/}).waitFor();
