@@ -76,4 +76,12 @@ export const KNOWLEDGE_FIXED_OR_GENERATED = [
   'screen.schema_version', 'screen.kind',
   'navigation_rules.schema_version', 'navigation_rules.kind',
   'workflow.schema_version', 'workflow.kind', 'workflow.id', 'workflow.on_failure.stop',
+  // Locator alternatives are generated from the exact recorded control; Studio previews or selects them instead of editing this metadata by hand.
+  'workflow.steps[].locator_candidates[].description',
+  'workflow.steps[].locator_candidates[].target.by', 'workflow.steps[].locator_candidates[].target.value',
+  'workflow.steps[].locator_candidates[].target.role', 'workflow.steps[].locator_candidates[].target.name',
+  'workflow.steps[].locator_candidates[].target.scope[].by', 'workflow.steps[].locator_candidates[].target.scope[].value',
+  'workflow.steps[].locator_candidates[].target.scope[].role', 'workflow.steps[].locator_candidates[].target.scope[].name',
+  'workflow.steps[].locator_candidates[].target.frame.route', 'workflow.steps[].locator_candidates[].target.frame.name',
+  'workflow.steps[].locator_candidates[].verified',
 ] as const;

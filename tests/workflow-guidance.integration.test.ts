@@ -123,10 +123,18 @@ test('workflow guidance is read-only, drafts stay private, and an MCP refresh ap
     assert.equal(saved.validation.valid, true);
 
     await browser.start(); await browser.navigate('/', 'load', 10000);
+    const signalConfirmationWait = (condition: string, target: any) => {
+      if (condition === 'visible' && target?.by === 'test_id' && target?.value === 'confirmation') waitSignals.shift()?.();
+    };
     const originalWaitFor = browser.waitFor.bind(browser);
     (browser as any).waitFor = async (condition: string, target: any, timeoutMs: number) => {
-      if (condition === 'visible' && target?.by === 'test_id' && target?.value === 'confirmation') waitSignals.shift()?.();
+      signalConfirmationWait(condition, target);
       return originalWaitFor(condition as any, target, timeoutMs);
+    };
+    const originalWaitForWorkflow = browser.waitForWorkflow.bind(browser);
+    (browser as any).waitForWorkflow = async (condition: string, target: any, timeoutMs: number) => {
+      signalConfirmationWait(condition, target);
+      return originalWaitForWorkflow(condition as any, target, timeoutMs);
     };
     stop = await serve(config, store, browser, { knowledgeRoot: knowledge, projectRoot: root, configPath, idleTimeoutMs: 30000, studioRoot: path.resolve('dist/studio/browser'), studioOperatorCode });
     const base = `http://127.0.0.1:${mcpPort}/mcp`;
