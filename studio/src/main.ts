@@ -27,8 +27,8 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
         <section class="project-selector" aria-labelledby="desktop-connection-title">
           <h1 id="desktop-connection-title">Connect to the local service</h1>
           <p>{{ error() || 'Opening Studio…' }}</p>
-          <button uiButton type="button" (click)="refresh()">Retry connection</button>
-          <button uiButton type="button" (click)="desktopHome()">Workspace launcher</button>
+          <button uiButton type="button" (click)="refresh()" [disabled]="busy()">Retry connection</button>
+          <button uiButton type="button" (click)="desktopHome()" [disabled]="busy()">Workspace launcher</button>
         </section>
       } @else if (!authenticated()) {
         <section class="sign-in-hero" aria-label="UMB QA Studio">
@@ -167,14 +167,20 @@ class StudioApp {
     catch (error) { this.updateError.set(typeof error === 'string' ? error : 'Could not install the update.'); }
     finally { this.installingUpdate.set(false); }
   }
-  async desktopHome(): Promise<void> { await window.umbDesktop?.home(); }
+  async desktopHome(): Promise<void> {
+    try { await window.umbDesktop?.home(); }
+    catch { this.error.set('Could not return to the launcher. Close and reopen UMB Desktop.'); }
+  }
   inputValue(event: Event): string { return (event.target as HTMLInputElement).value; }
   async refresh(): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true); this.error.set('');
     try {
       const getSession = () => fetch('/studio/api/session', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
       let response = await getSession();
       if (response.status === 401 && window.umbDesktop) {
-        await window.umbDesktop.ensureSession();
+        try { await window.umbDesktop.ensureSession(); }
+        catch { this.error.set('Desktop could not open the Studio session. Reopen the workspace from the launcher.'); return; }
         response = await getSession();
       }
       if (!response.ok) { this.error.set('Could not connect to the local service.'); return; }
@@ -182,7 +188,8 @@ class StudioApp {
       this.session.set(state);
       this.authenticated.set(state.authenticated);
       this.selectedProject.set(state.projects.find(project => project.project_id === state.selected_project_id) ?? null);
-    } catch { this.error.set('Could not reach the local UMB server. Check that it is still running.'); }
+    } catch { this.error.set(window.umbDesktop ? 'Could not reach the local service. Close and reopen UMB Desktop.' : 'Could not reach the local UMB server. Check that it is still running.'); }
+    finally { this.busy.set(false); }
   }
   async signIn(event: Event): Promise<void> {
     event.preventDefault();

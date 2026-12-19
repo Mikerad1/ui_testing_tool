@@ -1,9 +1,6 @@
 {
-  "identifier": "desktop",
-  "description": "UMB launcher and the local Studio window",
-  "windows": ["main", "studio"],
-  "remote": {
-    "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*", "http://[\\:\\:1]:*/*"]
-  },
-  "permissions": ["core:default"]
+  "identifier": "desktop-launcher",
+  "description": "Native commands for the bundled workspace launcher",
+  "windows": ["main"],
+  "permissions": ["allow-desktop-call"]
 }

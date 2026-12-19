@@ -1,0 +1,10 @@
+{
+  "identifier": "desktop-studio",
+  "description": "Native commands for the local Studio window",
+  "windows": ["studio"],
+  "local": false,
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*", "http://[\\:\\:1]:*/*"]
+  },
+  "permissions": ["allow-desktop-call"]
+}
