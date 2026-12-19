@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UMB Desktop</title>
+  <link rel="stylesheet" href="launcher.css">
+</head>
+<body>
+  <main>
+    <header><span class="mark">U</span><div><small>UI Memory Browser</small><h1>UMB Desktop</h1></div></header>
+    <p>Open a project or create a workspace to start Studio and the local MCP service.</p>
+    <section><h2>Open a workspace</h2>
+      <div class="actions"><button id="open">Open project</button><button id="instance">Open shared instance</button></div>
+      <div id="recent"></div>
+    </section>
+    <section><h2>Create a project</h2>
+      <form id="create">
+        <label>Project ID <input name="project" required pattern="[A-Za-z0-9_-]+" placeholder="my-web-app"></label>
+        <label>Application URL <input name="url" type="url" required placeholder="http://127.0.0.1:3000"></label>
+        <label class="check"><input name="starter" type="checkbox"> Include starter knowledge</label>
+        <button type="submit">Choose folder and create</button>
+      </form>
+    </section>
+    <section><h2>Diagnose a project</h2>
+      <label>Operation
+        <select id="diagnostic">
+          <option value="doctor">Project diagnostics</option>
+          <option value="memory-doctor">Memory diagnostics</option>
+          <option value="knowledge-validate">Validate knowledge</option>
+        </select>
+      </label>
+      <button id="diagnose">Choose project and run</button>
+    </section>
+    <section id="status" hidden><h2>Activity</h2><pre id="message" role="status"></pre><button id="deps" hidden>Install Linux browser dependencies</button></section>
+    <section><h2>Updates</h2><p id="update-status">Checking for releases…</p><button id="update" hidden>Install update</button></section>
+  </main>
+  <script src="launcher.js"></script>
+</body>
+</html>

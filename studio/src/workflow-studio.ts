@@ -1,5 +1,6 @@
 import { DEFAULT_WORKFLOW_ACTION_TIMEOUT_MS, MAX_WORKFLOW_ACTION_TIMEOUT_MS } from '../../src/workflow/timeouts.js';
 import { HelperStatusComponent } from './helper-status';
+import { DesktopToolsComponent, desktopAvailable } from './desktop-tools';
 import { LearningsComponent } from './learnings';
 import { DevHistoryComponent } from './dev-history';
 import { QaHistoryComponent } from './qa-history';
@@ -38,19 +39,20 @@ const pages = [
   { id: 'qa', label: 'QA policy', description: 'Configure providers, test environments and data policy' },
   { id: 'coordination', label: 'Coordination', description: 'Manage resource sharing and lease rules' },
   { id: 'instance', label: 'Shared instance', description: 'Manage the shared listener and project access' },
+  { id: 'tools', label: 'Desktop tools', description: 'Manage CLI operations and local connections' },
 ] as const;
 type StudioPage = (typeof pages)[number]['id'];
 const pageGroups = [
   { label: 'Build', pages: ['flows', 'recording', 'sharing'] },
   { label: 'Knowledge', pages: ['discovery', 'knowledge', 'learnings'] },
-  { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-history', 'dev-history', 'coordination', 'instance'] },
+  { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-history', 'dev-history', 'coordination', 'instance', 'tools'] },
 ] as const;
 
 
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, DesktopToolsComponent, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './workflow-orienteering.css',
   template: `
@@ -445,6 +447,11 @@ const pageGroups = [
         <umb-instance-configuration [active]="page() === 'instance'" [disabled]="dirty()"></umb-instance-configuration>
       </section>
       }
+      @if (page() === 'tools' && desktopAvailable()) {
+        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
+          <umb-desktop-tools [projectId]="projectId"></umb-desktop-tools>
+        </section>
+      }
     </section>
   `,
   styles: [`
@@ -540,6 +547,7 @@ export class WorkflowStudioComponent implements OnChanges {
   }
   navIcon(page: StudioPage): string {
     return {
+      tools: 'M4 5h12v10H4z M7 8l2 2-2 2m4 0h3',
       flows: 'M4 6h4v4H4z M12 12h4v4h-4z M8 8h6v4',
       recording: 'M7 3h6l4 4v6l-4 4H7l-4-4V7z M8 8h4v4H8z',
       sharing: 'M3 7h13m-3-3 3 3-3 3M17 13H4m3-3-3 3 3 3',
@@ -555,7 +563,8 @@ export class WorkflowStudioComponent implements OnChanges {
       instance: 'M4 4h12v5H4z M4 11h12v5H4z M7 6.5h1m-1 7h1',
     }[page];
   }
-  visiblePages() { return pages.filter(item => item.id !== 'instance' || this.instanceMode); }
+  readonly desktopAvailable = desktopAvailable;
+  visiblePages() { return pages.filter(item => (item.id !== 'instance' || this.instanceMode) && (item.id !== 'tools' || desktopAvailable())); }
   pageDetails() { return pages.find(item => item.id === this.page()) ?? pages[0]; }
   async openProjectBrowser(): Promise<void> {
     if (!this.projectId || this.browserOpening()) return;
@@ -621,6 +630,7 @@ export class WorkflowStudioComponent implements OnChanges {
   }
   chooseProject(): void {
     if (this.dirty() && !confirm('Leave this project and discard unsaved flow changes?')) return;
+    if (desktopAvailable() && !this.instanceMode) { void window.umbDesktop?.home(); return; }
     this.switchProject.emit();
   }
   async load(): Promise<void> {

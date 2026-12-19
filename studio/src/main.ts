@@ -1,7 +1,9 @@
 import { Component, ChangeDetectionStrategy, computed, signal } from '@angular/core';
+import './tauri-desktop';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Button } from '@ui-sdk/angular/button';
 import { WorkflowStudioComponent } from './workflow-studio';
+import { desktopAvailable } from './desktop-tools';
 
 type Project = { project_id: string; name: string };
 type StudioSession = { authenticated: boolean; selected_project_id: string | null; instance_mode: boolean; projects: Project[] };
@@ -14,7 +16,21 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
   styleUrls: ['./studio-sign-in.css', './studio-project-selector.css'],
   template: `
     <main class="shell" [class.workspace-shell]="!!session()?.selected_project_id" [class.sign-in-shell]="!authenticated()" [class.project-selector-shell]="authenticated() && !session()?.selected_project_id">
-      @if (!authenticated()) {
+      @if (desktopRelease(); as version) {
+        <aside class="desktop-update" role="status">
+          UMB {{ version }} is available.
+          <button uiButton type="button" (click)="installDesktopUpdate()" [disabled]="installingUpdate()">{{ installingUpdate() ? 'Installing…' : 'Install update' }}</button>
+          @if (updateError()) { <span>{{ updateError() }}</span> }
+        </aside>
+      }
+      @if (!authenticated() && desktopAvailable()) {
+        <section class="project-selector" aria-labelledby="desktop-connection-title">
+          <h1 id="desktop-connection-title">Connect to the local service</h1>
+          <p>{{ error() || 'Opening Studio…' }}</p>
+          <button uiButton type="button" (click)="refresh()">Retry connection</button>
+          <button uiButton type="button" (click)="desktopHome()">Workspace launcher</button>
+        </section>
+      } @else if (!authenticated()) {
         <section class="sign-in-hero" aria-label="UMB QA Studio">
           <a class="sign-in-brand" href="/studio/" aria-label="UMB Studio home"><span aria-hidden="true">U</span><b>UMB <small>QA STUDIO</small></b></a>
           <div class="sign-in-story">
@@ -60,7 +76,10 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
       } @else if (!session()?.selected_project_id) {
         <header class="selector-topbar">
           <div class="selector-identity"><span class="selector-mark" aria-hidden="true">U</span><b>UMB <small>QA STUDIO</small></b><span class="selector-breadcrumb">Projects</span></div>
-          <div class="selector-session"><span class="selector-local">Local session</span><button uiButton type="button" (click)="endSession()" [disabled]="busy()">{{endingSession() ? 'Ending…' : 'End session'}}</button></div>
+          <div class="selector-session"><span class="selector-local">Local session</span>
+            @if (desktopAvailable()) { <button uiButton type="button" (click)="desktopHome()" [disabled]="busy()">Workspace launcher</button> }
+            @else { <button uiButton type="button" (click)="endSession()" [disabled]="busy()">{{endingSession() ? 'Ending…' : 'End session'}}</button> }
+          </div>
         </header>
         <section class="project-selector" aria-labelledby="project-title" [attr.aria-busy]="busy()">
           <div class="selector-heading"><h1 id="project-title">Choose a project</h1><p>Workflows, screen knowledge, and QA history stay with the selected project.</p></div>
@@ -110,9 +129,14 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
     * { box-sizing: border-box; }
     .shell.workspace-shell { min-height: 100vh; background: var(--studio-paper); }
     .editor-workspace { width: 100%; padding: 0; }
+    .desktop-update { display:flex; align-items:center; gap:12px; padding:8px 16px; background:#392653; color:#fff; }
   `]
 })
 class StudioApp {
+  readonly desktopAvailable = desktopAvailable;
+  readonly desktopRelease = signal('');
+  readonly updateError = signal('');
+  readonly installingUpdate = signal(false);
   readonly code = signal('');
   readonly busy = signal(false);
   readonly error = signal('');
@@ -132,12 +156,28 @@ class StudioApp {
     const projects = this.filteredProjects();
     return projects.find(project => project.project_id === this.previewProjectId()) ?? projects[0];
   });
-  constructor() { void this.refresh(); }
+  constructor() {
+    void this.refresh();
+    if (window.umbDesktop) void window.umbDesktop.update().then(info => this.desktopRelease.set(info.version ?? '')).catch(() => {});
+  }
+  async installDesktopUpdate(): Promise<void> {
+    if (this.installingUpdate()) return;
+    this.installingUpdate.set(true); this.updateError.set('');
+    try { await window.umbDesktop?.installUpdate(); }
+    catch (error) { this.updateError.set(typeof error === 'string' ? error : 'Could not install the update.'); }
+    finally { this.installingUpdate.set(false); }
+  }
+  async desktopHome(): Promise<void> { await window.umbDesktop?.home(); }
   inputValue(event: Event): string { return (event.target as HTMLInputElement).value; }
   async refresh(): Promise<void> {
     try {
-      const response = await fetch('/studio/api/session', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-      if (!response.ok) return;
+      const getSession = () => fetch('/studio/api/session', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      let response = await getSession();
+      if (response.status === 401 && window.umbDesktop) {
+        await window.umbDesktop.ensureSession();
+        response = await getSession();
+      }
+      if (!response.ok) { this.error.set('Could not connect to the local service.'); return; }
       const state = await response.json() as StudioSession;
       this.session.set(state);
       this.authenticated.set(state.authenticated);

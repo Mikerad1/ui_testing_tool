@@ -1,0 +1,24 @@
+:root { color-scheme: light; font: 15px/1.5 system-ui, sans-serif; color: #241b32; background: #f6f3fa; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 800px; margin: 0 auto; padding: 44px 32px 64px; }
+header, .actions { display: flex; align-items: center; gap: 12px; }
+header { gap: 16px; }
+.mark { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 14px; background: #63379b; color: white; font-size: 30px; font-weight: 700; }
+h1, h2, p { margin: 0 0 12px; }
+h1 { font-size: 30px; line-height: 1.1; margin: 0; }
+h2 { font-size: 20px; }
+small { color: #675875; }
+main > p { margin: 20px 0; }
+section { padding: 22px; margin: 14px 0; background: white; border: 1px solid #ded5e9; border-radius: 14px; }
+button { cursor: pointer; border: 1px solid #674193; background: #674193; color: white; padding: 9px 15px; border-radius: 8px; font: inherit; }
+button:disabled { opacity: .55; cursor: wait; }
+button:focus-visible, input:focus-visible { outline: 3px solid #a984dd; outline-offset: 2px; }
+form, label { display: grid; gap: 5px; }
+form { gap: 12px; }
+form button { justify-self: start; }
+input, select { font: inherit; border: 1px solid #bfb1ce; border-radius: 7px; padding: 8px 10px; }
+.check { display: flex; align-items: center; }
+#recent { display: grid; gap: 8px; margin-top: 12px; }
+#recent button { text-align: left; background: white; color: #432866; overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 190px; overflow: auto; }
