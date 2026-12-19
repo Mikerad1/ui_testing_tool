@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Input, OnChanges, Output } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener, inject, Input, OnChanges, OnDestroy, OnInit, Output, ViewChild } from '@angular/core';
 import { parse, stringify } from 'yaml';
 import { FLOW_GROUPS_PATH, addFlowGroup, assignFlowGroup, emptyFlowGroups, groupTree, removeFlowGroup, updateFlowGroup, validateFlowGroups, type FlowGroup, type FlowGroups } from '../../src/knowledge/flow-groups.js';
 import type { WorkflowFile } from './flow-model';
@@ -15,98 +15,10 @@ type Edit = { kind: 'create' | 'rename' | 'moveGroup' | 'moveFlow' | 'delete'; i
 @Component({
   selector: 'umb-flow-groups-rail',
   standalone: true,
-  template: `
-    <div class="rail-heading">
-      <span>PROJECT FLOWS</span>
-      <div class="rail-actions">
-        <button type="button" (click)="start('create')" [disabled]="editingDisabled" aria-label="Create group" title="Create group">+ Group</button>
-        <button type="button" (click)="newFlow.emit()" [disabled]="busy" aria-label="Create a flow" title="Create flow">+</button>
-      </div>
-    </div>
-    @if (edit; as form) {
-      <form class="group-form" (submit)="submit($event)">
-        <strong>{{ formTitle(form.kind) }}</strong>
-        @if (form.kind === 'create' || form.kind === 'rename') {
-          <label>Group name <input required maxlength="120" [value]="form.name" (input)="form.name = value($event)" /></label>
-        }
-        @if (form.kind === 'moveGroup' || form.kind === 'moveFlow') {
-          <label>Destination
-            <select [value]="form.parent" (change)="form.parent = value($event)">
-              <option value="">{{ form.kind === 'moveFlow' ? 'Ungrouped' : 'Top level' }}</option>
-              @for (option of destinations(form); track option.id) { <option [value]="option.id">{{ option.label }}</option> }
-            </select>
-          </label>
-        }
-        @if (form.kind === 'delete') {
-          <p>Direct flows and subgroups move to the parent. Conflicting subgroup names receive a number.</p>
-        }
-        @if (error) { <p role="alert">{{ error }}</p> }
-        <div class="form-actions">
-          <button type="submit" [disabled]="editingDisabled">{{ form.kind === 'delete' ? 'Delete group' : 'Save' }}</button>
-          <button type="button" (click)="edit = null; error = ''">Cancel</button>
-        </div>
-      </form>
-    }
-    <div class="group-list">
-      @for (row of rows; track row.key) {
-        <div class="tree-row" [style.padding-left.px]="Math.min(row.depth, 16) * 12">
-          @if (row.kind === 'group' && row.group; as group) {
-            <button type="button" class="group-toggle" (click)="toggle(group.id)" [attr.aria-expanded]="!collapsed.has(group.id)">
-              <span aria-hidden="true">{{ collapsed.has(group.id) ? '▸' : '▾' }}</span><strong>{{ group.name }}</strong>
-            </button>
-            <details class="actions" #menu>
-              <summary [attr.aria-label]="'Actions for ' + group.name">⋯</summary>
-              <div class="action-menu">
-                <button type="button" (click)="start('create', group.id); menu.open = false" [disabled]="editingDisabled">Add subgroup</button>
-                <button type="button" (click)="start('rename', group.id); menu.open = false" [disabled]="editingDisabled">Rename</button>
-                <button type="button" (click)="start('moveGroup', group.id); menu.open = false" [disabled]="editingDisabled">Move</button>
-                <button type="button" (click)="exportGroup.emit(group.id); menu.open = false" [disabled]="editingDisabled">Export group</button>
-                <button type="button" (click)="start('delete', group.id); menu.open = false" [disabled]="editingDisabled">Delete group</button>
-              </div>
-            </details>
-          } @else if (row.kind === 'ungrouped') {
-            <button type="button" class="group-toggle" (click)="toggle('')"
-              [attr.aria-expanded]="!collapsed.has('')"><span aria-hidden="true">{{ collapsed.has('') ? '▸' : '▾' }}</span><strong>Ungrouped</strong></button>
-          } @else if (row.flow; as flow) {
-            <button type="button" class="flow-link" [class.active]="flow.path === selectedPath" (click)="selectFlow.emit(flow.path)"
-              [disabled]="busy" [attr.aria-current]="flow.path === selectedPath ? 'page' : null">
-              <span class="flow-icon" aria-hidden="true">{{ flow.doc.name.slice(0, 1).toUpperCase() }}</span>
-              <span class="flow-copy"><b>{{ flow.doc.name }}</b><small>{{ flow.doc.id }}</small></span>
-              @if (flow.isDraft) { <span class="flow-version">Draft</span> }
-            </button>
-            <button type="button" class="move-flow" (click)="start('moveFlow', flow.doc.id)" [disabled]="editingDisabled"
-              [attr.aria-label]="'Move ' + flow.doc.name + ' (' + flow.doc.id + ')'">↗</button>
-          }
-        </div>
-      } @empty { <p class="empty">No flows in this project yet.</p> }
-    </div>
-  `,
-  styles: [`
-    :host{display:block;color:inherit}
-    .rail-heading,.rail-actions,.tree-row,.form-actions{display:flex;align-items:center;gap:6px}
-    .rail-heading{justify-content:space-between;margin-bottom:12px;color:#a9bcbb;font-size:10px;letter-spacing:.1em;font-weight:700}
-    button,summary,select,input{font:inherit}
-    button,summary{cursor:pointer}
-    button:disabled{opacity:.45;cursor:not-allowed}
-    .rail-actions button,.form-actions button,.move-flow{border:1px solid #43565e;background:#20343d;color:#e2b391;border-radius:4px;padding:4px 7px;font-size:11px}
-    .group-list{display:grid;gap:3px}
-    .tree-row{position:relative;min-width:0;gap:3px}
-    .group-toggle,.flow-link{min-width:0;flex:1;text-align:left;border:1px solid transparent;background:transparent;color:#d6e1dd;border-radius:5px;display:flex;align-items:center;gap:7px}
-    .group-toggle{padding:8px 4px;font-size:12px}
-    .group-toggle strong,.flow-copy b,.flow-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .flow-link{padding:7px 4px}
-    .flow-link:hover,.group-toggle:hover,.flow-link.active{background:#233943;border-color:#40555e}
-    .flow-icon{display:grid;place-items:center;width:24px;height:24px;flex:none;border-radius:4px;background:#2b4147;color:#e2b391;font-size:11px}
-    .flow-copy{display:grid;gap:2px;min-width:0;font-size:11px}.flow-copy small,.flow-version,.empty{font-size:9px;color:#9dafae}
-    .actions{position:relative;color:#b3c5c2}.actions summary{list-style:none;padding:5px;font-size:17px}.actions summary::-webkit-details-marker{display:none}
-    .action-menu{position:absolute;right:0;top:100%;z-index:5;display:grid;min-width:120px;background:#1b303a;border:1px solid #465e68;border-radius:5px;padding:4px;box-shadow:0 5px 15px #0005}
-    .action-menu button{background:transparent;border:0;color:#d9e4df;text-align:left;padding:6px;font-size:11px}.action-menu button:hover{background:#304751}
-    .group-form{display:grid;gap:8px;margin-bottom:10px;padding:9px;border:1px solid #43565e;border-radius:5px;background:#192b34;font-size:11px}
-    .group-form label{display:grid;gap:4px}.group-form input,.group-form select{width:100%;min-width:0;box-sizing:border-box;background:#10212a;color:#e0e9e4;border:1px solid #43565e;border-radius:4px;padding:5px}
-    .group-form p{margin:0;line-height:1.4}.group-form [role=alert]{color:#ffb5a5}.move-flow{padding:3px 5px}
-  `],
+  templateUrl: './flow-groups-rail.html',
+  styleUrl: './flow-groups-rail.css',
 })
-export class FlowGroupsRailComponent implements OnChanges {
+export class FlowGroupsRailComponent implements OnChanges, OnInit, OnDestroy {
   @Input() groups: FlowGroups = emptyFlowGroups();
   @Input() flows: WorkflowFile[] = [];
   @Input() selectedPath = '';
@@ -121,7 +33,60 @@ export class FlowGroupsRailComponent implements OnChanges {
   rows: Row[] = [];
   edit: Edit | null = null;
   error = '';
-  ngOnChanges(): void { this.buildRows(); }
+  openMenu: string | null = null;
+  private readonly changeDetector = inject(ChangeDetectorRef);
+  private menuAnchor: HTMLButtonElement | null = null;
+  private readonly onScroll = (event: Event): void => {
+    if (!this.openMenu || (event.target instanceof Element && event.target.closest('.action-menu'))) return;
+    this.openMenu = null;
+    this.changeDetector.markForCheck();
+  };
+  ngOnInit(): void { document.addEventListener('scroll', this.onScroll, true); }
+  ngOnDestroy(): void { document.removeEventListener('scroll', this.onScroll, true); }
+  @HostListener('window:resize') onResize(): void { this.openMenu = null; }
+  @HostListener('document:pointerdown', ['$event']) onPointerDown(event: PointerEvent): void {
+    if (!this.openMenu) return;
+    const target = event.target;
+    if (target instanceof Element && (target.closest('.action-menu') || this.menuAnchor?.contains(target))) return;
+    this.openMenu = null;
+  }
+  @ViewChild('actionMenu') set actionMenu(menu: ElementRef<HTMLDivElement> | undefined) {
+    const anchor = this.menuAnchor, element = menu?.nativeElement;
+    if (!anchor || !element) return;
+    const rect = anchor.getBoundingClientRect(), bounds = element.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.right - bounds.width, window.innerWidth - bounds.width - 8));
+    const below = rect.bottom + 4, above = rect.top - bounds.height - 4;
+    const top = below + bounds.height <= window.innerHeight - 8 ? below : Math.max(8, above);
+    element.style.left = left + 'px';
+    element.style.top = top + 'px';
+    element.style.visibility = 'visible';
+  }
+  @ViewChild('editForm') set editForm(form: ElementRef<HTMLFormElement> | undefined) {
+    if (!form) return;
+    const element = form.nativeElement;
+    queueMicrotask(() => {
+      if (element.isConnected) element.querySelector<HTMLElement>('input, select, button[type=submit]')?.focus();
+    });
+  }
+  ngOnChanges(): void {
+    if (this.openMenu && !this.groups.groups.some(group => group.id === this.openMenu)) this.openMenu = null;
+    this.buildRows();
+  }
+  toggleMenu(event: Event, id: string): void {
+    this.menuAnchor = event.currentTarget as HTMLButtonElement;
+    this.openMenu = this.openMenu === id ? null : id;
+  }
+  closeMenuOnFocusOut(event: FocusEvent, id: string): void {
+    const entry = (event.currentTarget as HTMLElement).closest('.tree-entry');
+    if (this.openMenu === id && !(event.relatedTarget instanceof Node && entry?.contains(event.relatedTarget))) this.openMenu = null;
+  }
+  closeMenu(event: Event, id: string): void {
+    event.preventDefault();
+    event.stopPropagation();
+    const entry = (event.currentTarget as HTMLElement).closest('.tree-entry');
+    if (this.openMenu === id) this.openMenu = null;
+    entry?.querySelector<HTMLButtonElement>('.row-action')?.focus();
+  }
   value(event: Event): string { return (event.target as HTMLInputElement | HTMLSelectElement).value; }
   toggle(id: string): void { if (this.collapsed.has(id)) this.collapsed.delete(id); else this.collapsed.add(id); this.buildRows(); }
   private buildRows(): void {
@@ -147,6 +112,7 @@ export class FlowGroupsRailComponent implements OnChanges {
   }
   start(kind: Edit['kind'], id = ''): void {
     if (this.editingDisabled) return;
+    this.openMenu = null;
     const group = this.groups.groups.find(item => item.id === id);
     this.edit = { kind, id, name: kind === 'rename' ? group?.name ?? '' : '', parent: kind === 'create' ? id : kind === 'moveFlow' ? new Map(Object.entries(this.groups.memberships)).get(id) ?? '' : group?.parent_id ?? '' };
     this.error = '';
