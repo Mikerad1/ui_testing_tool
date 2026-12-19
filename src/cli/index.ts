@@ -188,7 +188,7 @@ knowledge.command('reload').option('--config <path>','Config file','umb.config.y
     if (await connectDesktopStdio(o.config)) return;
     if (o.desktopOnly) throw Error('Open the project in UMB Desktop before connecting.');
   }
-  catch (error) { console.error(`MCP connection failed: ${(error as Error).message}`); process.exitCode=1; return; }
+  catch (error) { console.error(`MCP stdio failed: ${(error as Error).message}`); process.exitCode=1; return; }
    const deferredKnowledge = new Set<string>();
    let store:Store|undefined,browser:BrowserController|undefined,learningWriter:ReturnType<typeof createLearningWriter>|undefined,stop:(()=>Promise<void>)|undefined;
   let lock:Awaited<ReturnType<typeof acquireProjectLock>>|undefined;
