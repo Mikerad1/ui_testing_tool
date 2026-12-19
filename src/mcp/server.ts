@@ -31,7 +31,8 @@ import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
 import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
 import { applyCoordinationRulesToYaml, DEFAULT_COORDINATION_PATH, readCoordinationConfig } from '../studio/coordination-config.js';
 import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstanceManifest } from '../studio/instance-config.js';
-import { buildFlowBundle, importFlowBundle, MAX_FLOW_BUNDLE_BYTES, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
+import { buildFlowBundle, buildFlowGroupBundle, importFlowBundle, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
+import { MAX_GROUP_BUNDLE_BYTES } from '../knowledge/flow-groups.js';
 import { buildDiscoveredScreen, type DiscoveredScreen, type RawChoiceGroup } from '../studio/discovery.js';
 import { safeDiscoveryText } from '../studio/discovery.js';
 import type { RecordedBrowserAction } from '../browser/operator-recorder.js';
@@ -79,7 +80,7 @@ function projectListing(project: ServeProject) {
 }
 type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; idleDeadline?: number; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; browserOperations:number; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
-const MAX_STUDIO_DRAFT_BODY = 8 * 1024 * 1024;
+const MAX_STUDIO_DRAFT_BODY = 128 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_MEMORY_SEARCH_CALL_RESULT_BYTES=48*1024;
 
@@ -1381,14 +1382,15 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(req.method==='POST'&&['/studio/api/flow-bundle/export','/studio/api/flow-bundle/preview','/studio/api/flow-bundle/import'].includes(requestPath)){
             if(!requireSameOriginWrite())return;
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
-            let body:any;try{body=await readJsonBody(req,MAX_FLOW_BUNDLE_BYTES+128*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Flow bundle request is invalid or too large.'});return;}
+            let body:any;try{body=await readJsonBody(req,MAX_GROUP_BUNDLE_BYTES*4+128*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Flow bundle request is invalid or too large.'});return;}
             try{
               const manager=selectedDraftManager(session),snapshot=await manager.get();
               if(requestPath==='/studio/api/flow-bundle/export'){
-                if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['workflow_id','layout','project_id'].includes(key))||typeof body.workflow_id!=='string'||typeof body.project_id!=='string')throw new StudioDraftError(400,'invalid_request','Choose a workflow to export.');
+                if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['workflow_id','group_id','layout','project_id'].includes(key))||typeof body.project_id!=='string'||
+                  !((typeof body.workflow_id==='string'&&body.group_id===undefined)||(typeof body.group_id==='string'&&body.workflow_id===undefined&&body.layout===undefined)))throw new StudioDraftError(400,'invalid_request','Choose a workflow or group to export.');
                 if(body.project_id!==session.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Reload Studio before exporting.'});return;}
-                const bundle=buildFlowBundle(snapshot,body.workflow_id,body.layout);
-                studioJson(res,200,{bundle,filename:`umb-${body.workflow_id}.flow.json`});return;
+                const bundle=typeof body.group_id==='string'?buildFlowGroupBundle(snapshot,body.group_id):buildFlowBundle(snapshot,body.workflow_id,body.layout);
+                studioJson(res,200,{bundle,filename:typeof body.group_id==='string'?'umb-'+body.group_id+'.group.json':'umb-'+body.workflow_id+'.flow.json'});return;
               }
               if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['bundle','choices','base_revision','draft_revision','project_id'].includes(key))||!Object.hasOwn(body,'bundle')||!body.choices||typeof body.choices!=='object'||Array.isArray(body.choices)||typeof body.base_revision!=='string'||!(body.draft_revision===null||typeof body.draft_revision==='string')||typeof body.project_id!=='string')throw new StudioDraftError(400,'invalid_request','Flow bundle review request is invalid.');
               if(body.project_id!==session.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Reload Studio before importing.'});return;}

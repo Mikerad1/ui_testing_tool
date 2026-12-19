@@ -36,7 +36,7 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
     const store=new Store(path.join(projectRoot,'memory.sqlite'),id);stores.push(store);const learningWriter=testWriter(store);projects.push({config,store,learningWriter,projectRoot,configPath,knowledgeRoot,createBrowser:()=>({} as any)});return{config,configPath,knowledgeRoot,store,learningWriter};
   };
   try{
-    const source=await createProject('share-source',false),destination=await createProject('share-target',true),uiTarget=await createProject('share-ui-target',false,true),studioRoot=path.resolve('dist/studio/browser');
+    const source=await createProject('share-source',false),destination=await createProject('share-target',true),uiTarget=await createProject('share-ui-target',false,true),groupTarget=await createProject('share-group-target',false,true),studioRoot=path.resolve('dist/studio/browser');
     stop=await serve(source.config,source.store,{} as any,{projects,studioRoot,studioOperatorCode:operatorCode});
     const studio=origin+'/studio/',headers={origin,'content-type':'application/json'};
     const login=await fetch(studio+'api/session',{method:'POST',headers,body:JSON.stringify({operator_code:operatorCode})});assert.equal(login.status,200);
@@ -77,6 +77,31 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
     const browser=await chromium.launch({headless:true,...(process.env.UMB_CHROMIUM_PATH?{executablePath:process.env.UMB_CHROMIUM_PATH}:{})});
     try{
       const page=await browser.newPage();await page.goto(studio);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();await page.getByRole('heading',{name:/Choose a project/}).waitFor();await page.locator('.project-row').filter({hasText:'share-source'}).click();await page.getByRole('button',{name:'Open project',exact:true}).click();await page.getByRole('heading',{name:'Flows'}).waitFor();await page.getByRole('button',{name:'Record payment record-payment',exact:true}).click();
+      const rail=page.locator('umb-flow-groups-rail');
+      await rail.getByRole('button',{name:'Create group'}).click();
+      await rail.getByLabel('Group name').fill('Payment flows');
+      await rail.locator('form').getByRole('button',{name:'Save',exact:true}).click();
+      await rail.getByLabel('Actions for Payment flows').click();
+      await rail.getByRole('button',{name:'Add subgroup'}).click();
+      await rail.getByLabel('Group name').fill('Invoices');
+      await rail.locator('form').getByRole('button',{name:'Save',exact:true}).click();
+      await rail.getByLabel('Actions for Invoices').waitFor();
+      await rail.getByRole('button',{name:'Move Record payment (record-payment)',exact:true}).click();
+      await rail.getByLabel('Destination').selectOption({label:'Payment flows / Invoices'});
+      await rail.locator('form').getByRole('button',{name:'Save',exact:true}).click();
+      await rail.getByLabel('Actions for Payment flows').click();
+      await rail.getByRole('button',{name:'Export group'}).click();
+      await page.getByRole('heading',{name:'Share reviewed flows'}).waitFor();
+      await page.getByRole('button',{name:'Review export'}).click();
+      await page.getByRole('region',{name:'Flow export preview'}).getByText(/Total flows with dependencies: 2/).waitFor();
+      const groupDownload=page.waitForEvent('download');
+      await page.getByRole('button',{name:'Download JSON bundle'}).click();
+      const groupFile=await groupDownload,groupBundle=JSON.parse(await readFile((await groupFile.path())!,'utf8'));
+      assert.equal(groupFile.suggestedFilename().endsWith('.group.json'),true);
+      assert.equal(groupBundle.format,'umb-flow-group-bundle');
+      assert.deepEqual(groupBundle.group.groups.map((g:any)=>g.name),['Payment flows','Invoices']);
+      assert.deepEqual(groupBundle.workflows.map((f:any)=>f.id),['create-invoice','record-payment']);
+      await page.locator('umb-flow-sharing .layout-option select').selectOption('');
       const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
       if(screenshots)await mkdir(screenshots,{recursive:true});
       const access=page.getByRole('link',{name:'Import / export',exact:true});
@@ -144,6 +169,19 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
       await importButton.click();
       await page.getByText(/Imported as a draft/).waitFor();
       assert.equal(uiTarget.store.getByTypeKey('workflow','record-payment'),null);
+      await page.getByRole('button',{name:/Choose another project/}).click();
+      await page.getByRole('heading',{name:/Choose a project/}).waitFor();
+      await page.locator('.project-row').filter({hasText:'share-group-target'}).click();
+      await page.getByRole('button',{name:'Open project',exact:true}).click();
+      await page.getByRole('heading',{name:'Share reviewed flows'}).waitFor();
+      await page.locator('input[aria-label="Choose UMB flow bundle"]').setInputFiles({name:'payments.group.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(groupBundle))});
+      await page.getByText('Bundle checks passed. Import saves a draft only; nothing is activated.').waitFor();
+      await page.getByRole('button',{name:'Import to draft'}).click();
+      await page.getByText(/Imported as a draft/).waitFor();
+      await page.setViewportSize({width:1760,height:1120});
+      await page.getByRole('link',{name:'Flows',exact:true}).click();
+      await rail.getByLabel('Actions for Invoices').waitFor();
+      assert.equal(groupTarget.store.getByTypeKey('workflow','record-payment'),null,'group imports remain drafts until publication');
     }finally{await browser.close();}
   }finally{await stop?.();for(const store of stores)store.close();await rm(root,{recursive:true,force:true});}
 });
