@@ -19,6 +19,7 @@ import { CoordinationLeasesComponent } from './coordination-leases';
 import { InstanceConfigurationComponent } from './instance-configuration';
 import { ScreenDiscoveryComponent, type CurrentChoiceInventory } from './screen-discovery';
 import { FlowRecordingComponent, type BranchSuffixRequest, type WorkflowLocatorCandidate } from './flow-recording';
+import { FlowTestComponent } from './flow-test';
 import { DraftValidationSummaryComponent, StudioDraftApi, StudioDraftApiError, diagnosticField, type StudioDiagnostic, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, replaceFixedSelectWithChoice, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
@@ -28,6 +29,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 const pages = [
   { id: 'flows', label: 'Flows', description: 'Design, validate and publish workflows' },
   { id: 'recording', label: 'Recording', description: 'Turn a browser demonstration into an editable draft' },
+  { id: 'test-flow', label: 'Test flow', description: 'Preview and run a saved draft in the dedicated test browser' },
   { id: 'sharing', label: 'Import / export', description: 'Share reviewed flow bundles with teammates' },
   { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
   { id: 'learnings', label: 'Learnings', description: 'Browse and correct notes saved by agents' },
@@ -43,7 +45,7 @@ const pages = [
 ] as const;
 type StudioPage = (typeof pages)[number]['id'];
 const pageGroups = [
-  { label: 'Build', pages: ['flows', 'recording', 'sharing'] },
+  { label: 'Build', pages: ['flows', 'recording', 'test-flow', 'sharing'] },
   { label: 'Knowledge', pages: ['discovery', 'knowledge', 'learnings'] },
   { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-history', 'dev-history', 'coordination', 'instance', 'tools'] },
 ] as const;
@@ -52,7 +54,7 @@ const pageGroups = [
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DesktopToolsComponent, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, DesktopToolsComponent, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent, FlowTestComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './workflow-orienteering.css',
   template: `
@@ -188,7 +190,7 @@ const pageGroups = [
         <section class="diagram-workspace" aria-label="Workflow diagram workspace">
           @if (doc(); as current) {
             <div class="diagram-toolbar">
-              <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span><button uiButton type="button" class="workflow-delete-button" [disabled]="busy() || !snapshot() || snapshot()?.stale" (click)="reviewWorkflowDeletion(deleteDialog)">Delete workflow</button></div>
+              <div class="flow-title"><strong>{{current.name}}</strong><span>{{current.id}}</span><button uiButton type="button" class="quiet-button" [disabled]="busy() || !snapshot() || snapshot()?.stale || dirty()" (click)="openFlowTest()">Test flow</button><button uiButton type="button" class="workflow-delete-button" [disabled]="busy() || !snapshot() || snapshot()?.stale" (click)="reviewWorkflowDeletion(deleteDialog)">Delete workflow</button></div>
               <div class="add-actions" aria-label="Add workflow node">
                 <button uiButton class="add-step" type="button" (click)="addNode('action')">+ Action</button>
                 <button uiButton class="add-step" type="button" (click)="addNode('verify')">+ Verify</button>
@@ -400,10 +402,17 @@ const pageGroups = [
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
         <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
       </section>
-      <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
-        <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()"
-          [groupId]="exportGroupId()" [groups]="flowGroupState().data.groups" (imported)="onBundleImported($event)"></umb-flow-sharing>
-      </section>
+      @defer (when page() === 'test-flow') {
+        <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'test-flow'" aria-labelledby="studio-page-title">
+          <umb-flow-test [projectId]="projectId" [active]="page() === 'test-flow'" [workflowId]="doc()?.id ?? ''" [flows]="flows()" [sourceRevision]="snapshot()?.source_revision ?? ''" [draftRevision]="snapshot()?.draft_revision ?? null" [stale]="snapshot()?.stale ?? false" [dirty]="dirty()" [validationValid]="!!validation()?.valid"></umb-flow-test>
+        </section>
+      }
+      @defer (when page() === 'sharing') {
+        <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
+          <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()"
+            [groupId]="exportGroupId()" [groups]="flowGroupState().data.groups" (imported)="onBundleImported($event)"></umb-flow-sharing>
+        </section>
+      }
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
         <umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)" (currentChoices)="onCurrentChoices($event)"></umb-screen-discovery>
       </section>
@@ -551,6 +560,7 @@ export class WorkflowStudioComponent implements OnChanges {
       tools: 'M4 5h12v10H4z M7 8l2 2-2 2m4 0h3',
       flows: 'M4 6h4v4H4z M12 12h4v4h-4z M8 8h6v4',
       recording: 'M7 3h6l4 4v6l-4 4H7l-4-4V7z M8 8h4v4H8z',
+      'test-flow': 'M4 4h12v12H4z M7 10l2 2 4-5',
       sharing: 'M3 7h13m-3-3 3 3-3 3M17 13H4m3-3-3 3 3 3',
       discovery: 'M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0 M8 10h4m-2-2v4',
       learnings: 'M5 4h8l2 2v10H5z M8 8h4m-4 3h4',
@@ -586,6 +596,7 @@ export class WorkflowStudioComponent implements OnChanges {
     } finally { this.browserOpening.set(false); }
   }
   showHelperStatus(): void { this.openPage('helper-status'); }
+  openFlowTest(): void { this.openPage('test-flow'); }
   private openPage(page: StudioPage): void {
     this.pageMenu()?.nativeElement.removeAttribute('open');
     if (page !== this.page()) {
