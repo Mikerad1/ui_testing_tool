@@ -61,3 +61,35 @@ test('concurrent stale-lock reclaim preserves the winning owner token', async ()
     await next.release();
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('a gate removed after conflict is retried without treating it as malformed', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-gate-release-'));
+  try {
+    const canonicalRoot = await realpath(root);
+    await mkdir(path.join(canonicalRoot, '.umb'), { recursive: true });
+    const gate = path.join(canonicalRoot, '.umb', '.memory.sqlite.umb-lock.gate');
+    await writeFile(gate, JSON.stringify({ token: 'released-owner', pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() }));
+    let conflicts = 0;
+    const lock = await acquireProjectLock(root, 'gate-release', './.umb/memory.sqlite', {
+      async afterGateConflict(file) {
+        assert.equal(file, gate);
+        conflicts++;
+        await rm(file);
+      },
+    });
+    assert.equal(conflicts, 1);
+    await lock.release();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a persistent malformed gate still fails closed', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-gate-malformed-'));
+  try {
+    const canonicalRoot = await realpath(root);
+    await mkdir(path.join(canonicalRoot, '.umb'), { recursive: true });
+    const gate = path.join(canonicalRoot, '.umb', '.memory.sqlite.umb-lock.gate');
+    await writeFile(gate, '{');
+    await assert.rejects(acquireProjectLock(root, 'gate-malformed', './.umb/memory.sqlite'), /malformed or unsafe owner metadata/);
+    assert.equal(await readFile(gate, 'utf8'), '{');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
