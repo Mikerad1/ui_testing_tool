@@ -81,11 +81,17 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
       const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
       if(screenshots)await mkdir(screenshots,{recursive:true});
       const assertStudioColor=async (locator: import('playwright').Locator, property: 'color' | 'backgroundColor', token: string)=>{
-        const [actual,expected]=await locator.evaluate((element,{property,token})=>{
+        const [actual,expected]=await locator.evaluate(async (element,{property,token})=>{
           const probe=document.createElement('span');
           probe.style.color='var('+token+')';document.body.append(probe);
           const expected=getComputedStyle(probe).color;probe.remove();
-          return [getComputedStyle(element)[property],expected];
+          const deadline=performance.now()+5000;
+          let actual=getComputedStyle(element)[property];
+          while(actual!==expected && performance.now()<deadline){
+            await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+            actual=getComputedStyle(element)[property];
+          }
+          return [actual,expected];
         },{property,token});
         assert.equal(actual,expected,property+' should use '+token);
       };
