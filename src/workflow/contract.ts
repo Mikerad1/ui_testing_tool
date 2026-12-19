@@ -8,14 +8,20 @@ const environmentName=z.string().regex(/^[A-Z_][A-Z0-9_]{0,127}$/);
 const screenRef = z.union([safeId,z.string().max(127).regex(/^screen:[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/)]);
 const roleRef = z.union([safeId,z.string().max(125).regex(/^role:[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/)]);
 const boundedText = z.string().max(10_000);
-const locator = z.discriminatedUnion('by', [
-  z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().max(500).optional()}).strict(),
-  z.object({by:z.literal('label'),value:z.string().min(1).max(1000)}).strict(),
-  z.object({by:z.literal('placeholder'),value:z.string().min(1).max(1000)}).strict(),
+const locatorScope = z.discriminatedUnion('by', [
+  z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().min(1).max(500)}).strict(),
   z.object({by:z.literal('test_id'),value:z.string().min(1).max(1000)}).strict(),
-  z.object({by:z.literal('text'),value:z.string().min(1).max(1000)}).strict(),
-  z.object({by:z.literal('css'),value:z.string().min(1).max(1000)}).strict(),
 ]);
+const locatorFrame = z.object({route:z.string().min(1).max(180).regex(/^\/(?!\/)[A-Za-z0-9/._~:-]*$/),name:z.string().min(1).max(80).regex(/^[A-Za-z][A-Za-z0-9_-]*$/).optional()}).strict();
+const locator = z.discriminatedUnion('by', [
+  z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().max(500).optional(),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('label'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('placeholder'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('test_id'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('text'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('css'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+]);
+const locatorCandidate = z.object({description:z.string().min(1).max(240),target:locator,verified:z.literal(true)}).strict();
 // Choice branches must not be keyed by mutable display text. A native value is
 // deliberately narrower than a general workflow value; callers with no safe
 // value must provide a stable test id or CSS locator for the option itself.
@@ -41,7 +47,7 @@ const assertion = z.discriminatedUnion('condition', [
   z.object({...assertionBase,condition:z.literal('count'),target,expected:z.number().int().min(0).max(10000)}).strict(),
 ]);
 const timeout=z.number().int().min(1).max(MAX_WORKFLOW_ACTION_TIMEOUT_MS).optional();
-const commonStep={id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,next:safeId.optional()};
+const commonStep={id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,next:safeId.optional(),locator_candidates:z.array(locatorCandidate).max(5).optional()};
 const stepSchemas=[
   z.object({...commonStep,action:z.literal('navigate'),path:z.string().min(1).max(2048).refine(x=>x.startsWith('/')&&!x.startsWith('//')&&!/^[a-z][a-z\d+.-]*:/i.test(x),'Expected a project-relative path')}).strict(),
   z.object({...commonStep,action:z.literal('click'),target}).strict(),
@@ -60,7 +66,7 @@ const assertSteps=[
   z.object({...commonStep,action:z.literal('assert'),condition:z.literal('url_matches'),expected:boundedText.min(1)}).strict(),
   z.object({...commonStep,action:z.literal('assert'),condition:z.literal('count'),target,expected:z.number().int().min(0).max(10000)}).strict(),
 ];
-const workflowStepSchema=z.union([
+const workflowStepSchema:z.ZodTypeAny=z.union([
   stepSchemas[0]!,stepSchemas[1]!,stepSchemas[2]!,stepSchemas[3]!,stepSchemas[4]!,stepSchemas[5]!,stepSchemas[6]!,stepSchemas[7]!,
   assertSteps[0]!,assertSteps[1]!,assertSteps[2]!,assertSteps[3]!,assertSteps[4]!,
   z.object({id:safeId,label:z.string().max(120).optional(),notes:z.string().max(1000).optional(),timeout_ms:timeout,action:z.literal('decision'),variable:safeId,operator:z.enum(['present','equals']),value:boundedText.optional(),on_true:safeId,on_false:safeId}).strict().superRefine((step,ctx)=>{
@@ -78,6 +84,7 @@ const workflowStepSchema=z.union([
   z.object({...commonStep,action:z.literal('run_flow'),workflow_id:safeId,inputs:z.record(safeId,z.union([z.object({variable:safeId}).strict(),z.object({value:boundedText}).strict()])),outputs:z.record(safeId,safeId),next:safeId.optional()}).strict(),
 ]);
 export {workflowStepSchema};
+export const workflowLocatorTargetSchema=locator;
 const flowInputName=safeId;
 const flowInput=z.object({type:z.literal('string'),required:z.boolean().default(true)}).strict();
 const flowOutput=z.object({type:z.literal('string'),from_variable:safeId}).strict();
@@ -86,7 +93,7 @@ const workflowVariable=z.union([
   z.object({source:z.literal('flow'),type:z.literal('string')}).strict(),
 ]);
 const baseWorkflow=z.object({schema_version:z.literal(1),kind:z.literal('workflow'),id:safeId,name:z.string().min(1).max(300),start_screen:screenRef.optional(),end_screen:screenRef.optional(),requires:z.object({role:roleRef.optional(),environment:z.array(z.string().min(1).max(100)).max(20).optional()}).strict().optional(),inputs:z.record(flowInputName,flowInput).optional(),outputs:z.record(flowInputName,flowOutput).optional(),variables:z.record(variableName,workflowVariable).optional(),preconditions:z.array(assertion).max(20).optional(),control_flow:z.object({start:safeId}).strict().optional(),steps:z.array(workflowStepSchema).min(1).max(100),on_failure:z.object({capture:z.array(z.enum(['snapshot','screenshot','console_errors'])).max(3).optional(),stop:z.literal(true).default(true)}).strict().optional()}).strict();
-export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
+export const workflowSchema:z.ZodTypeAny=baseWorkflow.superRefine((workflow,ctx)=>{
   const input=workflow as any;const ids=new Set<string>();for(const [index,step] of input.steps.entries()){if(ids.has(step.id))ctx.addIssue({code:'custom',path:['steps',index,'id'],message:'Step IDs must be unique'});ids.add(step.id);}
   for(const name of Object.keys(input.inputs??{}))if(input.variables?.[name]&&input.variables[name].source!=='flow')ctx.addIssue({code:'custom',path:['inputs',name],message:'A flow input may share a name only with its flow-bound variable'});
   for(const [name,output] of Object.entries(input.outputs??{}) as Array<[string,any]>)if(!input.variables?.[output.from_variable])ctx.addIssue({code:'custom',path:['outputs',name,'from_variable'],message:`Output source variable ${output.from_variable} is not declared`});
@@ -125,8 +132,10 @@ export const workflowSchema=baseWorkflow.superRefine((workflow,ctx)=>{
   for(const name of refs)if(!input.variables?.[name])ctx.addIssue({code:'custom',message:`Undeclared workflow variable ${name}`});
 });
 export type WorkflowTarget=z.infer<typeof target>;
+export type WorkflowLocatorTarget=z.infer<typeof locator>;
+export type WorkflowLocatorCandidate=z.infer<typeof locatorCandidate>;
 export type WorkflowAssertion=z.infer<typeof assertion>;
-type StepBase={id:string;label?:string;notes?:string;timeout_ms?:number;next?:string};
+type StepBase={id:string;label?:string;notes?:string;timeout_ms?:number;next?:string;locator_candidates?:WorkflowLocatorCandidate[]};
 export type WorkflowStep=StepBase & (
   | {action:'navigate';path:string}
   | {action:'click';target:WorkflowTarget}
@@ -151,7 +160,7 @@ export function parseStoredWorkflowDocument(input:unknown):WorkflowDocument{
   if(metadata!==undefined){
     if(!metadata||typeof metadata!=='object'||Array.isArray(metadata))throw Error('Invalid stored workflow metadata');
     const record=metadata as Record<string,unknown>;
-    if(record.protocol!==1||typeof record.normalized!=='string'||record.normalized.length>64*1024)throw Error('Invalid stored workflow metadata');
+    if(record['protocol']!==1||typeof record['normalized']!=='string'||record['normalized'].length>64*1024)throw Error('Invalid stored workflow metadata');
     delete copy[NLP_METADATA_KEY];
   }
   return parseWorkflowDocument(copy);

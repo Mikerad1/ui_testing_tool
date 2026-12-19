@@ -59,6 +59,16 @@
 .ordinal { font-variant-numeric: tabular-nums; font-weight: 740; }
 .review-flag { background: var(--studio-warning-pale); color: var(--studio-warning); }
 .locator-line { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,130px),1fr)); gap: 8px; }
+.locator-options { display: grid; gap: 7px; padding: 9px; border: 1px solid var(--studio-line); border-radius: 7px; background: var(--studio-subtle); }
+.locator-options-head { display: grid; gap: 3px; }
+.locator-options-head span, .locator-option-copy span { color: var(--studio-muted); font-size: 11px; line-height: 1.45; }
+.locator-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px; border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-surface); }
+.locator-option.selected { border-color: var(--studio-course); box-shadow: inset 3px 0 var(--studio-course); }
+.locator-option-copy { display: grid; gap: 3px; min-width: 0; }
+.locator-option-copy b { color: var(--studio-course); font-size: 11px; }
+.locator-option-copy span { overflow-wrap: anywhere; }
+.locator-option-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.locator-empty { margin: 0; padding: 9px 10px; border-radius: 6px; background: var(--studio-warning-pale); color: var(--studio-warning); font-size: 12px; line-height: 1.5; }
 .fixture, .privacy-note, .verify-note { color: var(--studio-muted); font-size: 11px; line-height: 1.5; }
 .fixture .check { display: flex; align-items: center; gap: 6px; }
 .review-footer { padding-top: 10px; border-top: 1px solid var(--studio-line); }
