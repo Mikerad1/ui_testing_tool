@@ -4,12 +4,13 @@ import { Button } from '@ui-sdk/angular/button';
 import type { WorkflowFile } from './flow-model';
 
 type TestEnvironment = { id: string; classification: 'local' | 'test'; origin: string; browser_ready: boolean };
+type TestMode = 'whole' | 'step';
 type TestPreview = {
   preview_id: string; project_id: string; workflow_id: string; workflow_name: string;
   source_revision: string; draft_revision: string; environment: { id: string; classification: string; origin: string };
-  steps: Array<{ flowId: string; flowName: string; stepId: string; label: string; action: string; target: string; requiresConfirmation: boolean; usesInput: boolean }>;
+  steps: Array<{ flowId: string; flowName: string; stepId: string; label: string; action: string; target: string; detail?: string; requiresConfirmation: boolean; usesInput: boolean }>;
   inputs: Array<{ name: string; label: string; required: boolean; sensitive: boolean }>;
-  has_mutations: boolean; run_performs_actions: boolean;
+  has_mutations: boolean; run_performs_actions: boolean; whole_run_available: boolean; whole_run_reason?: string;
 };
 type TestStepAttempt = { stepId: string; attempt: number; action: string; status: string; errorCode?: string; durationMs?: number };
 type TestSuggestion = { id: string; step_id: string; description: string };
@@ -58,6 +59,12 @@ type TestRunStatus = {
     .step-copy{display:grid;gap:3px;min-width:0}.step-copy strong{font-size:12px}.step-copy span{color:var(--studio-muted);font-size:11px;overflow-wrap:anywhere}
     .step-kind{padding:3px 7px;border-radius:999px;background:var(--studio-subtle);color:var(--studio-muted);font-size:10px;font-weight:650;white-space:nowrap}
     .step-kind.confirm{background:var(--studio-warning-pale);color:var(--studio-warning)}
+    .step-copy small.detail{color:var(--studio-muted);font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+    .run-modes{display:grid;gap:9px;margin:16px 0 0;padding:12px;border:1px solid var(--studio-line);border-radius:var(--studio-radius);background:var(--studio-canvas)}
+    .run-modes legend{padding:0 4px;color:var(--studio-ink);font-size:12px;font-weight:700}
+    .run-mode{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;gap:9px;color:var(--studio-ink);font-size:12px;line-height:1.45}
+    .run-mode input{width:16px;height:16px;margin:1px 0 0;accent-color:var(--studio-course)}
+    .run-mode span{display:grid;gap:2px}.run-mode small{color:var(--studio-muted);font-size:11px;font-weight:450}
     .inputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-top:18px}
     .inputs small{color:var(--studio-muted);font-size:10px;font-weight:500}
     .run-confirm{display:flex;align-items:flex-start;gap:9px;margin:18px 0 0;color:var(--studio-ink);font-size:12px;line-height:1.5}
@@ -114,7 +121,7 @@ type TestRunStatus = {
 
       @if (preview(); as plan) {
         <section class="preview" aria-labelledby="test-preview-heading">
-          <div class="preview-head"><div><h3 id="test-preview-heading">{{plan.workflow_name}}</h3><p class="preview-subtitle">Review each step before starting this test run.</p></div></div>
+          <div class="preview-head"><div><h3 id="test-preview-heading">{{plan.workflow_name}}</h3><p class="preview-subtitle">Review the exact steps and settings before running this test.</p></div></div>
           <dl class="binding">
             <dt>Project</dt><dd>{{projectId}}</dd>
             <dt>Flow</dt><dd>{{plan.workflow_id}}</dd>
@@ -123,12 +130,19 @@ type TestRunStatus = {
             <dt>Test environment</dt><dd>{{plan.environment.id}} · {{plan.environment.classification}}</dd>
             <dt>Test origin</dt><dd><code>{{plan.environment.origin}}</code></dd>
           </dl>
-          <p class="action-notice"><strong>Run performs real actions</strong> on this approved test application. Each action step pauses here for your confirmation. The flow draft and published knowledge stay unchanged.</p>
+          <p class="action-notice"><strong>Run performs real actions</strong> on this approved test application. @if (plan.whole_run_available && runMode() === 'whole') { The reviewed fixed plan runs from start to finish and stops at the first failure. } @else { Each mutation-capable step pauses here for your confirmation. } The flow draft and published knowledge stay unchanged.</p>
           <ol class="plan" aria-label="Proposed flow steps">
             @for (step of plan.steps; track step.flowId + '/' + step.stepId; let index=$index) {
-              <li><span class="step-index">{{(index + 1).toString().padStart(2, '0')}}</span><span class="step-copy"><strong>{{step.label}} <small>· {{step.flowId}} / {{step.stepId}}</small></strong><span>{{step.action}} · {{step.target}}</span></span><span class="step-kind" [class.confirm]="step.requiresConfirmation">{{step.requiresConfirmation ? 'Confirm before step' : 'Read only'}}</span></li>
+              <li><span class="step-index">{{(index + 1).toString().padStart(2, '0')}}</span><span class="step-copy"><strong>{{step.label}} <small>· {{step.flowId}} / {{step.stepId}}</small></strong><span>{{step.action}} · {{step.target}}</span>@if (step.detail) { <small class="detail">{{step.detail}}</small> }</span><span class="step-kind" [class.confirm]="step.requiresConfirmation && (!plan.whole_run_available || runMode() === 'step')">{{plan.whole_run_available && runMode() === 'whole' ? 'In reviewed run' : step.requiresConfirmation ? 'Confirm before step' : 'Read only'}}</span></li>
             }
           </ol>
+          @if (plan.whole_run_available) {
+            <fieldset class="run-modes" aria-label="Run mode">
+              <legend>How to run this test</legend>
+              <label class="run-mode"><input type="radio" name="studio-test-mode" [checked]="runMode() === 'whole'" (change)="setRunMode('whole')" [disabled]="isRunning()" /><span><strong>Run the reviewed flow</strong><small>Continue through the fixed plan after one explicit confirmation.</small></span></label>
+              <label class="run-mode"><input type="radio" name="studio-test-mode" [checked]="runMode() === 'step'" (change)="setRunMode('step')" [disabled]="isRunning()" /><span><strong>Pause before each action</strong><small>Review and allow each mutation-capable step separately.</small></span></label>
+            </fieldset>
+          } @else if (plan.whole_run_reason) { <p class="notice warning" role="status">{{plan.whole_run_reason}}</p> }
           @if (plan.inputs.length) {
             <div class="inputs" aria-label="Manual fixture inputs">
               @for (input of plan.inputs; track input.name) {
@@ -140,10 +154,10 @@ type TestRunStatus = {
             </div>
           }
           @if (plan.has_mutations) {
-            <label class="run-confirm"><input type="checkbox" [checked]="runConfirmed()" (change)="confirmRun($event)" [disabled]="isRunning()" /><span>I reviewed this plan and confirm it may perform the listed actions on the selected test application.</span></label>
+            <label class="run-confirm"><input type="checkbox" [checked]="runConfirmed()" (change)="confirmRun($event)" [disabled]="isRunning()" /><span>I reviewed this plan and confirm it may perform the listed actions on the selected test application@if (plan.whole_run_available && runMode() === 'whole') { from start to finish}.</span></label>
           }
           <div class="actions">
-            <button uiButton class="primary" type="button" (click)="run()" [disabled]="!canRun()">Run test</button>
+            <button uiButton class="primary" type="button" (click)="run()" [disabled]="!canRun()">{{plan.whole_run_available && runMode() === 'whole' ? 'Run whole flow' : plan.whole_run_available ? 'Run with step confirmations' : 'Run test'}}</button>
             @if (isRunning()) { <button uiButton type="button" (click)="stop()" [disabled]="stopRequested()">{{stopRequested() ? 'Stopping…' : 'Stop test'}}</button> }
             @if (!isRunning()) { <button uiButton type="button" (click)="createPreview()" [disabled]="!canPreview()">Preview again</button> }
           </div>
@@ -206,6 +220,7 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
   readonly browserOpen = signal(false);
   readonly recordingActive = signal(false);
   readonly runConfirmed = signal(false);
+  readonly runMode = signal<TestMode>('step');
   readonly stopRequested = signal(false);
   readonly previewingSuggestion = signal(false);
   private readonly inputs = signal<Record<string, string>>({});
@@ -238,11 +253,12 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
     return plan.inputs.every(item=>!item.required||Boolean(this.inputs()[item.name]?.trim()));
   }
   canRun(): boolean {
-    const plan=this.preview();return Boolean(plan&&!this.runStatus()&&this.inputsReady()&&(!plan.has_mutations||this.runConfirmed()));
+    const plan=this.preview();return Boolean(plan&&!this.runStatus()&&this.inputsReady()&&(this.runMode()!=='whole'||plan.whole_run_available)&&(!plan.has_mutations||this.runConfirmed()));
   }
   inputValue(name: string): string { return this.inputs()[name] ?? ''; }
   setInput(name: string,event: Event): void { this.inputs.update(previous=>({...previous,[name]:(event.target as HTMLInputElement).value})); }
   confirmRun(event: Event): void { this.runConfirmed.set((event.target as HTMLInputElement).checked); }
+  setRunMode(mode: TestMode): void { this.runMode.set(mode);this.runConfirmed.set(false); }
 
   async loadEnvironments(): Promise<void> {
     const projectId=this.projectId;if(!projectId)return;
@@ -263,7 +279,7 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
     try{
       const response=await fetch('/studio/api/flow-test/preview',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({project_id:projectId,workflow_id:this.selectedFlowId(),source_revision:this.sourceRevision,draft_revision:this.draftRevision,environment_id:this.selectedEnvironment()})});
       const result=await response.json() as TestPreview & {message?:string};if(!response.ok||result.project_id!==projectId||projectId!==this.projectId)throw new Error(result.message??'Could not preview this saved flow.');
-      this.preview.set(result);this.notice.set('Review the exact saved revision and steps below. Nothing has run yet.');
+      this.preview.set(result);this.runMode.set(result.whole_run_available?'whole':'step');this.notice.set('Review the exact saved revision and steps below. Nothing has run yet.');
     }catch(error){this.error.set(error instanceof Error?error.message:'Could not preview this saved flow.');void this.loadEnvironments();}
     finally{this.loadingPreview.set(false);}
   }
@@ -272,7 +288,7 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
     const plan=this.preview();if(!plan||!this.canRun())return;
     this.error.set('');this.notice.set('');this.stopRequested.set(false);
     try{
-      const response=await fetch('/studio/api/flow-test/run',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({project_id:this.projectId,preview_id:plan.preview_id,confirmed:true,...(plan.has_mutations?{confirm_mutations:this.runConfirmed()}:{}),inputs:this.inputs()})});
+      const response=await fetch('/studio/api/flow-test/run',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({project_id:this.projectId,preview_id:plan.preview_id,confirmed:true,mode:this.runMode(),...(plan.has_mutations?{confirm_mutations:this.runConfirmed()}:{}),inputs:this.inputs()})});
       const result=await response.json() as {run_id?:string;status?:'running';message?:string};if(!response.ok||!result.run_id)throw new Error(result.message??'Could not start this flow test.');
       this.runStatus.set({run_id:result.run_id,status:'running',workflow_id:plan.workflow_id,draft_revision:plan.draft_revision,step_attempts:[],locator_suggestions:[]});
       void this.poll(result.run_id);
@@ -317,5 +333,5 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
     finally{this.previewingSuggestion.set(false);}
   }
 
-  private resetPlan():void{this.stopPolling();this.preview.set(null);this.runStatus.set(null);this.error.set('');this.notice.set('');this.inputs.set({});this.runConfirmed.set(false);this.stopRequested.set(false);}
+  private resetPlan():void{this.stopPolling();this.preview.set(null);this.runStatus.set(null);this.error.set('');this.notice.set('');this.inputs.set({});this.runConfirmed.set(false);this.runMode.set('step');this.stopRequested.set(false);}
 }

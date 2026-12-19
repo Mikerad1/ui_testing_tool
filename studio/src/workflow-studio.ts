@@ -400,11 +400,11 @@ const pageGroups = [
       @if (snapshot(); as state) { <details class="project-checks"><summary>Project validation <span>{{state.validation.valid ? 'Valid' : 'Needs attention'}}</span></summary><umb-draft-validation-summary [loading]="busy()" [error]="''" [validation]="state.validation" [sourceRevision]="state.source_revision" [draftRevision]="state.draft_revision" [configApply]="state.config_apply" [knowledgeApply]="state.knowledge_apply" [stale]="state.stale"></umb-draft-validation-summary></details> }
       </section>
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'recording'" aria-labelledby="studio-page-title">
-        <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
+        <umb-flow-recording [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)" (testFlowRequested)="openRecordingFlowTest($event)"></umb-flow-recording>
       </section>
       @defer (when page() === 'test-flow') {
         <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'test-flow'" aria-labelledby="studio-page-title">
-          <umb-flow-test [projectId]="projectId" [active]="page() === 'test-flow'" [workflowId]="doc()?.id ?? ''" [flows]="flows()" [sourceRevision]="snapshot()?.source_revision ?? ''" [draftRevision]="snapshot()?.draft_revision ?? null" [stale]="snapshot()?.stale ?? false" [dirty]="dirty()" [validationValid]="!!validation()?.valid"></umb-flow-test>
+          <umb-flow-test [projectId]="projectId" [active]="page() === 'test-flow'" [workflowId]="flowTestWorkflowId() || (doc()?.id ?? '')" [flows]="flows()" [sourceRevision]="snapshot()?.source_revision ?? ''" [draftRevision]="snapshot()?.draft_revision ?? null" [stale]="snapshot()?.stale ?? false" [dirty]="dirty()" [validationValid]="!!validation()?.valid"></umb-flow-test>
         </section>
       }
       @defer (when page() === 'sharing') {
@@ -540,6 +540,7 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly branchCaptureRequest = signal<BranchSuffixRequest | null>(null);
   readonly restoredCheckpoints = signal<Record<string, boolean>>({});
   readonly page = signal<StudioPage>('flows');
+  readonly flowTestWorkflowId = signal('');
   readonly showSmallDiagram = signal(false);
   private readonly pageHeading = viewChild<ElementRef<HTMLElement>>('pageHeading');
   private readonly pageMenu = viewChild<ElementRef<HTMLDetailsElement>>('pageMenu');
@@ -596,8 +597,10 @@ export class WorkflowStudioComponent implements OnChanges {
     } finally { this.browserOpening.set(false); }
   }
   showHelperStatus(): void { this.openPage('helper-status'); }
-  openFlowTest(): void { this.openPage('test-flow'); }
-  private openPage(page: StudioPage): void {
+  openFlowTest(): void { this.openPage('test-flow',this.doc()?.id ?? ''); }
+  openRecordingFlowTest(workflowId:string): void { this.openPage('test-flow',workflowId); }
+  private openPage(page: StudioPage,workflowId?:string): void {
+    if(page==='test-flow')this.flowTestWorkflowId.set(workflowId??this.doc()?.id??'');
     this.pageMenu()?.nativeElement.removeAttribute('open');
     if (page !== this.page()) {
       this.page.set(page);

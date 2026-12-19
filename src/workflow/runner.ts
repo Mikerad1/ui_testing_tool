@@ -9,7 +9,7 @@ import { workflowStepHashes } from './revision.js';
 import { DEFAULT_WORKFLOW_ACTION_TIMEOUT_MS, WORKFLOW_RUN_LIMIT_MS as RUN_LIMIT_MS } from './timeouts.js';
 type SessionLike={id:string;closed:boolean};
 type Approval={handle:ElementHandle<HTMLElement>;release:()=>Promise<void>};
-type RunnerOptions={store:Store;locatorStore?:Store;browser:BrowserController;session:SessionLike;workflowId:string;ticketRef?:string;role?:string;environment?:string;inputs?:Record<string,string>;expectedRevision:number;authorize:(action:string,target:any,revision:number)=>Promise<Approval|undefined>;authorizeStep?:(step:{stepId:string;stepKey:string;flowId:string;action:WorkflowStep['action'];target?:unknown})=>Promise<boolean>;onRunCreated?:(runId:string)=>void;suppressFailureCapture?:boolean;includeActions?:boolean;knowledgeRoot?:string;env?:NodeJS.ProcessEnv};
+type RunnerOptions={store:Store;locatorStore?:Store;browser:BrowserController;session:SessionLike;workflowId:string;ticketRef?:string;role?:string;environment?:string;inputs?:Record<string,string>;expectedRevision:number;authorize:(action:string,target:any,revision:number)=>Promise<Approval|undefined>;authorizeStep?:(step:{stepId:string;stepKey:string;flowId:string;action:WorkflowStep['action'];target?:unknown;workflowStep:WorkflowStep})=>Promise<boolean>;onRunCreated?:(runId:string)=>void;suppressFailureCapture?:boolean;includeActions?:boolean;knowledgeRoot?:string;env?:NodeJS.ProcessEnv};
 type SafeCode='precondition_failed'|'missing_variable'|'timeout'|'approval_denied'|'revision_conflict'|'navigation_denied'|'target_invalid'|'assertion_failed'|'choice_unmatched'|'choice_stale'|'choice_disabled'|'choice_missing'|'choice_duplicate'|'action_failed'|'interrupted';
 type Outcome={status:'passed'|'failed'|'interrupted';errorCode?:SafeCode;assertionPassed?:boolean;observedCount?:number;observedValue?:string;artifactRef?:string};
 const screenId=(value:string)=>value.replace(/^(screen:|role:)/,'');
@@ -88,7 +88,7 @@ async function runWorkflowInner(options:RunnerOptions){
         try{
           const remaining=Math.max(1,Math.min(step.timeout_ms??DEFAULT_WORKFLOW_ACTION_TIMEOUT_MS,RUN_LIMIT_MS-(Date.now()-started)));browser.setActionTimeout(remaining);
           if(options.authorizeStep){
-            const approved=await options.authorizeStep({stepId:step.id,stepKey,flowId:flow.id,action:step.action,...('target'in step&&step.target?{target:step.target}:{})});
+            const approved=await options.authorizeStep({stepId:step.id,stepKey,flowId:flow.id,action:step.action,...('target'in step&&step.target?{target:step.target}:{}),workflowStep:step});
             if(!approved)throw Error('approval_denied');
           }
           let outcome:Outcome={status:'passed'};

@@ -18,9 +18,15 @@ export type WorkflowTestStepPreview = {
   label: string;
   action: string;
   target: string;
+  detail?: string;
   requiresConfirmation: boolean;
   usesInput: boolean;
 };
+export type WorkflowTestReviewedStep = { flowId: string; stepId: string; action: string; signature: string };
+export function workflowTestStepSignature(step: unknown): string {
+  const normalize = (value: unknown): unknown => Array.isArray(value) ? value.map(normalize) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, entry]) => [key, normalize(entry)])) : value;
+  return JSON.stringify(normalize(step));
+}
 
 const sensitiveText = /(?:password|passcode|secret|token|credential|authorization|api.?key|private.?key|ssn|cvv|card.?number|account.?number)/i;
 const opaqueText = /(?:[a-f\d]{24,}|[a-z0-9_-]{48,}|\d{6,})/i;
@@ -51,35 +57,96 @@ export function targetDescription(target: unknown): string {
   if (typeof value.screen === 'string' && typeof value.element === 'string') {
     return `${safeText(value.screen, 80) ?? 'Screen'} / ${safeText(value.element, 80) ?? 'control'}`;
   }
-  if (value.by === 'role') {
-    const role = safeText(value.role, 40) ?? 'control';
-    const name = safeText(value.name, 80);
-    return `${role}${name ? ` named “${name}”` : ''}${Array.isArray(value.scope) && value.scope.length ? ' in its verified section' : ''}`;
+  const describeLocator = (locator: Record<string, any>): string => {
+    if (locator.by === 'role') {
+      const role = safeText(locator.role, 40) ?? 'control';
+      const name = safeText(locator.name, 80);
+      return `${role}${name ? ` named “${name}”` : ''}`;
+    }
+    if (locator.by === 'test_id') return `test ID${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
+    if (locator.by === 'label' || locator.by === 'placeholder') {
+      const kind = locator.by === 'label' ? 'label' : 'placeholder';
+      return `${kind}${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
+    }
+    if (locator.by === 'text') return `text${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
+    return 'verified control';
+  };
+  let description = describeLocator(value);
+  if (Array.isArray(value.scope) && value.scope.length) {
+    const scopes = value.scope.slice(0, 4).map((scope: unknown) => scope && typeof scope === 'object' && !Array.isArray(scope) ? describeLocator(scope as Record<string, any>) : 'verified section');
+    description += ` within ${scopes.join(' / ')}`;
   }
-  if (value.by === 'test_id') return `Test ID${safeText(value.value, 80) ? ` “${safeText(value.value, 80)}”` : ''}`;
-  if (value.by === 'label' || value.by === 'placeholder') {
-    const kind = value.by === 'label' ? 'Label' : 'Placeholder';
-    return `${kind}${safeText(value.value, 80) ? ` “${safeText(value.value, 80)}”` : ''}`;
+  if (value.frame && typeof value.frame === 'object') {
+    const frameName = safeText(value.frame.name, 80);
+    const frameRoute = safeText(value.frame.route, 80);
+    description += ` in ${frameName ? `frame “${frameName}”` : 'the verified frame'}${frameRoute ? ` at ${frameRoute}` : ''}`;
   }
-  if (value.by === 'text') return `Text target${safeText(value.value, 80) ? ` “${safeText(value.value, 80)}”` : ''}`;
-  return value.by === 'css' ? 'Scoped CSS target' : 'Verified target';
+  return description;
 }
 
 const actionName = (action: string) => action.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase());
 const needsStepConfirmation = (action: string) => !['assert', 'wait', 'decision'].includes(action);
+const reviewedTarget = (target: unknown): boolean => {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return false;
+  const value = target as Record<string, any>;
+  if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text'].includes(value.by)) return false;
+  if (value.by === 'role' ? !safeText(value.role, 40) || !safeText(value.name, 80) : !safeText(value.value, 80)) return false;
+  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : scope.by !== 'test_id' || !safeText(scope.value, 80))))) return false;
+  if (value.frame !== undefined && (!value.frame || typeof value.frame !== 'object' || !safeText(value.frame.route, 80) || (value.frame.name !== undefined && !safeText(value.frame.name, 80)))) return false;
+  return true;
+};
+const stepDetail = (step: any): string | undefined => {
+  if (step.action === 'navigate') { const route = safeText(step.path, 120); return route?.startsWith('/') && !route.startsWith('//') ? `Open ${route} on the approved project origin.` : undefined; }
+  if (step.action === 'fill' && typeof step.value === 'string' && /^\$\{\{\s*variables\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}$/.test(step.value)) return 'Use the fixture value entered above.';
+  if (step.action === 'click' && reviewedTarget(step.target)) return 'Activate this verified control once.';
+  if (step.action === 'assert') {
+    if (step.capture_as) return undefined;
+    if (step.condition === 'text' || step.condition === 'value') { const expected = safeText(step.expected, 120); return expected ? `Expect ${step.match === 'exact' ? 'exact' : 'matching'} text “${expected}”.` : undefined; }
+    if (step.condition === 'url_matches') { const expected = safeText(step.expected, 120); return expected ? `Expect the page URL to contain “${expected}”.` : undefined; }
+    if (step.condition === 'count') return `Expect ${step.expected} matching controls.`;
+    return `Verify the target is ${step.condition}.`;
+  }
+  if (step.action === 'wait') {
+    if (step.condition === 'url') { const route = safeText(step.target, 120); return route ? `Wait for the approved page URL to contain “${route}”.` : undefined; }
+    return reviewedTarget(step.target) ? `Wait until this control is ${step.condition}.` : undefined;
+  }
+  return undefined;
+};
+const fixedPlanFor = (root: WorkflowDocument, inputVariables: Set<string>): { plan: WorkflowTestReviewedStep[]; reason?: string } => {
+  if (root.control_flow || root.start_screen || root.end_screen || root.preconditions?.length || Object.keys(root.outputs ?? {}).length) return { plan: [], reason: 'This flow includes a checkpoint, condition, output, or implicit screen check. Use confirmation before each action.' };
+  if (Object.values(root.variables ?? {}).some(declaration => !('source' in declaration && declaration.source === 'flow'))) return { plan: [], reason: 'This flow uses a value that is resolved at run time. Use confirmation before each action.' };
+  const plan: WorkflowTestReviewedStep[] = [];
+  for (const step of root.steps as any[]) {
+    let safe = false;
+    if (step.action === 'navigate') safe = !!stepDetail(step);
+    else if (step.action === 'click') safe = reviewedTarget(step.target);
+    else if (step.action === 'fill') {
+      const match = typeof step.value === 'string' ? /^\$\{\{\s*variables\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$/.exec(step.value) : null;
+      const name = match?.[1];
+      safe = !!name && inputVariables.has(name) && root.inputs?.[name]?.required === true && reviewedTarget(step.target) && !!stepDetail(step);
+    } else if (step.action === 'assert') {
+      safe = !step.capture_as && ((step.condition === 'url_matches' && !!stepDetail(step)) || ('target' in step && reviewedTarget(step.target) && !!stepDetail(step)));
+    } else if (step.action === 'wait') safe = !!stepDetail(step);
+    if (!safe || step.next !== undefined) return { plan: [], reason: 'This flow contains a dynamic, unresolved, or unreviewable step. Use confirmation before each action.' };
+    plan.push({ flowId: root.id, stepId: step.id, action: step.action, signature: workflowTestStepSignature(step) });
+  }
+  return { plan };
+};
 
 export function buildWorkflowTestPreview(files: WorkflowTestFile[], workflowId: string) {
   const documents = workflowDocuments(files), root = documents.get(workflowId);
   if (!root) throw new Error('The selected flow is not present in this draft revision.');
   const inputVariables = new Set(Object.entries(root.variables ?? {}).filter(([name, declaration]) => root.inputs?.[name] && 'source' in declaration && declaration.source === 'flow').map(([name]) => name));
+  const fixedPlan = fixedPlanFor(root, inputVariables);
   const steps: WorkflowTestStepPreview[] = [];
   const append = (flow: WorkflowDocument, stack: string[]) => {
     if (stack.length > 8 || stack.includes(flow.id) || steps.length >= 300) return;
     for (const step of flow.steps) {
       if (steps.length >= 300) break;
       const label = safeText(step.label, 120) ?? actionName(step.action);
+      const target = step.action === 'navigate' ? `project route ${safeText((step as any).path, 120) ?? 'on the selected origin'}` : step.action === 'wait' && typeof (step as any).target === 'string' ? `page URL containing ${safeText((step as any).target, 80) ?? 'the reviewed route'}` : targetDescription((step as any).target);
       steps.push({ flowId: flow.id, flowName: safeText(flow.name, 120) ?? 'Flow', stepId: step.id,
-        label, action: actionName(step.action), target: targetDescription((step as any).target),
+        label, action: actionName(step.action), target, ...(stepDetail(step) ? { detail: stepDetail(step) } : {}),
         requiresConfirmation: needsStepConfirmation(step.action), usesInput: typeof (step as any).value === 'string' && [...String((step as any).value).matchAll(/\$\{\{\s*variables\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g)].some(match => inputVariables.has(match[1]!)),
       });
       if (step.action === 'run_flow') {
@@ -101,6 +168,9 @@ export function buildWorkflowTestPreview(files: WorkflowTestFile[], workflowId: 
     steps,
     inputs,
     hasMutations: steps.some(step => step.requiresConfirmation),
+    wholeRunAvailable: fixedPlan.plan.length === root.steps.length && !fixedPlan.reason,
+    wholeRunReason: fixedPlan.reason,
+    fixedPlan: fixedPlan.plan,
   };
 }
 
