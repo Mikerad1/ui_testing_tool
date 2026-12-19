@@ -16,7 +16,7 @@ import { z, ZodError } from 'zod';
 import { parseDocument } from 'yaml';
 import type { Config } from '../config/config.js';
 import { safePath } from '../config/config.js';
-import { qaSourceRequirements, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
+import { qaSourceRequirements, requireQaExecutionEnvironment, requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
 import { LearningEditConflict } from '../memory/learning-types.js';
 import { NLP_MAX_TEXT_BYTES } from '../memory/nlp-protocol.js';
@@ -29,6 +29,7 @@ import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { isDeferredKnowledgeLoad, retryDeferredKnowledge } from '../knowledge/recovery.js';
 import { reconcile } from '../knowledge/reconcile.js';
 import { StudioDraftError, StudioDraftManager } from '../studio/drafts.js';
+import { buildWorkflowTestPreview, createWorkflowTestStore, safeWorkflowText, targetDescription, workflowTestStepSignature, type WorkflowTestFile, type WorkflowTestReviewedStep } from '../studio/workflow-test.js';
 import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
 import { applyCoordinationRulesToYaml, DEFAULT_COORDINATION_PATH, readCoordinationConfig } from '../studio/coordination-config.js';
 import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstanceManifest } from '../studio/instance-config.js';
@@ -101,13 +102,19 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 }
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;quietStudio?:boolean;onSessionCountChange?:(count:number)=>void;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;quietStudio?:boolean;onSessionCountChange?:(count:number)=>void;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean;/** Test harness only: pause preparation after an exclusive flow-test reservation is acquired. Never configured from Studio or project YAML. */studioFlowTestPreparationGate?:()=>Promise<void>};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true};
 type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
 type StudioDiscoveryCapture={projectId:string;exactPath:boolean;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;browserSessionId?:string;currentScreenId?:string;lastRevision:number;screens:Map<string,DiscoveredScreen>;notice?:string};
 type StudioDiscoveryCandidate={mcpSessionId:string;tabId:string};
 type StudioFlowRecording={projectId:string;status:'active'|'paused'|'ended';browserSessionId?:string;tabId?:string;origin:string;flowId:string;flowName:string;startScreen?:string;startRoute:string;steps:RecordedBrowserAction[];overflow:boolean;notice?:string};
+type StudioFlowTestEnvironment={id:string;classification:'local'|'test';origin:string};
+type StudioFlowTestPreview={id:string;authId:string;projectRevision:number;projectId:string;workflowId:string;sourceRevision:string;draftRevision:string;environmentId:string;origin:string;browser:StudioRecordingBrowser;tabId:string;page:BrowserController['page'];browserRevision:number;files:WorkflowTestFile[];description:ReturnType<typeof buildWorkflowTestPreview>;expiresAt:number;used:boolean};
+type StudioFlowTestSuggestion={id:string;stepId:string;description:string;locator:unknown};
+type StudioFlowTestConfirmation={id:string;stepId:string;flowId:string;action:string;target:string;revision:number;resolve:(allow:boolean)=>void};
+type StudioFlowTestReservation={id:string;authId:string;projectId:string;projectRevision:number;previewId:string;runId?:string;cancelled?:boolean;cancelReason?:string};
+type StudioFlowTestState={id:string;authId:string;projectRevision:number;projectId:string;preview:StudioFlowTestPreview;mode:'whole'|'step';reviewedStepIndex:number;reservationId:string;session:{id:string;readonly closed:boolean};cancelRequested:boolean;stopReason?:string;runId?:string;runStore?:Store;status:'running'|'passed'|'failed'|'interrupted';stepAttempts:Array<Record<string,unknown>>;errorCode?:string;failedStep?:string;pending?:StudioFlowTestConfirmation;suggestions:StudioFlowTestSuggestion[];createdAt:number;finishedAt?:number};
 const STUDIO_SESSION_COOKIE='umb_studio_session';
 const STUDIO_SESSION_TTL_MS=8*60*60*1000;
 const STUDIO_STATIC_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../studio/browser');
@@ -148,6 +155,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const studioDiscoveryCandidates=new WeakMap<StudioAuthSession,Map<string,StudioDiscoveryCandidate>>();
   const studioFlowRecordings=new WeakMap<StudioAuthSession,StudioFlowRecording>();
   const studioFlowRecordingCandidates=new WeakMap<StudioAuthSession,Map<string,StudioDiscoveryCandidate>>();
+  const studioFlowTestPreviews=new WeakMap<StudioAuthSession,Map<string,StudioFlowTestPreview>>();
+  const studioFlowTestRuns=new WeakMap<StudioAuthSession,Map<string,StudioFlowTestState>>();
+  const studioFlowTestReservations=new WeakMap<StudioAuthSession,StudioFlowTestReservation>();
+  const releaseStudioFlowTestReservation=(auth:StudioAuthSession,id:string)=>{if(studioFlowTestReservations.get(auth)?.id===id)studioFlowTestReservations.delete(auth);};
+  const cancelStudioFlowTests=(auth:StudioAuthSession,reason:string)=>{const reservation=studioFlowTestReservations.get(auth);if(reservation){reservation.cancelled=true;reservation.cancelReason=reason;}for(const run of studioFlowTestRuns.get(auth)?.values()??[]){if(run.status!=='running')continue;run.cancelRequested=true;run.stopReason=reason;const pending=run.pending;run.pending=undefined;pending?.resolve(false);}};
   const studioRecordingJobs=new Set<Promise<unknown>>();
   function queueStudioRecording<T>(auth:StudioAuthSession,run:()=>Promise<T>):Promise<T>{
     const job=(auth.recordingQueue??Promise.resolve()).then(run,run);
@@ -194,6 +206,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   }
   async function closeStudioRecordingBrowser(auth:StudioAuthSession,reason='The dedicated recording browser was closed. Captured steps are ready for review.'){
     const browser=auth.recordingBrowser;if(!browser)return;
+    cancelStudioFlowTests(auth,'The dedicated Studio browser closed.');
     auth.recordingBrowser=undefined;browser.closed=true;
     const discovery=studioDiscoveryCaptures.get(auth);
     if(discovery?.mcpSessionId===browser.id){
@@ -878,6 +891,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             else if(projectById.has(body.project_id))session.selectedProjectId=body.project_id;
             else{studioJson(res,404,{error:'unknown_project'});return;}
             if(previousProject!==session.selectedProjectId){
+              cancelStudioFlowTests(session,'The selected Studio project changed.');
               session.projectRevision++;
               await queueStudioRecording(session,async()=>{
                 await session.stopCapture?.('Studio project changed. Recording stopped; start a new recording for the selected project.').catch(()=>{});session.stopCapture=undefined;
@@ -988,6 +1002,155 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable'});}
             });return;
           }
+          if(requestPath.startsWith('/studio/api/flow-test')){
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),projectId=auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
+            if(!projectId||!project){studioJson(res,409,{error:'project_selection_required',message:'Select the project you want to test before previewing a flow.'});return;}
+            const testEnvironment=(environmentId:string):StudioFlowTestEnvironment=>{
+              const environment=requireQaExecutionEnvironment(project.config.qa,environmentId);
+              if(environment.classification==='staging'||environment.safe_test_data!==true)throw Error('Choose a local or test environment with safe test data.');
+              const url=new URL(environment.base_url),allowed=new Set([new URL(project.config.project.base_url).origin,...project.config.browser.allowed_origins.map(value=>new URL(value).origin)]);
+              if(!['http:','https:'].includes(url.protocol)||url.username||url.password||!allowed.has(url.origin))throw Error('This test environment is not on the selected project’s approved browser origins.');
+              return{id:environment.id,classification:environment.classification,origin:url.origin};
+            };
+            const browserBinding=(expected?:StudioFlowTestPreview)=>{
+              const dedicated=auth.recordingBrowser,controller=dedicated?.sessionBrowser;
+              if(!dedicated||dedicated.closed||dedicated.selectedProject.config.project.id!==projectId||!controller||!controller.browser.isConnected()||controller.page.isClosed())return undefined;
+              if(expected&&(dedicated!==expected.browser||controller.page!==expected.page||controller.activeId!==expected.tabId||controller.revision!==expected.browserRevision))return undefined;
+              let current:URL;try{current=new URL(controller.page.url());}catch{return undefined;}
+              if(!allowedDiscoveryPage(project,controller)||current.origin!==expected?.origin&&expected!==undefined)return undefined;
+              if(expected&&current.origin!==expected.origin)return undefined;
+              const recording=studioFlowRecordings.get(auth);if(recording?.status==='active')return undefined;
+              return{dedicated,controller,page:controller.page,tabId:controller.activeId,origin:current.origin,revision:controller.revision};
+            };
+            const isRunCurrent=(run:StudioFlowTestState)=>{
+              if(run.cancelRequested||!studioAuthCurrent(auth,run.authId,run.projectRevision)||auth.selectedProjectId!==run.projectId||auth.recordingBrowser!==run.preview.browser||run.preview.browser.closed)return false;
+              const controller=run.preview.browser.sessionBrowser;
+              try{return controller.browser.isConnected()&&!controller.page.isClosed()&&controller.page===run.preview.page&&controller.activeId===run.preview.tabId&&controller.tabs.get(run.preview.tabId)===run.preview.page&&allowedDiscoveryPage(project,controller)&&new URL(controller.page.url()).origin===run.preview.origin;}catch{return false;}
+            };
+            const inputUrl=new URL(req.url??'/studio/api/flow-test',studioOrigin??'http://127.0.0.1');
+            if(req.method==='GET'&&requestPath==='/studio/api/flow-test/environments'){
+              if(inputUrl.searchParams.get('project_id')!==projectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before choosing a test environment.'});return;}
+              const environments=[] as Array<{id:string;classification:'local'|'test';origin:string;browser_ready:boolean}>;
+              for(const item of project.config.qa?.execution.environments??[]){
+                if(item.classification==='staging'||item.safe_test_data!==true)continue;
+                try{const environment=testEnvironment(item.id),binding=browserBinding();environments.push({...environment,browser_ready:!!binding&&binding.origin===environment.origin});}catch{/* Unapproved origins are intentionally omitted. */}
+              }
+              studioJson(res,200,{project_id:projectId,browser_open:!!auth.recordingBrowser&&!auth.recordingBrowser.closed,recording_active:studioFlowRecordings.get(auth)?.status==='active',environments});return;
+            }
+            if(req.method==='POST'&&requestPath==='/studio/api/flow-test/preview'){
+              if(!requireSameOriginWrite())return;
+              let body:unknown;try{body=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request',message:'Choose a saved flow and approved test environment.'});return;}
+              const request=z.object({project_id:z.string().min(1).max(120),workflow_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),source_revision:z.string().regex(/^[a-f0-9]{64}$/),draft_revision:z.string().regex(/^[a-f0-9]{64}$/),environment_id:z.string().min(1).max(100)}).strict().safeParse(body);
+              if(!request.success||request.data.project_id!==projectId){studioJson(res,400,{error:'invalid_request',message:'Choose the selected project, flow, exact saved draft, and test environment.'});return;}
+              if(!studioAuthCurrent(auth,authId,auth.projectRevision)){studioJson(res,409,{error:'project_changed'});return;}
+              if(studioFlowRecordings.get(auth)?.status==='active'){studioJson(res,409,{error:'recording_active',message:'Stop the current recording before testing a saved draft.'});return;}
+              try{
+                const environment=testEnvironment(request.data.environment_id),binding=browserBinding();
+                if(!binding||binding.origin!==environment.origin){studioJson(res,409,{error:'test_browser_unavailable',message:'Open the dedicated Studio browser and navigate it to the selected approved test origin before previewing.'});return;}
+                const manager=selectedDraftManager(auth),snapshot=await manager.get();
+                if(snapshot.stale||!snapshot.draft_revision||!snapshot.validation.valid||snapshot.source_revision!==request.data.source_revision||snapshot.draft_revision!==request.data.draft_revision){studioJson(res,409,{error:'draft_changed',message:'The saved draft is missing, stale, invalid, or changed. Save and validate it, then preview again.'});return;}
+                const files=snapshot.files.filter(file=>file.path.startsWith('knowledge/')).map(file=>({path:file.path,content:file.content}));
+                const description=buildWorkflowTestPreview(files,request.data.workflow_id),id=randomUUID(),preview:StudioFlowTestPreview={id,authId:authId!,projectRevision:auth.projectRevision,projectId,workflowId:request.data.workflow_id,sourceRevision:snapshot.source_revision,draftRevision:snapshot.draft_revision,environmentId:environment.id,origin:environment.origin,browser:binding.dedicated,tabId:binding.tabId,page:binding.page,browserRevision:binding.revision,files,description,expiresAt:Date.now()+5*60_000,used:false};
+                let previews=studioFlowTestPreviews.get(auth);if(!previews){previews=new Map();studioFlowTestPreviews.set(auth,previews);}for(const[key,value]of previews)if(value.expiresAt<Date.now()||value.projectId===projectId)previews.delete(key);while(previews.size>=8)previews.delete(previews.keys().next().value!);previews.set(id,preview);
+                studioJson(res,200,{preview_id:id,project_id:projectId,workflow_id:description.workflowId,workflow_name:description.workflowName,source_revision:preview.sourceRevision,draft_revision:preview.draftRevision,environment:{id:environment.id,classification:environment.classification,origin:environment.origin},steps:description.steps,inputs:description.inputs,has_mutations:description.hasMutations,whole_run_available:description.wholeRunAvailable,whole_run_reason:description.wholeRunReason,expires_in_ms:5*60_000,run_performs_actions:true});
+              }catch(error){studioJson(res,409,{error:'preview_unavailable',message:error instanceof Error?safeWorkflowText(error.message)??'This flow is not available in the selected draft.':'This flow is not available in the selected draft.'});}return;
+            }
+            if(req.method==='POST'&&requestPath==='/studio/api/flow-test/run'){
+              if(!requireSameOriginWrite())return;
+              let body:unknown;try{body=await readJsonBody(req,128*1024);}catch{studioJson(res,400,{error:'invalid_request',message:'The test request is invalid or too large.'});return;}
+              const request=z.object({project_id:z.string().min(1).max(120),preview_id:z.string().uuid(),confirmed:z.literal(true),mode:z.enum(['whole','step']).default('step'),confirm_mutations:z.boolean().optional(),inputs:z.record(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/),z.string().max(10_000)).optional()}).strict().safeParse(body);
+              if(!request.success||request.data.project_id!==projectId){studioJson(res,400,{error:'invalid_request',message:'Review the exact flow preview and confirm Run.'});return;}
+              const preview=studioFlowTestPreviews.get(auth)?.get(request.data.preview_id);
+              if(!preview||preview.used||preview.authId!==authId||preview.projectId!==projectId||preview.projectRevision!==auth.projectRevision||preview.expiresAt<Date.now()){studioJson(res,409,{error:'preview_expired',message:'This preview has expired or changed. Create a new preview before running.'});return;}
+              if(request.data.mode==='whole'&&!preview.description.wholeRunAvailable){studioJson(res,409,{error:'whole_run_unavailable',message:preview.description.wholeRunReason??'This flow needs confirmation before each action.'});return;}
+              if(preview.description.hasMutations&&request.data.confirm_mutations!==true){studioJson(res,409,{error:'mutation_confirmation_required',message:'Confirm that this run may perform the listed actions on the test application.'});return;}
+              if(!browserBinding(preview)){studioJson(res,409,{error:'test_context_changed',message:'The dedicated Studio browser, tab, revision, or approved origin changed after preview. Preview again.'});return;}
+              if(studioFlowRecordings.get(auth)?.status==='active'){studioJson(res,409,{error:'recording_active',message:'Stop the current recording before testing a flow.'});return;}
+              const inputs=request.data.inputs??{},declared=new Set(preview.description.inputs.map(input=>input.name));
+              if(Object.keys(inputs).length>20||Object.entries(inputs).some(([name,value])=>!declared.has(name)||typeof value!=='string')){studioJson(res,400,{error:'invalid_inputs',message:'Only declared flow inputs can be entered for this run.'});return;}
+              for(const input of preview.description.inputs)if(input.required&&!inputs[input.name]){studioJson(res,400,{error:'missing_input',message:`Enter the required ${input.name} fixture value before running.`});return;}
+              const runs=studioFlowTestRuns.get(auth)??new Map<string,StudioFlowTestState>();
+              for(const[id,old]of runs)if(old.status!=='running'&&old.finishedAt!==undefined&&old.finishedAt<Date.now()-10*60_000)runs.delete(id);
+              if(studioFlowTestReservations.has(auth)||[...runs.values()].some(run=>run.status==='running')){studioJson(res,409,{error:'test_already_running',message:'Stop or finish the current Studio flow test before starting another.'});return;}
+              const reservation:StudioFlowTestReservation={id:randomUUID(),authId:authId!,projectId,projectRevision:preview.projectRevision,previewId:preview.id};
+              studioFlowTestReservations.set(auth,reservation);
+              const reservationCurrent=()=>studioFlowTestReservations.get(auth)===reservation&&!reservation.cancelled&&studioAuthCurrent(auth,authId,preview.projectRevision)&&auth.selectedProjectId===projectId&&studioFlowTestPreviews.get(auth)?.get(preview.id)===preview&&auth.recordingBrowser===preview.browser&&studioFlowRecordings.get(auth)?.status!=='active'&&browserBinding(preview);
+              preview.used=true;
+              let runtime:Awaited<ReturnType<typeof createWorkflowTestStore>>;
+              try{await options.studioFlowTestPreparationGate?.();runtime=await createWorkflowTestStore(preview.files,projectId,`studio-test-${preview.environmentId}-${randomUUID()}`,project.config);}catch{releaseStudioFlowTestReservation(auth,reservation.id);studioJson(res,422,{error:'draft_unavailable',message:'The exact draft could not be loaded into an isolated in-memory test store.'});return;}
+              if(!reservationCurrent()){await runtime.cleanup().catch(()=>{});releaseStudioFlowTestReservation(auth,reservation.id);studioJson(res,409,{error:'test_context_changed',message:reservation.cancelReason??'The preview, selected project, recording state, or dedicated browser changed while the test copy was being prepared. Preview again.'});return;}
+              let latest;try{latest=await selectedDraftManager(auth).get();}catch{await runtime.cleanup().catch(()=>{});releaseStudioFlowTestReservation(auth,reservation.id);studioJson(res,409,{error:'draft_changed',message:'The saved draft changed while the isolated test copy was being prepared. Preview again.'});return;}
+              if(latest.stale||latest.source_revision!==preview.sourceRevision||latest.draft_revision!==preview.draftRevision||!reservationCurrent()){await runtime.cleanup().catch(()=>{});releaseStudioFlowTestReservation(auth,reservation.id);studioJson(res,409,{error:'test_context_changed',message:'The saved draft, recording state, or dedicated browser changed while the test copy was being prepared. Preview again.'});return;}
+              const dedicated=preview.browser,controller=dedicated.sessionBrowser,runId=randomUUID(),stateHolder={value:undefined as unknown as StudioFlowTestState};reservation.runId=runId;
+              const session={id:`studio-flow-test:${runId}`,get closed(){const current=stateHolder.value;return !!current&&(!isRunCurrent(current)||current.cancelRequested);}};
+              const state:StudioFlowTestState={id:runId,authId:authId!,projectRevision:preview.projectRevision,projectId,preview,mode:request.data.mode,reviewedStepIndex:0,reservationId:reservation.id,session,cancelRequested:false,status:'running',stepAttempts:[],suggestions:[],createdAt:Date.now(),runStore:runtime.store};
+              stateHolder.value=state;runs.set(runId,state);studioFlowTestRuns.set(auth,runs);
+              const manager=selectedDraftManager(auth);
+              const execute=controller.withActionHistorySuppressed(()=>controller.withWorkflowOriginPinned(preview.origin,preview.page,()=>runWorkflow({store:runtime.store,locatorStore:project.store,browser:controller,session,workflowId:preview.workflowId,expectedRevision:controller.revision,role:preview.description.requiredRole,environment:preview.environmentId,inputs,env:{},knowledgeRoot:runtime.knowledgeRoot,authorize:async()=>undefined,includeActions:false,suppressFailureCapture:true,onRunCreated:(created)=>{state.runId=created;},authorizeStep:async(step)=>{
+                if(session.closed)return false;
+                let latest;try{latest=await manager.get();}catch{state.cancelRequested=true;state.stopReason='The draft could not be rechecked.';return false;}
+                if(latest.stale||latest.source_revision!==preview.sourceRevision||latest.draft_revision!==preview.draftRevision){state.cancelRequested=true;state.stopReason='The saved draft changed during the test.';return false;}
+                if(session.closed)return false;
+                if(state.mode==='whole'){
+                  const plan=preview.description.fixedPlan as WorkflowTestReviewedStep[],signature=workflowTestStepSignature(step.workflowStep),expected=plan[state.reviewedStepIndex];
+                  const matches=(candidate:WorkflowTestReviewedStep|undefined)=>candidate?.flowId===step.flowId&&candidate.stepId===step.stepId&&candidate.action===step.action&&candidate.signature===signature;
+                  if(matches(expected)){if(step.action!=='wait')state.reviewedStepIndex++;return true;}
+                  if(expected?.action==='wait'&&matches(plan[state.reviewedStepIndex+1])){state.reviewedStepIndex+=step.action==='wait'?1:2;return true;}
+                  state.errorCode='unreviewed_step';state.stopReason='A step did not match the reviewed fixed plan, so the run stopped.';return false;
+                }
+                if(!['assert','wait','decision'].includes(step.action)){
+                  const confirmationId=randomUUID(),target=step.target?targetDescription(step.target):'the selected test page',revision=controller.revision;
+                  return await new Promise<boolean>(resolve=>{state.pending={id:confirmationId,stepId:step.stepId,flowId:step.flowId,action:step.action.replaceAll('_',' '),target,revision,resolve};});
+                }
+                return true;
+              }})));
+              void execute.then(result=>{
+                const report=state.runId?runtime.store.getRunReport(state.runId):null;
+                state.stepAttempts=((report as any)?.stepAttempts??(result as any)?.step_attempts??[]).slice(0,302).map((item:any)=>({stepId:String(item.stepId??'').slice(0,100),ordinal:item.ordinal,attempt:item.attempt,action:item.action,status:item.status,...(typeof item.durationMs==='number'?{durationMs:item.durationMs}:{}),...(typeof item.errorCode==='string'?{errorCode:item.errorCode}:{})}));
+                const failed=state.stepAttempts.find(item=>item.status==='failed'||item.status==='interrupted');if(failed){state.failedStep=String(failed.stepId);state.errorCode=state.errorCode??String(failed.errorCode??(result as any)?.errorCode??'action_failed');}
+                state.status=(result as any)?.status==='passed'&&!state.cancelRequested?'passed':state.cancelRequested||(result as any)?.status==='interrupted'?'interrupted':'failed';
+                if(!state.errorCode&&typeof (result as any)?.errorCode==='string')state.errorCode=String((result as any).errorCode);
+                for(const proposal of (result as any)?.locator_proposals??[]){
+                  if(state.suggestions.length>=8||typeof proposal?.id!=='string')break;
+                  const saved=runtime.store.getWorkflowLocatorProposal(proposal.id) as any;if(!saved)continue;
+                  try{const locator=JSON.parse(saved.candidate_locator_json),description=targetDescription(locator);if(description&&description!=='Verified target')state.suggestions.push({id:proposal.id,stepId:String(saved.step_id??''),description,locator});}catch{/* Do not expose malformed candidates. */}
+                }
+              }).catch(()=>{state.status=state.cancelRequested?'interrupted':'failed';state.errorCode='action_failed';}).finally(async()=>{
+                state.pending?.resolve(false);state.pending=undefined;state.runStore=undefined;state.finishedAt=Date.now();await runtime.cleanup().catch(()=>{});releaseStudioFlowTestReservation(auth,state.reservationId);
+              });
+              studioJson(res,202,{run_id:runId,status:'running',draft_revision:preview.draftRevision,workflow_id:preview.workflowId});return;
+            }
+            if(req.method==='GET'&&requestPath==='/studio/api/flow-test/status'){
+              if(inputUrl.searchParams.get('project_id')!==projectId){studioJson(res,409,{error:'project_changed'});return;}
+              const id=inputUrl.searchParams.get('run_id')??'',run=studioFlowTestRuns.get(auth)?.get(id);
+              if(!run||run.projectId!==projectId||run.authId!==authId){studioJson(res,404,{error:'run_not_found'});return;}
+              if(run.status==='running'&&!isRunCurrent(run))cancelStudioFlowTests(auth,'The selected project, browser tab, or approved test origin changed.');
+              const attempts=run.stepAttempts.length?run.stepAttempts:((run.runId&&run.runStore?.getRunReport(run.runId) as any)?.stepAttempts??[]).slice(0,302).map((item:any)=>({stepId:String(item.stepId??'').slice(0,100),ordinal:item.ordinal,attempt:item.attempt,action:item.action,status:item.status,...(typeof item.durationMs==='number'?{durationMs:item.durationMs}:{}),...(typeof item.errorCode==='string'?{errorCode:item.errorCode}:{})}));
+              const failed=run.failedStep?undefined:attempts.find((item:any)=>item.status==='failed'||item.status==='interrupted');
+              const messages:Record<string,string>={target_invalid:'This target did not resolve to exactly one verified control. Review the ranked locator suggestions and update the draft.',timeout:'This step did not finish before its saved timeout.',precondition_failed:'The flow precondition or expected screen did not match the selected test page.',assertion_failed:'A verification failed. Review the exact step before changing the draft.',missing_variable:'A required flow value was not available at this step.',navigation_denied:'The flow tried to leave the approved test origin.',revision_conflict:'The saved flow or browser changed. Preview the exact draft again.',unreviewed_step:'A step did not match the reviewed fixed plan. Preview the current saved draft before running again.',approval_denied:'The action was declined. The flow stopped at this step.',interrupted:run.stopReason??'The test was stopped before another step could run.',action_failed:'The action failed. Review this exact step and its locator before trying again.'};
+              const code=run.errorCode??(failed as any)?.errorCode;
+              studioJson(res,200,{run_id:run.id,status:run.status,workflow_id:run.preview.workflowId,draft_revision:run.preview.draftRevision,step_attempts:attempts,failed_step_id:run.failedStep??(failed?String((failed as any).stepId):undefined),error_code:code,error_message:code?messages[code]??messages.action_failed:undefined,pending_confirmation:run.pending?{confirmation_id:run.pending.id,flow_id:run.pending.flowId,step_id:run.pending.stepId,action:run.pending.action,target:run.pending.target}:undefined,locator_suggestions:run.suggestions.map(item=>({id:item.id,step_id:item.stepId,description:item.description})),stop_reason:run.stopReason});return;
+            }
+            if(requestPath==='/studio/api/flow-test/confirm'||requestPath==='/studio/api/flow-test/stop'||requestPath==='/studio/api/flow-test/locator-preview'){
+              if(!requireSameOriginWrite())return;
+              let body:unknown;try{body=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+              const request=z.object({project_id:z.string().min(1).max(120),run_id:z.string().uuid(),...(requestPath.endsWith('/confirm')?{confirmation_id:z.string().uuid(),approved:z.boolean()}:requestPath.endsWith('/locator-preview')?{suggestion_id:z.string().uuid()}:{} )}).strict().safeParse(body);
+              if(!request.success||request.data.project_id!==projectId){studioJson(res,400,{error:'invalid_request',message:'Choose the current Studio test run.'});return;}
+              const actionRequest=request.data as any,run=studioFlowTestRuns.get(auth)?.get(actionRequest.run_id);if(!run||run.authId!==authId||run.projectId!==projectId){studioJson(res,404,{error:'run_not_found'});return;}
+              if(requestPath.endsWith('/stop')){if(run.status==='running'){run.cancelRequested=true;run.stopReason='Stopped by you.';const pending=run.pending;run.pending=undefined;pending?.resolve(false);}studioJson(res,200,{run_id:run.id,status:run.status==='running'?'stopping':run.status,message:'Stop requested. The current bounded action may finish before the flow stops.'});return;}
+              if(requestPath.endsWith('/confirm')){
+                const pending=run.pending;if(run.status!=='running'||!pending||pending.id!==actionRequest.confirmation_id){studioJson(res,409,{error:'confirmation_expired',message:'That step confirmation is no longer current. Review the live run status.'});return;}
+                if(!isRunCurrent(run)||run.preview.browser.sessionBrowser.revision!==pending.revision){run.cancelRequested=true;run.stopReason='The selected browser or test origin changed before this step was confirmed.';run.pending=undefined;pending.resolve(false);studioJson(res,409,{error:'test_context_changed',message:'The test browser changed. The flow was stopped.'});return;}
+                const latest=await selectedDraftManager(auth).get();if(latest.stale||latest.source_revision!==run.preview.sourceRevision||latest.draft_revision!==run.preview.draftRevision){run.cancelRequested=true;run.stopReason='The saved draft changed before this step was confirmed.';run.pending=undefined;pending.resolve(false);studioJson(res,409,{error:'draft_changed',message:run.stopReason});return;}
+                run.pending=undefined;pending.resolve(actionRequest.approved);studioJson(res,200,{run_id:run.id,approved:actionRequest.approved});return;
+              }
+              const suggestion=run.suggestions.find(item=>item.id===actionRequest.suggestion_id);
+              if(!suggestion||run.status!=='failed'||run.failedStep!==suggestion.stepId||!isRunCurrent(run)){studioJson(res,409,{error:'suggestion_expired',message:'This locator suggestion is no longer tied to the failed step and approved test page.'});return;}
+              try{await run.preview.browser.sessionBrowser.previewLocator(suggestion.locator as any);studioJson(res,200,{highlighted:true,message:'The matching control is highlighted briefly in the dedicated Studio browser.'});}catch(error){const reason=error instanceof Error?error.message:'';const safe=/^Locator is (?:missing|ambiguous|not visible)/.test(reason)?reason:'Could not preview this locator on the dedicated Studio browser.';studioJson(res,409,{error:'locator_preview_failed',message:safe});}return;
+            }
+            studioJson(res,404,{error:'not_found'});return;
+          }
           if(req.method==='GET'&&requestPath==='/studio/api/flow-recording'){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
             const authId=studioCookie(req),revision=auth.projectRevision;
@@ -1009,6 +1172,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(!studioAuthCurrent(auth,authId,revision)||!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before recording.'});return;}
               const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
               let recording=studioFlowRecordings.get(auth);
+              if(action==='start'&&(studioFlowTestReservations.has(auth)||[...(studioFlowTestRuns.get(auth)?.values()??[])].some(run=>run.status==='running'))){studioJson(res,409,{error:'flow_test_active',message:'Stop the active Studio flow test before starting a recording.'});return;}
               if(action==='preview'){
                 if(!verifiedPreviewTarget){studioJson(res,400,{error:'invalid_request',message:'Choose a verified locator to preview.'});return;}
                 const candidate=studioFlowRecordingCandidates.get(auth)?.get(body.browser_session_id),active=studioBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
