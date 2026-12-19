@@ -1,4 +1,5 @@
 import { isKnowledgeSource, isWorkflowJson, parseKnowledgeSource } from './source-format.js';
+import { FLOW_GROUPS_SOURCE, MAX_GROUP_METADATA_BYTES, validateFlowGroups } from './flow-groups.js';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -117,12 +118,15 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
   try { all = await walk(root); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 
   const rawDocs: Doc[] = [];
+  let groupMetadata: unknown;
   for (const file of all) {
     if (!(await lstat(file)).isFile()) continue;
     const text = await readFile(file, 'utf8');
-    if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new Error('Knowledge document is too large');
+    const isGroups = toPosixRelative(root, file) === FLOW_GROUPS_SOURCE;
+    if (Buffer.byteLength(text, 'utf8') > (isGroups ? MAX_GROUP_METADATA_BYTES : 1_048_576)) throw new Error('Knowledge document is too large');
     let raw: unknown;
     try { raw = parseKnowledgeSource(file, text); } catch { throw new Error('Knowledge document could not be parsed safely'); }
+    if (isGroups) { groupMetadata = validateFlowGroups(raw); continue; }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (isWorkflowJson(file) && (raw as any).kind !== 'workflow') || typeof (raw as any).kind !== 'string' || !knowledgeDocumentSchemas[(raw as any).kind]) {
       throw new Error('Invalid or unsupported knowledge document');
     }
@@ -133,6 +137,7 @@ export async function reconcile(root: string, store: Store, writer: LearningWrit
     rawDocs.push({file,doc:parsed,hash:rawHash});
   }
 
+  if (groupMetadata !== undefined) validateFlowGroups(groupMetadata, new Set(rawDocs.filter(entry => entry.doc.kind === 'workflow').map(entry => String(entry.doc.id))));
   const validatedDocs:ValidatedDoc[]=[];
   for(const entry of rawDocs){
     const sourcePath=toPosixRelative(root,entry.file),schema=knowledgeDocumentSchemas[entry.doc.kind]!;
@@ -323,16 +328,25 @@ function syntaxDetail(error:unknown, json:boolean, text:string):KnowledgeValidat
 
 /** Validate a complete virtual knowledge tree without writing it to disk. */
 export async function validateKnowledgeContents(contents:Array<{path:string;content:string}>):Promise<number>{
-  if(contents.length>4096)throw new Error('Knowledge tree has too many documents');
+  if(contents.length>8192)throw new Error('Knowledge tree has too many documents');
   const docs: Doc[] = [];
+  let groupMetadata: unknown;
+  const inputPaths = new Set<string>();
   for (const entry of contents) {
     const {path:sourcePath,content:text}=entry;
     if(!sourcePath||path.isAbsolute(sourcePath)||sourcePath.includes('\\')||sourcePath.split('/').some(segment=>!segment||segment==='.'||segment==='..'))throw new KnowledgeContentValidationError('knowledge','invalid_path',[{message:'A knowledge file path is not project-relative.'}]);
     if(!isKnowledgeSource(sourcePath))throw new KnowledgeContentValidationError(sourcePath,'invalid_extension',[{message:'Use YAML for knowledge or JSON under workflows.'}]);
-    if (Buffer.byteLength(text, 'utf8') > 1_048_576) throw new KnowledgeContentValidationError(sourcePath,'file_too_large',[{message:'This knowledge file exceeds the validation size limit.'}]);
+    if(inputPaths.has(sourcePath))throw new KnowledgeContentValidationError(sourcePath,'duplicate_path',[{message:'This file appears twice in the project draft.'}]);
+    inputPaths.add(sourcePath);
+    if (Buffer.byteLength(text, 'utf8') > (sourcePath === FLOW_GROUPS_SOURCE ? MAX_GROUP_METADATA_BYTES : 1_048_576)) throw new KnowledgeContentValidationError(sourcePath,'file_too_large',[{message:'This knowledge file exceeds the validation size limit.'}]);
     let raw: unknown;
     const json=isWorkflowJson(sourcePath);
     try { raw = parseKnowledgeSource(sourcePath, text); } catch (error) { throw new KnowledgeContentValidationError(sourcePath,json?'invalid_json':'invalid_yaml',[syntaxDetail(error,json,text)]); }
+    if (sourcePath === FLOW_GROUPS_SOURCE) {
+      try { groupMetadata = validateFlowGroups(raw); }
+      catch (error) { throw new KnowledgeContentValidationError(sourcePath,'invalid_document',[{message: error instanceof Error ? error.message : 'Invalid flow groups.'}]); }
+      continue;
+    }
     const kind=raw&&typeof raw==='object'&&!Array.isArray(raw)?(raw as {kind?:unknown}).kind:undefined;
     if (typeof kind!=='string'||!Object.hasOwn(knowledgeDocumentSchemas,kind)||json&&kind!=='workflow')throw new KnowledgeContentValidationError(sourcePath,'unsupported_document',[{message:'Choose a supported knowledge document kind for this file.',field_path:['kind']}]);
     try { const doc=knowledgeDocumentSchemas[kind]!.parse(raw);docs.push({file:sourcePath,doc,hash:createHash('sha256').update(text).digest('hex')}); }
@@ -345,6 +359,10 @@ export async function validateKnowledgeContents(contents:Array<{path:string;cont
     const key=`${entry.doc.kind}:${entry.doc.id}`;
     if(byKey.has(key))throw new KnowledgeContentValidationError(entry.file,'duplicate_id',[{message:'This ID is already used by another document of the same kind.',field_path:['id']}]);
     byKey.set(key,entry);
+  }
+  if (groupMetadata !== undefined) {
+    try { validateFlowGroups(groupMetadata, new Set(docs.filter(entry => entry.doc.kind === 'workflow').map(entry => String(entry.doc.id)))); }
+    catch (error) { throw new KnowledgeContentValidationError(FLOW_GROUPS_SOURCE,'invalid_reference',[{message: error instanceof Error ? error.message : 'Invalid group assignment.'}]); }
   }
   for(const entry of docs){
     const {doc,file}=entry;

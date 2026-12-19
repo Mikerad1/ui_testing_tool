@@ -1,9 +1,10 @@
 import { formatWorkflowJson, isKnowledgeSource, isWorkflowJson, parseKnowledgeSource } from '../knowledge/source-format.js';
+import { FLOW_GROUPS_PATH, MAX_GROUP_METADATA_BYTES, assignFlowGroup, validateFlowGroups } from '../knowledge/flow-groups.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ZodError } from 'zod';
-import { parse } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { parseCoordinationRules } from '../security/coordination.js';
 import { parseConfigYaml } from '../config/config.js';
 import { KnowledgeContentValidationError, validateKnowledgeContents } from '../knowledge/reconcile.js';
@@ -15,9 +16,11 @@ function draftFilename(logical: string, index: number): string {
   const basename = logical === 'config' ? 'config.yaml' : logical.split('/').at(-1)!;
   return `${index}-${basename.replace(/[^a-z0-9_.-]/gi, '_').slice(-150)}`;
 }
-const MAX_FILES = 512;
+const MAX_FILES = 8192;
 const MAX_FILE_BYTES = 256 * 1024;
-const MAX_TOTAL_BYTES = 768 * 1024;
+const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_JOURNAL_BYTES = 32 * 1024 * 1024;
+const fileLimit = (logical: string) => logical === FLOW_GROUPS_PATH ? MAX_GROUP_METADATA_BYTES : MAX_FILE_BYTES;
 type Change = { path: string; content: string | null };
 type SavedDraft = { schema_version: 1; base_revision: string; changes: Change[] };
 type TransactionManifest = { schema_version: 1; transaction_id: string; project_root_realpath: string; config_target: string; knowledge_root: string; changes: Array<{ path: string; existed: boolean; old_hash: string | null; new_hash: string | null; old_mode: number | null; new_mode: number | null }> };
@@ -111,12 +114,12 @@ async function walkKnowledge(root: string, directory: string, files: SourceFiles
       const rel = path.relative(root, absolute).split(path.sep).join('/');
       if (!isKnowledgeSource(rel)) continue;
       const info = await lstat(absolute);
-      if (info.size > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', `knowledge/${rel} is larger than the Studio draft limit.`);
+      if (info.size > fileLimit(`knowledge/${rel}`)) throw new StudioDraftError(413, 'file_too_large', `knowledge/${rel} is larger than the Studio draft limit.`);
       budget.bytes += info.size;
-      if (budget.bytes > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'source_too_large', 'Project files exceed the 768 KiB Studio limit.');
+      if (budget.bytes > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'source_too_large', 'Project files exceed the 64 MiB Studio limit.');
       files.set(`knowledge/${rel}`, { absolute, content: await readFile(absolute, 'utf8'), mode: info.mode & 0o777 });
     }
-    if (files.size > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', 'Studio supports at most 512 files per project.');
+    if (files.size > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', `Studio supports at most ${MAX_FILES} files per project.`);
   }
 }
 
@@ -184,7 +187,7 @@ export class StudioDraftManager {
             const file = await assertNoSymlinkPath(this.projectRoot, `.umb/studio-drafts/${index.generation}/${draftFilename(logical, number)}`, false);
             const stat = await lstat(file);
             bytes += stat.size;
-            if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES || bytes > MAX_TOTAL_BYTES) throw new Error('draft file');
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.size > fileLimit(logical) || bytes > MAX_TOTAL_BYTES) throw new Error('draft file');
             content = await readFile(file, 'utf8');
           }
           changes.push({ path: logical, content });
@@ -204,7 +207,7 @@ export class StudioDraftManager {
         seen.add(pathname);
         if (typeof change.content === 'string') {
           const bytes = Buffer.byteLength(change.content, 'utf8');
-          if (bytes > MAX_FILE_BYTES) throw new Error('file-size');
+          if (bytes > fileLimit(pathname)) throw new Error('file-size');
           total += bytes;
         }
       }
@@ -372,14 +375,14 @@ export class StudioDraftManager {
     let text: string;
     try {
       const info = await lstat(manifestPath);
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 64 * 1024) throw new StudioDraftError(503, 'recovery_required', 'Studio could not safely read its local recovery record. Keep the record and recovery files, then resolve it before restarting.');
+      if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_JOURNAL_BYTES) throw new StudioDraftError(503, 'recovery_required', 'Studio could not safely read its local recovery record. Keep the record and recovery files, then resolve it before restarting.');
       text = await readFile(manifestPath, 'utf8');
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { this.recovered = true; return false; } throw error; }
     let manifest: TransactionManifest;
     try {
       const value = JSON.parse(text) as TransactionManifest;
-      if (Buffer.byteLength(text, 'utf8') > 64 * 1024 || value.schema_version !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.transaction_id)
+      if (Buffer.byteLength(text, 'utf8') > MAX_JOURNAL_BYTES || value.schema_version !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.transaction_id)
         || typeof value.project_root_realpath !== 'string' || typeof value.config_target !== 'string' || typeof value.knowledge_root !== 'string'
         || !Array.isArray(value.changes) || value.changes.length > MAX_FILES
         || Object.keys(value).some(key => !['schema_version','transaction_id','project_root_realpath','config_target','knowledge_root','changes'].includes(key))) throw new Error('shape');
@@ -638,7 +641,7 @@ export class StudioDraftManager {
       if (typeof body.base_revision !== 'string' || !(body.draft_revision === null || typeof body.draft_revision === 'string') || !Array.isArray(body.changes)) {
         throw new StudioDraftError(400, 'invalid_request', 'Draft revision or file list is invalid.');
       }
-      if (body.changes.length > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', 'A Studio draft may contain at most 512 files.');
+      if (body.changes.length > MAX_FILES) throw new StudioDraftError(413, 'too_many_files', `A Studio draft may contain at most ${MAX_FILES} files.`);
       const source = await this.source(), existing = await this.saved();
       if (source.revision !== body.base_revision || (existing && existing.base_revision !== source.revision)) {
         throw new StudioDraftError(409, 'source_changed', 'Project files changed since this draft began. Reload before editing.', { source_revision: source.revision });
@@ -653,7 +656,7 @@ export class StudioDraftManager {
         if (pathname === 'config' && content === null) throw new StudioDraftError(400, 'required_file', 'Project config cannot be deleted.');
         if (content !== null && typeof content !== 'string') throw new StudioDraftError(400, 'invalid_request', 'Draft content must be text or a knowledge-file deletion.');
         if (typeof content === 'string') {
-          const bytes = Buffer.byteLength(content, 'utf8'); if (bytes > MAX_FILE_BYTES) throw new StudioDraftError(413, 'file_too_large', 'Draft file exceeds the 256 KiB limit.');
+          const bytes = Buffer.byteLength(content, 'utf8'); if (bytes > fileLimit(pathname)) throw new StudioDraftError(413, 'file_too_large', 'Draft file exceeds the Studio size limit.');
           total += bytes;
         }
         if (Object.keys(entry).some(key => !['path', 'content'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Draft file entry contains unsupported fields.');
@@ -661,7 +664,7 @@ export class StudioDraftManager {
         if (!source.files.has(pathname) && content === null) throw new StudioDraftError(400, 'missing_file', 'Only an existing knowledge file can be deleted.');
         if ((source.files.get(pathname)?.content ?? null) !== content) changes.push({ path: pathname, content: content as string | null });
       }
-      if (total > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'draft_too_large', 'Draft files exceed the 768 KiB total limit.');
+      if (total > MAX_TOTAL_BYTES) throw new StudioDraftError(413, 'draft_too_large', 'Draft files exceed the 64 MiB total limit.');
       if (Object.keys(body).some(key => !['base_revision', 'draft_revision', 'changes', 'project_id'].includes(key))) throw new StudioDraftError(400, 'invalid_request', 'Draft update contains unsupported fields.');
       const draft = changes.length ? { schema_version: DRAFT_SCHEMA as 1, base_revision: source.revision, changes: changes.sort((a, b) => a.path.localeCompare(b.path)) } : null;
       if(guard&&!guard())throw new StudioDraftError(409,'project_changed','The selected project changed while this draft was being prepared. Reload Studio before importing.');
@@ -693,6 +696,17 @@ export class StudioDraftManager {
       }
       if (input.action === 'delete' && published) changes.set(pathname, null);
       else changes.delete(pathname);
+      const groupSource=source.files.get(FLOW_GROUPS_PATH)?.content;
+      const groupContent=changes.has(FLOW_GROUPS_PATH)?changes.get(FLOW_GROUPS_PATH):groupSource;
+      if(groupContent){
+        const groups=validateFlowGroups(parse(groupContent,{uniqueKeys:true,maxAliasCount:25}));
+        const original=groupSource?validateFlowGroups(parse(groupSource,{uniqueKeys:true,maxAliasCount:25})):null;
+        const priorGroup=original&&Object.hasOwn(original.memberships,input.workflow_id)?original.memberships[input.workflow_id]:undefined;
+        const targetGroup=input.action==='restore'&&priorGroup&&groups.groups.some(group=>group.id===priorGroup)?priorGroup:null;
+        const updated=assignFlowGroup(groups,input.workflow_id,targetGroup);
+        if(original&&JSON.stringify(updated)===JSON.stringify(original))changes.delete(FLOW_GROUPS_PATH);
+        else changes.set(FLOW_GROUPS_PATH,stringify(updated,{lineWidth:0}));
+      }
       const next = [...changes].map(([path, content]) => ({ path, content })).sort((a, b) => a.path.localeCompare(b.path));
       const validation = await this.validate(this.merged(source.files, next), source.files, true);
       if (input.action === 'delete' && !validation.valid) {
@@ -726,10 +740,10 @@ export class StudioDraftManager {
         if(Object.keys(entry).some(key=>!['path','content'].includes(key))||proposed.has(pathname)||!(content===null||typeof content==='string'))throw new StudioDraftError(400,'invalid_request','Draft preview contains an invalid or duplicate file.');
         if(pathname==='config'&&content===null)throw new StudioDraftError(400,'required_file','Project config cannot be deleted.');
         if(!source.files.has(pathname)&&content===null)throw new StudioDraftError(400,'missing_file','Only an existing knowledge file can be removed.');
-        if(typeof content==='string'){const size=Buffer.byteLength(content,'utf8');if(size>MAX_FILE_BYTES)throw new StudioDraftError(413,'file_too_large','Draft file exceeds the 256 KiB limit.');total+=size;}
+        if(typeof content==='string'){const size=Buffer.byteLength(content,'utf8');if(size>fileLimit(pathname))throw new StudioDraftError(413,'file_too_large','Draft file exceeds the Studio size limit.');total+=size;}
         proposed.set(pathname,content);
       }
-      if(total>MAX_TOTAL_BYTES)throw new StudioDraftError(413,'draft_too_large','Draft files exceed the 768 KiB total limit.');
+      if(total>MAX_TOTAL_BYTES)throw new StudioDraftError(413,'draft_too_large','Draft files exceed the 64 MiB total limit.');
       const changes=new Map((existing?.changes??[]).map(change=>[change.path,change.content]));
       for(const [pathname,content] of proposed){if((source.files.get(pathname)?.content??null)===content)changes.delete(pathname);else changes.set(pathname,content);}
       const merged=[...changes].map(([path,content])=>({path,content}));
@@ -810,7 +824,9 @@ export class StudioDraftManager {
         if (latest.revision !== source.revision) throw new StudioDraftError(409, 'source_changed', 'Project files changed while publishing. Nothing was applied.', { source_revision: latest.revision });
         manifestPath = await this.transactionPath();
         manifestTemp = `${manifestPath}.${transactionId}.tmp`;
-        await writeFile(manifestTemp, JSON.stringify(manifest), { flag: 'wx', mode: 0o600 });
+        const journal = JSON.stringify(manifest);
+        if (Buffer.byteLength(journal, 'utf8') > MAX_JOURNAL_BYTES) throw new StudioDraftError(413, 'journal_too_large', 'Publish recovery record exceeds the Studio limit.');
+        await writeFile(manifestTemp, journal, { flag: 'wx', mode: 0o600 });
         await rename(manifestTemp, manifestPath);
         manifestTemp = undefined;
         transactionRecorded = true;

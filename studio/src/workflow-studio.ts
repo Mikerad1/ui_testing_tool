@@ -7,6 +7,8 @@ import { ChangeDetectionStrategy, Component, ElementRef, EventEmitter, HostListe
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
 import { FlowSharingComponent } from './flow-sharing';
+import { FlowGroupsRailComponent, dumpFlowGroups, readFlowGroups } from './flow-groups-rail';
+import { FLOW_GROUPS_PATH, emptyFlowGroups, type FlowGroups } from '../../src/knowledge/flow-groups.js';
 import { KnowledgeStudioComponent } from './knowledge-studio';
 import { readKnowledgeRecords } from './knowledge-model';
 import { RuntimeConfigurationComponent } from './runtime-configuration';
@@ -48,7 +50,7 @@ const pageGroups = [
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
+  imports: [CommonModule, Button, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './workflow-orienteering.css',
   template: `
@@ -154,16 +156,10 @@ const pageGroups = [
       </dialog>
       <div class="workbench">
         <aside class="flow-rail" aria-label="Project flows">
-          <div class="rail-heading"><span>PROJECT FLOWS</span><button class="new-flow" type="button" (click)="newFlow()" [disabled]="busy()" aria-label="Create a flow">+</button></div>
-          <div class="flow-list">
-            @for (flow of flows(); track flow.path) {
-              <button type="button" class="flow-link" [class.active]="flow.path === selectedPath()" (click)="selectFlow(flow.path)" [disabled]="busy()" [attr.aria-current]="flow.path === selectedPath() ? 'page' : null">
-                <span class="flow-icon" aria-hidden="true">{{flow.doc.name.slice(0, 1).toUpperCase()}}</span>
-                <span class="flow-copy"><b>{{flow.doc.name}}</b><small>{{flow.doc.id}}</small></span>
-                @if (flow.isDraft) { <span class="flow-version">Draft</span> }
-              </button>
-            } @empty { <p class="rail-empty">{{snapshot()?.workflow_deletions?.length ? 'No workflows available to edit.' : 'No workflows in this project yet.'}}</p> }
-          </div>
+          <umb-flow-groups-rail [groups]="flowGroupState().data" [flows]="flows()" [selectedPath]="selectedPath()"
+            [busy]="busy()" [editingDisabled]="busy() || dirty() || !snapshot() || !!snapshot()?.stale || !!flowGroupState().error"
+            (selectFlow)="selectFlow($event)" (newFlow)="newFlow()" (groupsChanged)="saveFlowGroups($event)" (exportGroup)="shareFlowGroup($event)" />
+          @if (flowGroupState().error) { <p role="alert">{{flowGroupState().error}}</p> }
           <section class="run-attention" aria-labelledby="run-attention-title">
             <div class="run-attention-heading"><h2 id="run-attention-title">Needs attention</h2><span>{{blockedRuns().length}}</span></div>
             <div class="run-attention-list">
@@ -402,7 +398,8 @@ const pageGroups = [
         <umb-flow-recording [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" [branchRequest]="branchCaptureRequest()" (updated)="onRecordedFlowSaved($event)"></umb-flow-recording>
       </section>
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'sharing'" aria-labelledby="studio-page-title">
-        <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()" (imported)="onBundleImported($event)"></umb-flow-sharing>
+        <umb-flow-sharing [projectId]="projectId" [workflowId]="doc()?.id ?? ''" [snapshot]="snapshot()" [layout]="points()" [dirty]="dirty()"
+          [groupId]="exportGroupId()" [groups]="flowGroupState().data.groups" (imported)="onBundleImported($event)"></umb-flow-sharing>
       </section>
       <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'discovery'" aria-labelledby="studio-page-title">
         <umb-screen-discovery [projectId]="projectId" [snapshot]="snapshot()" [disabled]="dirty()" (updated)="onKnowledgeUpdated($event)" (currentChoices)="onCurrentChoices($event)"></umb-screen-discovery>
@@ -497,6 +494,11 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly validation = signal<StudioValidation | null>(null);
   readonly doc = signal<WorkflowDoc | null>(null);
   readonly selectedPath = signal('');
+  readonly exportGroupId = signal('');
+  readonly flowGroupState = computed(() => {
+    try { return { data: readFlowGroups(this.snapshot()?.files ?? []), error: '' }; }
+    catch (error) { return { data: emptyFlowGroups(), error: error instanceof Error ? error.message : 'Could not read flow groups.' }; }
+  });
   readonly selectedStepId = signal('');
   readonly deleteTarget = signal<{ path: string; id: string; name: string; saved: boolean; published: boolean; hasEdits: boolean; callers: string[] } | null>(null);
   readonly dirty = signal(false);
@@ -613,6 +615,7 @@ export class WorkflowStudioComponent implements OnChanges {
     this.focusPageHeading();
   }
   ngOnChanges(): void {
+    this.exportGroupId.set('');
     this.page.set(this.readPageFromLocation());
     if (this.projectId) void this.load();
   }
@@ -761,6 +764,22 @@ export class WorkflowStudioComponent implements OnChanges {
     for (const deleted of state.deletions) changes.set(deleted, null);
     changes.set(path, content);
     return [...changes].map(([filePath, fileContent]) => ({ path: filePath, content: fileContent }));
+  }
+  shareFlowGroup(id: string): void {
+    if (this.dirty() || this.busy()) return;
+    this.exportGroupId.set(id); this.openPage('sharing');
+  }
+  async saveFlowGroups(groups: FlowGroups): Promise<void> {
+    const state=this.snapshot();
+    if (!state || state.stale || this.dirty() || this.busy()) return;
+    this.busy.set(true); this.error.set(''); this.notice.set('');
+    try {
+      const result=await this.api.save({base_revision:state.source_revision,draft_revision:state.draft_revision,changes:this.mergedDraftChanges(FLOW_GROUPS_PATH,dumpFlowGroups(groups))},this.projectId);
+      const refreshed=await this.api.get();
+      this.onKnowledgeUpdated(refreshed);
+      this.notice.set(result.validation.valid?'Group changes saved as a draft. Publish to share them with the project.':'Group changes saved. Resolve the draft validation issues before publishing.');
+    } catch(error) { this.error.set(error instanceof Error?error.message:'Could not save flow groups.'); }
+    finally { this.busy.set(false); }
   }
   setWorkflowField(key: string, value: string): void { this.mutate(doc => { (doc as any)[key] = value; }); }
   setOptionalWorkflowField(key: string, value: string): void { this.mutate(doc => { if (value.trim()) doc[key] = value.trim(); else delete doc[key]; }); }

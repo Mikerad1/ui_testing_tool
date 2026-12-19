@@ -11,6 +11,8 @@ import { loadConfig } from '../src/config/config.js';
 import { StudioDraftError, StudioDraftManager } from '../src/studio/drafts.js';
 import { serve } from '../src/mcp/server.js';
 import type { Config } from '../src/config/config.js';
+import { parse, stringify } from 'yaml';
+import { FLOW_GROUPS_PATH, addFlowGroup, assignFlowGroup, emptyFlowGroups, removeFlowGroup, type FlowGroups } from '../src/knowledge/flow-groups.js';
 
 const configText = `# Keep this existing YAML formatting.\nversion: 1\nproject:\n  id: demo\n  name: Demo app\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: 7317\n  auth:\n    mode: none\nmemory:\n  database: ./.umb/memory.sqlite\nknowledge:\n  path: ./knowledge\n`;
 const appYaml = `schema_version: 1\nkind: application\nid: demo-app\nname: Demo application\n`;
@@ -33,6 +35,42 @@ const freePort = async () => {
   const server = createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const port = (server.address() as { port: number }).port; await new Promise<void>(resolve => server.close(() => resolve())); return port;
 };
+
+test('group drafts publish separately and workflow deletion restores its group assignment', async () => {
+  let activations = 0;
+  const f = await fixture({ activateKnowledge: async () => { activations++; } });
+  const flowPath = 'knowledge/workflows/main.json';
+  const flow = JSON.stringify({ schema_version: 1, kind: 'workflow', id: 'main', name: 'Main', steps: [{ id: 'open', action: 'navigate', path: '/' }] });
+  try {
+    await mkdir(path.join(f.knowledgeRoot, 'workflows'));
+    await writeFile(path.join(f.knowledgeRoot, 'workflows', 'main.json'), flow);
+    let groups = addFlowGroup(emptyFlowGroups(), 'root', 'Root', null);
+    groups = addFlowGroup(groups, 'child', 'Child', 'root');
+    groups = assignFlowGroup(groups, 'main', 'child');
+    const initial = await f.manager.get();
+    const saved = await save(f.manager, initial.source_revision, [{ path: FLOW_GROUPS_PATH, content: stringify(groups) }]);
+    assert.equal(saved.validation.valid, true);
+    assert.equal(activations, 0);
+    await f.manager.publish({ base_revision: initial.source_revision, draft_revision: saved.draft_revision });
+    assert.equal(activations, 1);
+    const published = await f.manager.get();
+    const change = (action: 'delete' | 'restore', state: typeof published) => f.manager.changeWorkflowDeletion({ action, path: flowPath, workflow_id: 'main', base_revision: state.source_revision, draft_revision: state.draft_revision }, () => true);
+    await change('delete', published);
+    const deleted = await f.manager.get();
+    assert.equal(deleted.validation.valid, true);
+    assert.equal((parse(deleted.files.find(f => f.path === FLOW_GROUPS_PATH)!.content) as FlowGroups).memberships.main, undefined);
+    await change('restore', deleted);
+    const restored = await f.manager.get();
+    assert.equal((parse(restored.files.find(f => f.path === FLOW_GROUPS_PATH)!.content) as FlowGroups).memberships.main, 'child');
+    const promoted = removeFlowGroup(groups, 'child');
+    const updated = await save(f.manager, restored.source_revision, [{ path: FLOW_GROUPS_PATH, content: stringify(promoted) }], restored.draft_revision);
+    assert.equal(updated.validation.valid, true);
+    await f.manager.publish({ base_revision: restored.source_revision, draft_revision: updated.draft_revision });
+    const disk = parse(await readFile(path.join(f.knowledgeRoot, 'flow-groups.yaml'), 'utf8')) as FlowGroups;
+    assert.equal(disk.memberships.main, 'root');
+    assert.equal(disk.groups.length, 1);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
 
  test('drafts preserve untouched legacy YAML, publish a stable disk revision, and activate knowledge once', async () => {
   const f = await fixture(); let activations = 0;

@@ -382,6 +382,10 @@ The root `npm run build` and `npm run typecheck` remain Node/UMB-only for existi
 
 Use the Studio sidebar (or **Navigate** on smaller windows) to switch between Flows, Recording, Import / export, Screen discovery, Project knowledge, Runtime config, QA history, QA policy, and Coordination. Switching pages keeps unsaved edits in the open workspace. Select **Shared instance** for instance-wide settings when running in instance mode.
 
+In **Flows**, use **+ Group** to create a group, then use its menu to add subgroups, rename, move, delete, or export it. Each flow belongs to one group or remains ungrouped. Deleting a group moves its direct flows and subgroups to its parent, or to the top level for a root group. Conflicting subgroup names receive a number. Group changes are saved as Studio drafts in `flow-groups.yaml` under the configured knowledge root and take effect when published.
+
+Use **Export group** or choose a group in **Import / export** to download its hierarchy, flows, and transitive flow and screen dependencies. Group bundles support up to 1,000 flows, 2,048 screens, and 16 MiB of JSON. On import, Studio asks how to handle existing groups and flow placements, then validates the result as a draft for explicit publication. Existing single-flow bundles remain supported.
+
 Select **Open project browser** in the Studio app bar to launch or return to your browser for the selected project. Use it for **Screen discovery** or **Recording** without starting an agent test. It stays open when you switch Studio pages; switching projects or signing out closes it. Agents using MCP keep their own browser sessions.
 
 In **Flows**, select a step and set **Timeout (ms)** to give it more time during replay. For two minutes, enter `120000`. Blank uses the 30-second default, and the maximum is `300000` (5 minutes). Steps share a five-minute flow-run budget. An MCP client may also have its own request timeout.

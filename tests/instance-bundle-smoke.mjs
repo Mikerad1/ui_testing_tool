@@ -109,7 +109,7 @@ try{
     await page.getByRole('heading',{name:/Choose a project/}).waitFor();await page.locator('.project-row').click();await page.getByRole('button',{name:'Open project',exact:true}).click();
     const studio=page.getByRole('region',{name:'Workflow studio',exact:true});
     await studio.getByRole('heading',{name:'Flows',exact:true}).waitFor();
-    await studio.getByRole('button',{name:/Check readiness/}).waitFor();
+    await studio.getByRole('button',{name:'Check readiness check-ready',exact:true}).waitFor();
     await studio.getByRole('button',{name:'Check the page: verify-ready',exact:true}).waitFor();
     await studio.getByRole('link',{name:'Recording',exact:true}).click();
     await studio.getByRole('heading',{name:'Recording',level:1}).waitFor();
