@@ -4,8 +4,12 @@ import { Button } from '@ui-sdk/angular/button';
 import { mergeDraftChanges, readKnowledgeRecords } from './knowledge-model';
 import { StudioDraftApi, type StudioDraftSnapshot } from './draft-validation';
 import { dumpWorkflow, type WorkflowDoc } from './flow-model';
-import type { WorkflowLocatorCandidate, WorkflowLocatorTarget } from '../../src/workflow/contract.js';
-
+export type WorkflowLocatorScope = { by: 'role'; role: string; name: string } | { by: 'test_id'; value: string };
+export type WorkflowLocatorFrame = { route: string; name?: string };
+export type WorkflowLocatorTarget =
+  | { by: 'role'; role: string; name?: string; scope?: WorkflowLocatorScope[]; frame?: WorkflowLocatorFrame }
+  | { by: 'label' | 'placeholder' | 'test_id' | 'text' | 'css'; value: string; scope?: WorkflowLocatorScope[]; frame?: WorkflowLocatorFrame };
+export type WorkflowLocatorCandidate = { description: string; target: WorkflowLocatorTarget; verified: true };
 type RecordingAction = { kind: 'click'|'fill_placeholder'|'select'|'press'|'navigate'; target?: WorkflowLocatorTarget; candidates?: WorkflowLocatorCandidate[]; label?:string; choice?:string; choice_value?:string; key?:string; route?:string; ambiguous?:boolean; at?:number };
 type RecordingSession = { browser_session_id:string; label:string; operator_owned?:boolean };
 type RecordingView = { project_id:string|null; supported:boolean; headless:boolean; recording_browser_available?:boolean; browser_sessions:RecordingSession[]; status:'idle'|'active'|'paused'|'ended'; flow_id?:string; flow_name?:string; start_screen?:string; start_route?:string; steps:RecordingAction[]; overflow:boolean; notice?:string };

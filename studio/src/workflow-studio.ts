@@ -18,8 +18,7 @@ import { CoordinationConfigurationComponent } from './coordination-configuration
 import { CoordinationLeasesComponent } from './coordination-leases';
 import { InstanceConfigurationComponent } from './instance-configuration';
 import { ScreenDiscoveryComponent, type CurrentChoiceInventory } from './screen-discovery';
-import { FlowRecordingComponent, type BranchSuffixRequest } from './flow-recording';
-import type { WorkflowLocatorCandidate } from '../../src/workflow/contract.js';
+import { FlowRecordingComponent, type BranchSuffixRequest, type WorkflowLocatorCandidate } from './flow-recording';
 import { DraftValidationSummaryComponent, StudioDraftApi, StudioDraftApiError, diagnosticField, type StudioDiagnostic, type StudioDraftSnapshot, type StudioValidation, type StudioWorkflowRun } from './draft-validation';
 import { changeWorkflowAction, connectGraph, createWorkflow, dumpWorkflow, flowEdges, nodeKind, nodeTitle, readLayout, readWorkflowFiles, replaceFixedSelectWithChoice, writeLayout, type DiagramPoint, type WorkflowDoc, type WorkflowFile } from './flow-model';
 
