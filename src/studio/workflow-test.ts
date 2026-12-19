@@ -1,9 +1,11 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { Config } from '../config/config.js';
 import { parseKnowledgeSource } from '../knowledge/source-format.js';
 import { reconcile } from '../knowledge/reconcile.js';
-import { LearningWriter, type NlpProcessor } from '../memory/learning-writer.js';
+import type { LearningWriter, NlpProcessor } from '../memory/learning-writer.js';
+import { createLearningWriter } from '../memory/runtime.js';
 import { Store } from '../memory/store.js';
 import { NLP_PROTOCOL_VERSION } from '../memory/nlp-protocol.js';
 import { workflowSchema, type WorkflowDocument } from '../workflow/contract.js';
@@ -117,7 +119,7 @@ function draftNlp(): NlpProcessor {
   };
 }
 
-export async function createWorkflowTestStore(files: WorkflowTestFile[], projectId: string, memoryEnvironment: string) {
+export async function createWorkflowTestStore(files: WorkflowTestFile[], projectId: string, memoryEnvironment: string, config: Config) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'umb-studio-flow-test-'));
   const knowledgeRoot = path.join(directory, 'knowledge');
   let store: Store | undefined, writer: LearningWriter | undefined;
@@ -131,7 +133,8 @@ export async function createWorkflowTestStore(files: WorkflowTestFile[], project
       await writeFile(destination, file.content, { encoding: 'utf8', mode: 0o600 });
     }
     store = new Store(':memory:', projectId, memoryEnvironment);
-    writer = new LearningWriter(store, draftNlp(), true, false, false);
+    const isolatedConfig: Config = { ...config, memory: { ...config.memory, database: ':memory:', environment: memoryEnvironment, persistent_learning_writes: true } };
+    writer = createLearningWriter(store, isolatedConfig, { nlp: draftNlp() });
     await reconcile(knowledgeRoot, store, writer);
     return {
       store, knowledgeRoot,
