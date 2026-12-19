@@ -24,6 +24,7 @@ import type { LearningWriter } from '../memory/learning-writer.js';
 import { screenshotTicket } from '../browser/screenshot-scope.js';
 import { BrowserController } from '../browser/controller.js';
 import { runWorkflow } from '../workflow/runner.js';
+import { workflowLocatorTargetSchema } from '../workflow/contract.js';
 import { workflowGuidance, refreshWorkflowRun } from '../workflow/guidance.js';
 import { isDeferredKnowledgeLoad, retryDeferredKnowledge } from '../knowledge/recovery.js';
 import { reconcile } from '../knowledge/reconcile.js';
@@ -742,22 +743,37 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           try{const url=new URL(controller.page.url()),allowed=new Set([new URL(project.config.project.base_url).origin,...project.config.browser.allowed_origins.map(value=>new URL(value).origin)]);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password&&allowed.has(url.origin);}catch{return false;}
         };
         const safeRecordingText=(value:unknown)=>{const text=safeDiscoveryText(value);return text&&!/(?:username|user.?name|email|password|passcode|secret|token|credential|authorization|api.?key|private.?key|phone|address|account.?number|card|cvv|ssn)/i.test(text)?text:undefined;};
-        const safeRecordingRoute=(raw:string)=>{try{const url=new URL(raw),parts=url.pathname.split('/').map(part=>{let decoded='';try{decoded=decodeURIComponent(part);}catch{return ':segment';}return !decoded?'':decoded.length>40||/^\d+$/.test(decoded)||/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(decoded)||/[A-Za-z0-9_-]{32,}/.test(decoded)||/[.@]/.test(decoded)||/(?:token|secret|password|auth|session|customer|account|order)/i.test(decoded)?':segment':decoded.replace(/[^A-Za-z0-9._~-]/g,'_');}).join('/');return parts.startsWith('/')&&!parts.startsWith('//')?parts.slice(0,180)||'/':'/';}catch{return '/';}};
+        const safeRecordingRoute=(raw:string)=>{try{const url=new URL(raw),parts=url.pathname.split('/').map(part=>{let decoded='';try{decoded=decodeURIComponent(part);}catch{return ':segment';}return !decoded?'':decoded===':segment'?':segment':decoded.length>40||/^\d+$/.test(decoded)||/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(decoded)||/[A-Za-z0-9_-]{32,}/.test(decoded)||/[.@]/.test(decoded)||/(?:token|secret|password|auth|session|customer|account|order)/i.test(decoded)?':segment':decoded.replace(/[^A-Za-z0-9._~-]/g,'_');}).join('/');return parts.startsWith('/')&&!parts.startsWith('//')?parts.slice(0,180)||'/':'/';}catch{return '/';}};
         const safeRecordedAction=(raw:RecordedBrowserAction,baseUrl?:string):RecordedBrowserAction|undefined=>{
           if(!raw||!['click','fill_placeholder','select','press','navigate'].includes(raw.kind))return;
           const safeRoute=(value:unknown)=>{if(typeof value!=='string'||!/^\/(?!\/)[A-Za-z0-9/._~:-]{0,180}$/.test(value))return undefined;try{return safeRecordingRoute(new URL(value,new URL(baseUrl??'http://127.0.0.1/').origin).href);}catch{return undefined;}};
           if(raw.kind==='navigate'){const route=safeRoute(raw.route);return route?{kind:'navigate',route,...(raw.label==='Observed route after recent operator gesture'?{label:raw.label}:{}),at:Number.isFinite(raw.at)?raw.at:Date.now()}:undefined;}
           const label=safeRecordingText(raw.label),choice=safeRecordingText(raw.choice),choiceValue=typeof raw.choice_value==='string'&&/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(raw.choice_value)&&!/(?:password|passcode|secret|token|credential|authorization|api.?key|private.?key|username|user.?name|email|login|phone|address|card|cvv|ssn|account.?number)/i.test(raw.choice_value)&&!/(?:[A-Fa-f0-9]{32,}|[A-Za-z0-9_-]{32,}|\d{5,})/.test(raw.choice_value)?raw.choice_value:undefined,target=raw.target;
-          let safeTarget:RecordedBrowserAction['target'];
-          if(target&&['role','label','placeholder','test_id'].includes(target.by)){
-            const role=safeRecordingText(target.role),name=safeRecordingText(target.name),value=safeRecordingText(target.value);
-            if(target.by==='role'&&role)safeTarget={by:'role',role,...(name?{name}:{})};
-            else if(target.by==='label'&&value)safeTarget={by:'label',value};
-            else if(target.by==='placeholder'&&value)safeTarget={by:'placeholder',value};
-            else if(target.by==='test_id'&&value&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(value))safeTarget={by:'test_id',value};
-          }
+          const safeLocatorTarget=(candidate:unknown):RecordedBrowserAction['target']=>{
+            if(!candidate||typeof candidate!=='object'||Array.isArray(candidate))return;
+            const locator=candidate as Record<string,any>;
+            if(!['role','label','placeholder','test_id'].includes(locator.by))return;
+            let frame:import('../workflow/contract.js').WorkflowLocatorTarget['frame'];
+            if(locator.frame!==undefined){if(!locator.frame||typeof locator.frame!=='object'||Array.isArray(locator.frame))return;const route=safeRoute(locator.frame.route),name=locator.frame.name;if(!route||route!==locator.frame.route||name!==undefined&&(typeof name!=='string'||!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(name)||safeRecordingText(name)!==name))return;frame={route,...(typeof name==='string'?{name}:{})};}
+            const scope:NonNullable<import('../workflow/contract.js').WorkflowLocatorTarget['scope']> = [];
+            if(locator.scope!==undefined){if(!Array.isArray(locator.scope)||locator.scope.length>3)return;for(const rawScope of locator.scope){if(!rawScope||typeof rawScope!=='object'||Array.isArray(rawScope))return;const entry=rawScope as Record<string,unknown>;if(entry.by==='role'&&typeof entry.role==='string'&&/^[a-z][a-z0-9_-]{0,39}$/.test(entry.role)&&safeRecordingText(entry.role)===entry.role&&typeof entry.name==='string'&&entry.name.length>0&&entry.name.length<=60&&safeRecordingText(entry.name)===entry.name)scope.push({by:'role',role:entry.role,name:entry.name});else if(entry.by==='test_id'&&typeof entry.value==='string'&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(entry.value)&&safeRecordingText(entry.value)===entry.value)scope.push({by:'test_id',value:entry.value});else return;}}
+            const common={...(scope.length?{scope}:{}),...(frame?{frame}:{})};
+            if(locator.by==='role'){
+              const role=safeRecordingText(locator.role),name=safeRecordingText(locator.name);
+              return role&&role===locator.role&&/^[a-z][a-z0-9_-]{0,39}$/.test(role)&&name&&name===locator.name&&name.length<=120?{by:'role',role,name,...common}:undefined;
+            }
+            const value=safeRecordingText(locator.value);
+            if(!value||value!==locator.value||value.length>120||locator.by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(value))return;
+            return{by:locator.by,value,...common};
+          };
+          const safeTarget=target?safeLocatorTarget(target):undefined;
+          const candidates=Array.isArray(raw.candidates)?raw.candidates.slice(0,3).flatMap(candidate=>{
+            if(!candidate||typeof candidate!=='object')return[];const item=candidate as {target?:unknown;description?:unknown;verified?:boolean},candidateTarget=safeLocatorTarget(item.target),description=safeRecordingText(item.description);
+            return item.verified===true&&candidateTarget&&description?[{target:candidateTarget,description:description.slice(0,200),verified:true as const}]:[];
+          }):[];
           if(raw.kind==='press'&&(!raw.key||!['Enter','Tab','Escape','ArrowDown','ArrowUp','Home','End'].includes(raw.key)))return;
-          return{kind:raw.kind,at:Number.isFinite(raw.at)?raw.at:Date.now(),...(safeTarget?{target:safeTarget}:{}),...(label?{label}:{}),...(choice?{choice}:{}),...(raw.kind==='select'&&choiceValue?{choice_value:choiceValue}:{}),...(raw.kind==='press'&&raw.key?{key:raw.key}:{}),...(raw.ambiguous||!safeTarget||raw.kind==='select'&&!choiceValue?{ambiguous:true}:{})};
+          const selectedTarget=Array.isArray(raw.candidates)?candidates[0]?.target:safeTarget;
+          return{kind:raw.kind,at:Number.isFinite(raw.at)?raw.at:Date.now(),...(selectedTarget?{target:selectedTarget}:{}),...(candidates.length?{candidates}:{}),...(label?{label}:{}),...(choice?{choice}:{}),...(raw.kind==='select'&&choiceValue?{choice_value:choiceValue}:{}),...(raw.kind==='press'&&raw.key?{key:raw.key}:{}),...(raw.ambiguous||!selectedTarget||raw.kind==='select'&&!choiceValue?{ambiguous:true}:{})};
         };
         const flowRecordingView=async(auth:StudioAuthSession)=>{
           const projectId=auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
@@ -984,14 +1000,23 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
             const action=requestPath.slice('/studio/api/flow-recording/'.length);
-            if(!['start','pause','resume','stop','undo'].includes(action)){studioJson(res,404,{error:'not_found'});return;}
+            if(!['start','pause','resume','stop','undo','preview'].includes(action)){studioJson(res,404,{error:'not_found'});return;}
             let body:any;try{body=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
-            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id','flow_name','start_screen'].includes(key))||action==='start'&&(typeof body.browser_session_id!=='string'||typeof body.flow_name!=='string')||action!=='start'&&(body.browser_session_id!==undefined||body.flow_name!==undefined||body.start_screen!==undefined)){studioJson(res,400,{error:'invalid_request',message:'Choose a visible authorized browser tab and give the recorded flow a name.'});return;}
+            const previewTarget=action==='preview'?workflowLocatorTargetSchema.safeParse(body?.target):undefined,verifiedPreviewTarget=previewTarget?.success?previewTarget.data:undefined;
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!['project_id','browser_session_id','flow_name','start_screen','target'].includes(key))||action==='start'&&(typeof body.browser_session_id!=='string'||typeof body.flow_name!=='string'||body.target!==undefined)||action==='preview'&&(typeof body.browser_session_id!=='string'||body.flow_name!==undefined||body.start_screen!==undefined||!verifiedPreviewTarget||!['role','label','placeholder','test_id'].includes(verifiedPreviewTarget.by))||action!=='start'&&action!=='preview'&&(body.browser_session_id!==undefined||body.flow_name!==undefined||body.start_screen!==undefined||body.target!==undefined)){studioJson(res,400,{error:'invalid_request',message:'Choose a visible authorized browser tab and a verified locator to preview.'});return;}
             const authId=studioCookie(req),revision=auth.projectRevision;
             await queueStudioRecording(auth,async()=>{
               if(!studioAuthCurrent(auth,authId,revision)||!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before recording.'});return;}
               const project=projectById.get(auth.selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
               let recording=studioFlowRecordings.get(auth);
+              if(action==='preview'){
+                if(!verifiedPreviewTarget){studioJson(res,400,{error:'invalid_request',message:'Choose a verified locator to preview.'});return;}
+                const candidate=studioFlowRecordingCandidates.get(auth)?.get(body.browser_session_id),active=studioBrowserFor(auth,candidate?.mcpSessionId),controller=active?.sessionBrowser;
+                if(!candidate||!active||active.closed||active.browserOperations>0||!controller||active.selectedProject?.config.project.id!==auth.selectedProjectId||controller.activeId!==candidate.tabId||controller.page.isClosed()||!allowedDiscoveryPage(project,controller)||recording?.status==='active'){studioJson(res,409,{error:'preview_unavailable',message:'The selected authorized tab is no longer available for preview. Refresh the tab list and try again.'});return;}
+                try{await controller.previewLocator(verifiedPreviewTarget);studioJson(res,200,{highlighted:true,matches:1,message:'One matching control is highlighted briefly on the selected tab.'});}
+                catch(error){const reason=error instanceof Error?error.message:'';const safe=/^(?:Locator is (?:missing|ambiguous|not visible)|Frame locator is (?:missing|ambiguous)|Choose a saved locator)/.test(reason)?reason:'Could not preview this locator on the selected tab.';studioJson(res,409,{error:'locator_preview_failed',message:safe});}
+                return;
+              }
               if(action==='start'){
                 if(recording?.tabId){studioJson(res,409,{error:'recording_in_progress',message:'Stop the current recording before starting another.'});return;}
                 const flowName=safeRecordingText(body.flow_name)?.trim();
