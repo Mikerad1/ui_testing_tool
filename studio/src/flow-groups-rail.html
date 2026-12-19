@@ -1,0 +1,93 @@
+<header class="rail-header">
+  <div class="rail-title">
+    <h2>Flow library</h2>
+    <span class="flow-count">{{ flows.length }}</span>
+  </div>
+  <div class="rail-actions">
+    <button type="button" class="add-group" (click)="start('create')" [disabled]="editingDisabled" aria-label="Create group">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg> Group
+    </button>
+    <button type="button" class="add-flow" (click)="newFlow.emit()" [disabled]="busy" aria-label="Create a flow">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg> Flow
+    </button>
+  </div>
+</header>
+
+@if (edit; as form) {
+  <form #editForm class="group-form" (submit)="submit($event)">
+    <h3>{{ formTitle(form.kind) }}</h3>
+    @if (form.kind === 'create' || form.kind === 'rename') {
+      <label>Group name <input required maxlength="120" [value]="form.name" (input)="form.name = value($event)" /></label>
+    }
+    @if (form.kind === 'moveGroup' || form.kind === 'moveFlow') {
+      <label>Destination
+        <select [value]="form.parent" (change)="form.parent = value($event)">
+          <option value="">{{ form.kind === 'moveFlow' ? 'Ungrouped' : 'Top level' }}</option>
+          @for (option of destinations(form); track option.id) { <option [value]="option.id">{{ option.label }}</option> }
+        </select>
+      </label>
+    }
+    @if (form.kind === 'delete') {
+      <p>Direct flows and subgroups move to the parent. Conflicting subgroup names receive a number.</p>
+    }
+    @if (error) { <p class="form-error" role="alert">{{ error }}</p> }
+    <div class="form-actions">
+      <button type="submit" class="save-group" [class.destructive]="form.kind === 'delete'" [disabled]="editingDisabled">
+        {{ form.kind === 'delete' ? 'Delete group' : 'Save' }}
+      </button>
+      <button type="button" class="cancel-group" (click)="edit = null; error = ''">Cancel</button>
+    </div>
+  </form>
+}
+
+<div class="group-list">
+  @for (row of rows; track row.key) {
+    <div class="tree-entry" [style.--group-indent]="Math.min(row.depth, 16) * 12 + 'px'">
+      @if (row.kind === 'group' && row.group; as group) {
+        <div class="tree-row" (focusout)="closeMenuOnFocusOut($event, group.id)">
+          <button type="button" class="group-toggle" (click)="toggle(group.id)" [attr.aria-expanded]="!collapsed.has(group.id)">
+            <svg class="chevron" [class.collapsed]="collapsed.has(group.id)" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+            <svg class="folder-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 5.5h5l2 2h8v9h-15z"/></svg>
+            <strong>{{ group.name }}</strong>
+          </button>
+          <button type="button" class="row-action" (click)="toggleMenu($event, group.id)" [attr.aria-label]="'Actions for ' + group.name"
+            [attr.aria-expanded]="openMenu === group.id" [attr.aria-controls]="'group-actions-' + group.id">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.3"/><circle cx="10" cy="10" r="1.3"/><circle cx="16" cy="10" r="1.3"/></svg>
+          </button>
+        </div>
+        @if (openMenu === group.id) {
+          <div #actionMenu class="action-menu" [id]="'group-actions-' + group.id" (focusout)="closeMenuOnFocusOut($event, group.id)"
+            (keydown.escape)="closeMenu($event, group.id)">
+            <button type="button" (click)="start('create', group.id)" [disabled]="editingDisabled">Add subgroup</button>
+            <button type="button" (click)="start('rename', group.id)" [disabled]="editingDisabled">Rename</button>
+            <button type="button" (click)="start('moveGroup', group.id)" [disabled]="editingDisabled">Move</button>
+            <button type="button" (click)="openMenu = null; exportGroup.emit(group.id)" [disabled]="editingDisabled">Export group</button>
+            <button type="button" class="danger-action" (click)="start('delete', group.id)" [disabled]="editingDisabled">Delete group</button>
+          </div>
+        }
+      } @else if (row.kind === 'ungrouped') {
+        <button type="button" class="group-toggle" (click)="toggle('')" [attr.aria-expanded]="!collapsed.has('')">
+          <svg class="chevron" [class.collapsed]="collapsed.has('')" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+          <svg class="folder-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 5.5h5l2 2h8v9h-15z"/></svg>
+          <strong>Ungrouped</strong>
+        </button>
+      } @else if (row.flow; as flow) {
+        <div class="tree-row">
+          <button type="button" class="flow-link" [class.active]="flow.path === selectedPath" (click)="selectFlow.emit(flow.path)"
+            [disabled]="busy" [attr.aria-current]="flow.path === selectedPath ? 'page' : null" [title]="flow.doc.name + ' · ' + flow.doc.id">
+            <span class="flow-icon" aria-hidden="true">{{ flow.doc.name.slice(0, 1).toUpperCase() }}</span>
+            <span class="flow-copy">
+              <b>{{ flow.doc.name }}</b>
+              <span class="flow-meta"><small>{{ flow.doc.id }}</small>@if (flow.isDraft) { <span class="flow-version">Draft</span> }</span>
+            </span>
+          </button>
+          <button type="button" class="row-action move-flow" (click)="start('moveFlow', flow.doc.id)" [disabled]="editingDisabled"
+            [attr.aria-label]="'Move ' + flow.doc.name + ' (' + flow.doc.id + ')'" title="Move flow">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h5l2 2h7v3M3 5v11h7M11 13h6m-3-3 3 3-3 3"/></svg>
+          </button>
+        </div>
+      }
+    </div>
+  }
+  @if (!flows.length) { <p class="empty">No flows in this project yet.</p> }
+</div>

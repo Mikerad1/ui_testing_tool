@@ -78,9 +78,44 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
     try{
       const page=await browser.newPage();await page.goto(studio);await page.locator('#operator-code').fill(operatorCode);await page.getByRole('button',{name:/Open Studio/}).click();await page.getByRole('heading',{name:/Choose a project/}).waitFor();await page.locator('.project-row').filter({hasText:'share-source'}).click();await page.getByRole('button',{name:'Open project',exact:true}).click();await page.getByRole('heading',{name:'Flows'}).waitFor();await page.getByRole('button',{name:'Record payment record-payment',exact:true}).click();
       const rail=page.locator('umb-flow-groups-rail');
+      const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
+      if(screenshots)await mkdir(screenshots,{recursive:true});
+      const assertStudioColor=async (selector: string, property: 'color' | 'backgroundColor', token: string)=>{
+        const expected=await page.evaluate(token=>{
+          const probe=document.createElement('span');
+          probe.style.color='var('+token+')';document.body.append(probe);
+          const color=getComputedStyle(probe).color;probe.remove();return color;
+        },token);
+        try {
+          await page.waitForFunction(({selector,property,expected})=>{
+            const element=document.querySelector(selector);
+            return !!element && getComputedStyle(element)[property]===expected;
+          },{selector,property,expected},{polling:50,timeout:10000});
+        } catch (error) {
+          const actual=await page.locator(selector).evaluate(element=>getComputedStyle(element)[property]).catch(()=>'<missing>');
+          assert.fail(property+' of '+selector+' should use '+token+' ('+expected+'), got '+actual);
+        }
+      };
+      await page.setViewportSize({width:1440,height:900});
+      await assertStudioColor('umb-flow-groups-rail .flow-link.active','backgroundColor','--studio-course-pale');
+      await assertStudioColor('umb-flow-groups-rail .flow-link.active .flow-icon','backgroundColor','--studio-course');
       await rail.getByRole('button',{name:'Create group'}).click();
+      await assertStudioColor('umb-flow-groups-rail .group-form','backgroundColor','--studio-canvas');
+      await assertStudioColor('umb-flow-groups-rail .group-form input','color','--studio-ink');
+      if(screenshots)await page.screenshot({path:path.join(screenshots,'flow-group-form.png')});
+      await page.setViewportSize({width:390,height:844});
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'The group form fits a narrow screen');
+      if(screenshots)await page.screenshot({path:path.join(screenshots,'flow-group-form-mobile.png')});
+      await page.setViewportSize({width:1440,height:900});
       await rail.getByLabel('Group name').fill('Payment flows');
       await rail.locator('form').getByRole('button',{name:'Save',exact:true}).click();
+      await rail.getByLabel('Actions for Payment flows').click();
+      await assertStudioColor('umb-flow-groups-rail .action-menu','backgroundColor','--studio-surface');
+      if(screenshots)await page.screenshot({path:path.join(screenshots,'flow-group-actions.png')});
+      await rail.getByRole('button',{name:'Add subgroup'}).focus();
+      await page.keyboard.press('Escape');
+      await rail.locator('.action-menu').waitFor({state:'hidden'});
+      assert.equal(await rail.getByLabel('Actions for Payment flows').evaluate(el=>el===document.activeElement),true,'Focus returns to the group action');
       await rail.getByLabel('Actions for Payment flows').click();
       await rail.getByRole('button',{name:'Add subgroup'}).click();
       await rail.getByLabel('Group name').fill('Invoices');
@@ -89,6 +124,9 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
       await rail.getByRole('button',{name:'Move Record payment (record-payment)',exact:true}).click();
       await rail.getByLabel('Destination').selectOption({label:'Payment flows / Invoices'});
       await rail.locator('form').getByRole('button',{name:'Save',exact:true}).click();
+      await page.waitForFunction(()=>document.querySelector<HTMLElement>('umb-flow-groups-rail .flow-link.active')?.closest<HTMLElement>('.tree-entry')?.style.getPropertyValue('--group-indent')==='24px');
+      await rail.getByRole('button',{name:'Payment flows',exact:true}).waitFor();
+      if(screenshots)await page.screenshot({path:path.join(screenshots,'flow-group-tree.png')});
       await rail.getByLabel('Actions for Payment flows').click();
       await rail.getByRole('button',{name:'Export group'}).click();
       await page.getByRole('heading',{name:'Share reviewed flows'}).waitFor();
@@ -102,8 +140,6 @@ test('two local projects exchange flow bundles as a validated, isolated draft wi
       assert.deepEqual(groupBundle.group.groups.map((g:any)=>g.name),['Payment flows','Invoices']);
       assert.deepEqual(groupBundle.workflows.map((f:any)=>f.id),['create-invoice','record-payment']);
       await page.locator('umb-flow-sharing .layout-option select').selectOption('');
-      const screenshots=process.env.UMB_STUDIO_SCREENSHOT_DIR;
-      if(screenshots)await mkdir(screenshots,{recursive:true});
       const access=page.getByRole('link',{name:'Import / export',exact:true});
       await page.setViewportSize({width:1760,height:1120});
       await access.click();

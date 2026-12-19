@@ -9,6 +9,7 @@ export type ProjectLock = { release(): Promise<void> };
 export type ProjectLockTestHooks = {
   afterMainLockCreate?: (file: string) => void | Promise<void>;
   beforeGatePublish?: (file: string) => void | Promise<void>;
+  afterGateConflict?: (file: string) => void | Promise<void>;
 };
 type OwnedFile = { file: string; token: string; dev?: number; ino?: number; metadataWritten?: boolean };
 
@@ -72,9 +73,17 @@ async function acquireOne(file: string, owner: Owner, created: OwnedFile[], test
   let gateOwned = false;
   let mainOwned: OwnedFile | undefined;
   try {
-    gateOwned = await createGate(gate, owner, testHooks);
+    let gateOwner: Owner | null = null;
+    // A competing process may release the gate between publication and inspection.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      gateOwned = await createGate(gate, owner, testHooks);
+      if (gateOwned) break;
+      if (testHooks?.afterGateConflict) await testHooks.afterGateConflict(gate);
+      gateOwner = await readGateOwner(gate);
+      if (gateOwner) break;
+    }
     if (!gateOwned) {
-      const gateOwner = await readGateOwner(gate);
+      if (!gateOwner) throw new Error(`Lock gate ${gate} is busy; refusing concurrent recovery.`);
       if (gateOwner.host !== owner.host) throw new Error(`Lock gate ${gate} is owned on remote host ${gateOwner.host}; manual recovery is required.`);
       if (!processIsAlive(gateOwner.pid)) throw new Error(`Lock gate ${gate} belongs to dead PID ${gateOwner.pid}; a crash during the short gate critical section may require manual gate cleanup after verifying no UMB process is active.`);
       throw new Error(`Lock gate ${gate} is busy (PID ${gateOwner.pid}); refusing concurrent recovery. A crash during the short gate critical section may require manual gate cleanup after verifying no UMB process is active.`);
@@ -98,11 +107,15 @@ async function acquireOne(file: string, owner: Owner, created: OwnedFile[], test
           return;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-          const existing = await readOwner(file, 'Project lock');
+          let existing: Owner;
+          try { existing = await readOwner(file, 'Project lock'); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
           if (existing.host !== owner.host) throw new Error(`Project lock is owned on host ${existing.host}; refusing unsafe recovery.`);
           if (processIsAlive(existing.pid)) throw new Error(`Project is already locked by PID ${existing.pid} on ${existing.host}; stop that process or verify it before removing ${file}.`);
           // Verify the exact dead owner while serialized, immediately before atomic quarantine.
-          const verified = await readOwner(file, 'Project lock');
+          let verified: Owner;
+          try { verified = await readOwner(file, 'Project lock'); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
           if (verified.token !== existing.token) continue;
           if (verified.host !== owner.host || processIsAlive(verified.pid)) throw new Error(`Project lock ${file} changed owner during stale recovery; refusing unsafe recovery.`);
           const quarantine = `${file}.stale-${randomUUID()}`;
@@ -134,12 +147,13 @@ async function readOwner(file: string, label: string): Promise<Owner> {
     const owner = parsed as Owner;
     if (typeof owner.token !== 'string' || !Number.isSafeInteger(owner.pid) || owner.pid < 1 || typeof owner.host !== 'string' || typeof owner.acquiredAt !== 'string') throw new Error('Invalid fields');
     return owner;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
     throw new Error(`${label} ${file} has malformed or unsafe owner metadata; remove it manually only after verifying no UMB process is running. Stale/dead gates require manual recovery.`);
   }
 }
 
-async function readGateOwner(file: string): Promise<Owner> {
+async function readGateOwner(file: string): Promise<Owner | null> {
   // Current gates are atomically published. Retry briefly for a gate owned by
   // an older process that may still be writing its metadata; a persistent
   // malformed gate still fails closed after the bounded retry window.
@@ -147,6 +161,7 @@ async function readGateOwner(file: string): Promise<Owner> {
   for (let attempt = 0; attempt < 10; attempt++) {
     try { return await readOwner(file, 'Lock acquisition gate'); }
     catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       lastError = error;
       if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 5));
     }
