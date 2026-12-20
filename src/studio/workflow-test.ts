@@ -64,6 +64,7 @@ export function targetDescription(target: unknown): string {
       return `${role}${name ? ` named “${name}”` : ''}`;
     }
     if (locator.by === 'test_id') return `test ID${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
+    if (locator.by === 'id') return `section${safeText(locator.value, 80) ? ` "${safeText(locator.value, 80)}"` : ''}`;
     if (locator.by === 'label' || locator.by === 'placeholder') {
       const kind = locator.by === 'label' ? 'label' : 'placeholder';
       return `${kind}${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
@@ -91,7 +92,7 @@ const reviewedTarget = (target: unknown): boolean => {
   const value = target as Record<string, any>;
   if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text'].includes(value.by)) return false;
   if (value.by === 'role' ? !safeText(value.role, 40) || !safeText(value.name, 80) : !safeText(value.value, 80)) return false;
-  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : scope.by !== 'test_id' || !safeText(scope.value, 80))))) return false;
+  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id'].includes(scope.by) || !safeText(scope.value, 80))))) return false;
   if (value.frame !== undefined && (!value.frame || typeof value.frame !== 'object' || !safeText(value.frame.route, 80) || (value.frame.name !== undefined && !safeText(value.frame.name, 80)))) return false;
   return true;
 };

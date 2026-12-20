@@ -11,6 +11,7 @@ const boundedText = z.string().max(10_000);
 const locatorScope = z.discriminatedUnion('by', [
   z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().min(1).max(500)}).strict(),
   z.object({by:z.literal('test_id'),value:z.string().min(1).max(1000)}).strict(),
+  z.object({by:z.literal('id'),value:z.string().min(1).max(80).regex(/^[A-Za-z][A-Za-z0-9_-]*$/)}).strict(),
 ]);
 const locatorFrame = z.object({route:z.string().min(1).max(180).regex(/^\/(?!\/)[A-Za-z0-9/._~:-]*$/),name:z.string().min(1).max(80).regex(/^[A-Za-z][A-Za-z0-9_-]*$/).optional()}).strict();
 const locator = z.discriminatedUnion('by', [

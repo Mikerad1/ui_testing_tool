@@ -70,6 +70,11 @@
 .locator-option-copy span { overflow-wrap: anywhere; }
 .locator-option-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .locator-empty { margin: 0; padding: 9px 10px; border-radius: 6px; background: var(--studio-warning-pale); color: var(--studio-warning); font-size: 12px; line-height: 1.5; }
+.locator-recovery { display: grid; gap: 7px; padding: 9px; border: 1px solid var(--studio-course); border-radius: 7px; background: var(--studio-course-pale); }
+.locator-recovery > div:first-child { display: grid; gap: 3px; }
+.locator-recovery span, .locator-recovery small { color: var(--studio-muted); font-size: 11px; line-height: 1.45; }
+.locator-recovery .pick-status { margin: 0; color: var(--studio-ink); font-size: 12px; font-weight: 650; }
+.pick-options { display: grid; gap: 3px; margin: 0; padding-inline-start: 19px; color: var(--studio-ink); font-size: 11px; line-height: 1.45; }
 .fixture, .privacy-note, .verify-note { color: var(--studio-muted); font-size: 11px; line-height: 1.5; }
 .fixture .check { display: flex; align-items: center; gap: 6px; }
 .review-footer { padding-top: 10px; border-top: 1px solid var(--studio-line); }
