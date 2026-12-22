@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -18,12 +19,14 @@ const WINDOWS_PRIVATE_ACL_CHECK = [
 ].join('; ');
 const windowsAclEnvironment = (target: string): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {};
-  // Let Windows PowerShell build its own PSModulePath rather than inheriting
-  // the parent shell's potentially incompatible module search path.
+  // Keep powershell.exe (5.1) on its trusted system module tree. A parent
+  // PowerShell 7 process can pass paths to incompatible modules.
   for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
     const value = process.env[name];
     if (value) env[name] = value;
   }
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  if (systemRoot) env.PSModulePath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
   env.UMB_STUDIO_PROFILE_PRIVACY_TEST_PATH = target;
   return env;
 };
