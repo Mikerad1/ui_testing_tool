@@ -139,13 +139,7 @@ memory:
 knowledge:
   path: ./knowledge
 qa:
-  enabled: true
-  sources:
-    allowed_providers: [jira, github]
-    providers: [{id: jira, endpoint: https://jira.example.test}, {id: github, endpoint: https://github.example.test}]
-    project_repository_mappings:
-      - project_id: FIXTURE
-        repositories: [{provider: github, project_id: example, repository: inert-fixture}]
+  enabled: false
   execution:
     environments:
       - {id: local-fixture, base_url: ${origin}/home, classification: test, safe_test_data: true}
@@ -194,9 +188,34 @@ qa:
     const panel=studioPage.locator('umb-flow-test');await panel.getByRole('button',{name:'Refresh status'}).click();
     environmentView=await until(async()=>{const response=await fetch(`${api}/flow-test/environments?project_id=${config.project.id}`,{headers:{cookie}}),value=await response.json() as any;return value.environments?.[0]?.browser_ready?value:undefined;},'Studio test browser did not become ready on the approved fixture origin');
     assert.equal(environmentView.browser_open,true);assert.equal(environmentView.environments[0].origin,origin);
+    // The environment editor works with disabled QA and a saved unpublished draft.
+    await panel.getByRole('button',{name:'Add environment',exact:true}).click();
+    await panel.getByLabel('Environment ID',{exact:true}).fill('standalone-fixture');
+    await panel.getByLabel('Base URL',{exact:true}).fill(`${origin}/home`);
+    const saveSettings=panel.getByRole('button',{name:'Save environments',exact:true});
+    const invalidSave=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/environments`&&r.request().method()==='POST');
+    await saveSettings.click();assert.equal((await invalidSave).status(),400);
+    await panel.getByLabel('I confirm this environment uses safe test data.').check();
+    const validSave=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/environments`&&r.request().method()==='POST');
+    await saveSettings.click();assert.equal((await validSave).status(),200);
+    await panel.locator('#test-env-choice option[value="standalone-fixture"]').waitFor({state:'attached'});
+    const configured=await(await fetch(`${api}/flow-test/environments?project_id=${config.project.id}`,{headers:{cookie}})).json() as any;
+    assert.equal(configured.configured_environments[0].id,'standalone-fixture');
+    assert.equal((await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any).draft_revision,draft.draft_revision,'environment configuration never changes the saved draft');
+    const headers={...writeHeaders};
+    const settings={project_id:config.project.id,configuration_revision:configured.configuration_revision,environments:[{id:'invalid-target',base_url:'https://unapproved.example.test',classification:'test',safe_test_data:true}]};
+    assert.equal((await fetch(`${api}/flow-test/environments`,{method:'POST',headers,body:JSON.stringify(settings)})).status,422);
+    assert.equal((await fetch(`${api}/flow-test/environments`,{method:'POST',headers:{...headers,origin:'http://evil.invalid'},body:JSON.stringify(settings)})).status,403);
+    const standalonePreview=await fetch(`${api}/flow-test/preview`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,workflow_id:'accounting-entry',source_revision:draft.source_revision,draft_revision:draft.draft_revision,environment_id:'standalone-fixture'})});assert.equal(standalonePreview.status,200);const removedPreview=await standalonePreview.json() as any;
+    // Delete the last environment through Studio, then prove the old preview cannot run.
+    await panel.getByRole('button',{name:'Remove',exact:true}).click();
+    const removedSave=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/environments`&&r.request().method()==='POST');
+    await saveSettings.click();assert.equal((await removedSave).status(),200);
+    await panel.locator('#test-env-choice option[value="standalone-fixture"]').waitFor({state:'detached'});
+    assert.equal((await fetch(`${api}/flow-test/run`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,preview_id:removedPreview.preview_id,confirmed:true,confirm_mutations:true,inputs:{amount:'FIXTURE'}})})).status,409);
+    assert.equal(entries,0);assert.equal(sentinels,0);
     await panel.locator('#test-env-choice').selectOption('local-fixture');
 
-    const headers={...writeHeaders};
     const deniedOrigin=await fetch(`${api}/flow-test/preview`,{method:'POST',headers:{...headers,origin:'http://evil.invalid'},body:JSON.stringify({project_id:config.project.id,workflow_id:'accounting-entry',source_revision:draft.source_revision,draft_revision:draft.draft_revision,environment_id:'local-fixture'})});assert.equal(deniedOrigin.status,403,'preview writes require Studio same-origin authorization');
     const unapproved=await fetch(`${api}/flow-test/preview`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,workflow_id:'accounting-entry',source_revision:draft.source_revision,draft_revision:draft.draft_revision,environment_id:'unapproved-fixture'})});assert.equal(unapproved.status,409,'the environment origin must be allowlisted for the selected project');
 

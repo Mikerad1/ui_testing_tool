@@ -4,6 +4,7 @@ import { Button } from '@ui-sdk/angular/button';
 import type { WorkflowFile } from './flow-model';
 
 type TestEnvironment = { id: string; classification: 'local' | 'test'; origin: string; browser_ready: boolean };
+type EditableTestEnvironment = { id: string; base_url: string; classification: 'local' | 'test'; safe_test_data: boolean };
 type TestMode = 'whole' | 'step';
 type TestPreview = {
   preview_id: string; project_id: string; workflow_id: string; workflow_name: string;
@@ -34,6 +35,7 @@ type TestRunStatus = {
     h2{margin:0;color:var(--studio-ink);font-size:18px;font-weight:700;letter-spacing:-.02em}
     .intro{max-width:68ch;margin:6px 0 0;color:var(--studio-muted);font-size:13px;line-height:1.55}
     .revision-state{flex:none;padding:5px 9px;border:1px solid var(--studio-line);border-radius:999px;color:var(--studio-muted);font-size:11px;font-weight:650}
+    .environment-config{margin:16px 0;padding:12px;border:1px solid var(--studio-line);border-radius:7px}.environment-config header{padding:0;border:0}.environment-config h3{font-size:14px;margin:0}.environment-record{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr) auto;align-items:end;gap:10px;margin:12px 0;padding-top:12px;border-top:1px solid var(--studio-line)}.environment-record .run-confirm{grid-column:1/-1;margin:0}.environment-config button{margin:4px 4px 4px 0}@media(max-width:720px){.environment-record{grid-template-columns:1fr}}
     .setup{display:grid;grid-template-columns:minmax(190px,1fr) minmax(220px,1fr) auto;align-items:end;gap:12px;margin:18px 0}
     label{display:grid;gap:6px;color:var(--studio-ink);font-size:12px;font-weight:650}
     select,input:not([type=checkbox]){width:100%;min-height:38px;padding:8px 10px;border:1px solid var(--studio-control-line);border-radius:6px;background:var(--studio-canvas);color:var(--studio-ink);font:inherit}
@@ -94,6 +96,48 @@ type TestRunStatus = {
       @if (!browserOpen() && !loadingEnvironments()) { <p class="notice warning" role="status">Open the project browser before testing. Agent MCP browser sessions cannot be used for Studio tests.</p> }
       @if (recordingActive()) { <p class="notice warning" role="status">Stop the active recording before previewing a flow.</p> }
 
+<section class="environment-config" aria-labelledby="test-environment-config-heading">
+  <header>
+    <div>
+      <h3 id="test-environment-config-heading">Test environments</h3>
+      <p class="intro">Add a project-scoped Local/Test target. Its origin must match this project’s base URL or active browser allowed origins.</p>
+    </div>
+    <button uiButton type="button" (click)="addEnvironment()" [disabled]="!configurationRevision() || configuredEnvironments().length>=20 || isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">Add environment</button>
+  </header>
+
+  @for (environment of configuredEnvironments(); track $index; let i = $index) {
+    <div class="environment-record">
+      <label [for]="'flow-test-config-id-' + i">Environment ID
+        <input [id]="'flow-test-config-id-' + i" [value]="environment.id"
+          (input)="editEnvironment(i, 'id', environmentInput($event))" [disabled]="isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">
+      </label>
+      <label [for]="'flow-test-config-url-' + i">Base URL
+        <input [id]="'flow-test-config-url-' + i" type="url" [value]="environment.base_url"
+          (input)="editEnvironment(i, 'base_url', environmentInput($event))" [disabled]="isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">
+      </label>
+      <label [for]="'flow-test-config-classification-' + i">Classification
+        <select [id]="'flow-test-config-classification-' + i" [value]="environment.classification"
+          (change)="editEnvironment(i, 'classification', environmentInput($event))" [disabled]="isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">
+          <option value="local">Local</option><option value="test">Test</option>
+        </select>
+      </label>
+      <label class="run-confirm">
+        <input type="checkbox" [checked]="environment.safe_test_data"
+          (change)="editEnvironment(i, 'safe_test_data', environmentChecked($event))" [disabled]="isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">
+        <span>I confirm this environment uses safe test data.</span>
+      </label>
+      <button uiButton type="button" (click)="removeEnvironment(i)" [disabled]="isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">Remove</button>
+    </div>
+  }
+
+  @if (environmentEditing()) {
+    <button uiButton type="button" (click)="discardEnvironmentEdits()" [disabled]="environmentConfigBusy()">Discard changes</button>
+    <button uiButton class="primary" type="button" (click)="saveEnvironmentConfig()"
+      [disabled]="isRunning() || loadingPreview() || environmentConfigBusy() || loadingEnvironments()">
+      {{environmentConfigBusy() ? 'Saving…' : 'Save environments'}}
+    </button>
+  }
+</section>
       <div class="setup">
         <label for="test-flow-choice">Flow
           <select id="test-flow-choice" [value]="selectedFlowId()" (change)="chooseFlow($event)" [disabled]="isRunning()">
@@ -112,7 +156,7 @@ type TestRunStatus = {
         <button uiButton type="button" (click)="loadEnvironments()" [disabled]="loadingEnvironments() || isRunning()">{{loadingEnvironments() ? 'Checking…' : 'Refresh status'}}</button>
         <button uiButton class="primary" type="button" (click)="createPreview()" [disabled]="!canPreview()">{{loadingPreview() ? 'Preparing preview…' : 'Preview flow'}}</button>
       </div>
-      @if (!loadingEnvironments() && !envError() && environments().length===0) { <p class="notice warning" role="status">No approved local or test environment with safe test data is configured for this project.</p> }
+      @if (!loadingEnvironments() && !envError() && environments().length===0) { <p class="notice warning" role="status">Add a Local/Test environment above, confirm safe test data, and save. Use the project base origin or an active browser allowed origin; no Jira or GitHub QA setup is required.</p> }
       @if (selectedEnvironmentDetails(); as environment) {
         @if (!environment.browser_ready) { <p class="notice warning" role="status">The dedicated Studio browser must be on <code>{{environment.origin}}</code>. Navigate there in that browser, then preview again.</p> }
       }
@@ -207,6 +251,12 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
   @Input() dirty = false;
   @Input() validationValid = false;
 
+  readonly configuredEnvironments = signal<EditableTestEnvironment[]>([]);
+  readonly configurationRevision = signal('');
+  readonly environmentConfigBusy = signal(false);
+  readonly environmentEditing = signal(false);
+  readonly projectBaseUrl = signal('');
+  private savedEnvironments: EditableTestEnvironment[] = [];
   readonly selectedFlowId = signal('');
   readonly selectedEnvironment = signal('');
   readonly environments = signal<TestEnvironment[]>([]);
@@ -229,7 +279,7 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
   private lastProjectId = '';
 
   ngOnChanges(): void {
-    if (this.projectId !== this.lastProjectId) { this.resetPlan();this.environments.set([]);this.selectedEnvironment.set('');this.lastProjectId=this.projectId; }
+    if (this.projectId !== this.lastProjectId) { this.resetPlan();this.environments.set([]);this.selectedEnvironment.set('');this.configuredEnvironments.set([]);this.savedEnvironments=[];this.configurationRevision.set('');this.environmentEditing.set(false);this.lastProjectId=this.projectId; }
     if (this.workflowId && this.workflowId !== this.selectedFlowId()) this.selectedFlowId.set(this.workflowId);
     if (this.active && this.projectId) void this.loadEnvironments();
   }
@@ -246,14 +296,14 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
   isRunning(): boolean { return ['running', 'stopping'].includes(this.runStatus()?.status ?? ''); }
   canPreview(): boolean {
     const environment=this.selectedEnvironmentDetails();
-    return Boolean(this.active&&this.projectId&&this.sourceRevision&&this.draftRevision&&!this.stale&&!this.dirty&&this.validationValid&&this.selectedFlowId()&&environment?.browser_ready&&!this.recordingActive()&&!this.loadingPreview()&&!this.isRunning());
+    return Boolean(this.active&&this.projectId&&this.sourceRevision&&this.draftRevision&&!this.stale&&!this.dirty&&this.validationValid&&this.selectedFlowId()&&environment?.browser_ready&&!this.recordingActive()&&!this.loadingPreview()&&!this.isRunning()&&!this.environmentEditing()&&!this.environmentConfigBusy());
   }
   private inputsReady(): boolean {
     const plan=this.preview();if(!plan)return false;
     return plan.inputs.every(item=>!item.required||Boolean(this.inputs()[item.name]?.trim()));
   }
   canRun(): boolean {
-    const plan=this.preview();return Boolean(plan&&!this.runStatus()&&this.inputsReady()&&(this.runMode()!=='whole'||plan.whole_run_available)&&(!plan.has_mutations||this.runConfirmed()));
+    const plan=this.preview();return Boolean(plan&&!this.environmentEditing()&&!this.environmentConfigBusy()&&!this.runStatus()&&this.inputsReady()&&(this.runMode()!=='whole'||plan.whole_run_available)&&(!plan.has_mutations||this.runConfirmed()));
   }
   inputValue(name: string): string { return this.inputs()[name] ?? ''; }
   setInput(name: string,event: Event): void { this.inputs.update(previous=>({...previous,[name]:(event.target as HTMLInputElement).value})); }
@@ -265,12 +315,54 @@ export class FlowTestComponent implements OnChanges, OnDestroy {
     this.loadingEnvironments.set(true);this.envError.set('');
     try{
       const url=new URL('/studio/api/flow-test/environments',window.location.origin);url.searchParams.set('project_id',projectId);
-      const response=await fetch(url,{credentials:'same-origin',headers:{Accept:'application/json'}}),result=await response.json() as {project_id?:string;browser_open?:boolean;recording_active?:boolean;environments?:TestEnvironment[];message?:string};
+      const response=await fetch(url,{credentials:'same-origin',headers:{Accept:'application/json'}}),result=await response.json() as {project_id?:string;browser_open?:boolean;recording_active?:boolean;environments?:TestEnvironment[];configuration_revision?:string;configured_environments?:EditableTestEnvironment[];project_base_url?:string;message?:string};
       if(!response.ok||result.project_id!==projectId||projectId!==this.projectId)throw new Error(result.message??'Could not load approved test environments.');
+      if (!this.environmentEditing()) { const revision=result.configuration_revision??'';if(this.configurationRevision()&&revision!==this.configurationRevision()&&!this.isRunning())this.resetPlan();this.configurationRevision.set(revision);this.savedEnvironments=result.configured_environments??[];this.configuredEnvironments.set(this.savedEnvironments);this.projectBaseUrl.set(result.project_base_url??''); }
       const next=result.environments??[];this.environments.set(next);this.browserOpen.set(result.browser_open===true);this.recordingActive.set(result.recording_active===true);
       if(!next.some(environment=>environment.id===this.selectedEnvironment()))this.selectedEnvironment.set(next[0]?.id??'');
     }catch(error){this.envError.set(error instanceof Error?error.message:'Could not load approved test environments.');}
     finally{this.loadingEnvironments.set(false);}
+  }
+
+  environmentInput(event: Event): string { return (event.target as HTMLInputElement).value; }
+  environmentChecked(event: Event): boolean { return (event.target as HTMLInputElement).checked; }
+  addEnvironment(): void {
+    this.environmentEditing.set(true);
+    this.configuredEnvironments.update(items => [...items, { id: '', base_url: this.projectBaseUrl(), classification: 'local', safe_test_data: false }]);
+    this.resetPlan();
+  }
+  editEnvironment(index: number, field: keyof EditableTestEnvironment, value: string | boolean): void {
+    this.environmentEditing.set(true);
+    this.configuredEnvironments.update(items => items.map((item, at) => at === index
+      ? { ...item, [field]: value, ...(field === 'safe_test_data' ? {} : { safe_test_data: false }) } as EditableTestEnvironment : item));
+    this.resetPlan();
+  }
+  removeEnvironment(index: number): void {
+    this.environmentEditing.set(true);
+    this.configuredEnvironments.update(items => items.filter((_, at) => at !== index));
+    this.resetPlan();
+  }
+  discardEnvironmentEdits(): void {
+    this.environmentEditing.set(false);this.configuredEnvironments.set(this.savedEnvironments);
+    this.resetPlan();void this.loadEnvironments();
+  }
+  async saveEnvironmentConfig(): Promise<void> {
+    const projectId=this.projectId;
+    if (!this.configurationRevision() || this.environmentConfigBusy() || !this.environmentEditing()) return;
+    this.environmentConfigBusy.set(true);this.error.set('');this.notice.set('');
+    try {
+      const response = await fetch('/studio/api/flow-test/environments', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({project_id: projectId, configuration_revision: this.configurationRevision(), environments: this.configuredEnvironments()}),
+      });
+      const result = await response.json() as { message?: string; configuration_revision?: string; project_id?: string };
+      if(projectId!==this.projectId)return;
+      if (!response.ok || result.project_id !== projectId) throw new Error(result.message ?? 'Test environments were not saved.');
+      this.resetPlan();this.environmentEditing.set(false);
+      this.notice.set(result.message ?? 'Test environments saved. Preview the flow again before running.');
+      await this.loadEnvironments();
+    } catch (error) { if(projectId===this.projectId)this.error.set(error instanceof Error ? error.message : 'Test environments were not saved.'); }
+    finally {this.environmentConfigBusy.set(false);}
   }
 
   async createPreview(): Promise<void> {
