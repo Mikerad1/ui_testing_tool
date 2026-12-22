@@ -564,6 +564,7 @@ export class QaProjectRuntime {
       };
       const diagnosticQuestions = (draft.failure as { diagnostics?: Array<{ kind?: string; message?: string }> } | undefined)?.diagnostics
         ?.filter((item): item is { kind: string; message: string } => item.kind === 'question' && typeof item.message === 'string').map(item => item.message.slice(0, 500)).slice(0, 50) ?? [];
+      const clarifications = this.#store.qa.getQaClarifications(project, request.run_id);
       const resultSummary = {
         summary: draft.summary.slice(0, 500),
         scenario_count: draft.scenarios.length,
@@ -571,7 +572,8 @@ export class QaProjectRuntime {
         coverage,
         ...(Object.keys(runSnapshot.token_usage).length ? { token_usage: Object.fromEntries(Object.entries(runSnapshot.token_usage).slice(0, 50)) } : {}),
         ...(contextBuild.success ? { context_budget: summarizeContextPackBuild(contextBuild.data, 5) } : {}),
-        unresolved_questions: diagnosticQuestions,
+        unresolved_questions: [...new Set([...diagnosticQuestions, ...clarifications.filter(question => !question.answer).map(question => question.text)])].slice(0, 50),
+        ...(clarifications.length ? { clarifications } : {}),
         references,
         ...(report.latest_decision ? { review: {
           decision: report.latest_decision.decision,

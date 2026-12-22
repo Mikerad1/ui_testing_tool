@@ -8,6 +8,7 @@ import { qaConfigSchema } from '../src/config/qa.js';
 import { Store } from '../src/memory/store.js';
 import { QaProjectRuntime, type QaExecutionBridge, type QaRuntimeScheduler } from '../src/qa/runtime.js';
 import type { QaProjectIdentity, Scenario, SourceRef } from '../src/qa/contracts/index.js';
+import { QaHostScenarioInputSchema } from '../src/qa/contracts/index.js';
 import type { ContextPackTokenCounter } from '../src/qa/context-pack-builder.js';
 import { ContextPackBuildResultSchema } from '../src/qa/context-pack-builder.js';
 import { pullRequestFixture, revisions } from './fixtures/qa-azure-devops.js';
@@ -127,7 +128,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean | (() => boolean); u
     }
     throw new Error(`Unexpected fixture endpoint ${url.href}`);
   };
-  return { fetcher, calls };
+  return { fetcher, calls, setJiraDescription: (description: string) => { options.jiraDescription = description; } };
 }
 
 function scenarioFrom(id: string, project: QaProjectIdentity, requirementIds: string[], sourceRefs: SourceRef[], revision: number, title: string): Scenario {
@@ -152,6 +153,24 @@ function scenarioFrom(id: string, project: QaProjectIdentity, requirementIds: st
     confidence: 0.9,
     provenance: { method: 'derived', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: sourceRefs },
   };
+}
+
+function hostScenarioInput(scenario: Scenario) {
+  return QaHostScenarioInputSchema.parse(Object.fromEntries(
+    Object.entries(scenario).filter(([key]) =>
+      !['project', 'revision', 'content_hash', 'source_refs', 'provenance'].includes(key)),
+  ));
+}
+
+function hostScenariosFromContext(payload: unknown, project: QaProjectIdentity, prefix: string) {
+  const build = ContextPackBuildResultSchema.parse(payload);
+  const requirementIds = [...new Set(build.batches.flatMap(batch =>
+    batch.context.requirements.map(requirement => requirement.requirement_id)))];
+  const sourceRefs = build.batches.flatMap(batch => batch.context.source_refs);
+  return requirementIds.map((requirementId, index) => hostScenarioInput(
+    scenarioFrom(`${prefix}-scenario-${index + 1}`, project, [requirementId], sourceRefs, 1,
+      `Verify clarified requirement ${index + 1}`),
+  ));
 }
 
 function json(value: unknown, status = 200): Response {
@@ -242,6 +261,105 @@ test('host-generated runs accept legacy qa.model configuration without calling i
     await f.scheduler.runAll();
     assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.generation_status, 'awaiting_generation');
     assert.equal(f.providers.calls.filter(call => call.includes('/generate')).length, 0, 'the configured legacy endpoint is never called in host-generation mode');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('direct-provider host generation keeps same-run clarifications, blocks validation until answered, rejects stale answers after context refresh, and returns answers to the agent', async () => {
+  const f = await fixture({ hostGenerated: true });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const started = f.runtime.start({
+      issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging',
+      idempotency_key: 'host-clarification', requested_at: '2026-12-03T12:00:00.000Z',
+    });
+    await f.scheduler.runAll();
+
+    const context = { session_id: 'clarification-agent', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    const contextStage = f.store.qa.readStageResult(project, started.run_id, 'context_pack')!;
+    const scenarios = hostScenariosFromContext(contextStage.payload, project, 'initial');
+    const questions = ['Which confirmation state should be visible?', 'Should this also cover the mobile checkout?'];
+
+    f.store.qa.recordQaClarificationQuestions(project, started.run_id, contextStage.payload_hash, questions);
+    const beforeAnswer = await f.runtime.workflowPort.result(
+      { contract_version: 1, project, run_id: started.run_id, section: 'summary' }, context);
+    assert.deepEqual(beforeAnswer.result.unresolved_questions, questions);
+    assert.equal(beforeAnswer.result.clarifications?.every(question => !question.answer), true);
+
+    const blocked = await f.runtime.workflowPort.validate({
+      contract_version: 1, project, run_id: started.run_id,
+      context_revision: contextStage.payload_hash,
+      scenario_set_revision: 'clarification-set-1', scenarios,
+    }, context);
+    assert.equal(blocked.valid, false);
+    assert.equal(blocked.diagnostics[0]?.code, 'error_pending_clarification');
+
+    const clarifications = f.store.qa.getQaClarifications(project, started.run_id);
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id,
+      'Keep the confirmation visible after checkout.');
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[1]!.id,
+      'Yes, include the mobile checkout flow.');
+
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id, 'Keep the confirmation visible after checkout.');
+    assert.throws(() => f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id, 'Conflicting answer.'), /already has a saved response/);
+    const afterAnswer = await f.runtime.workflowPort.result(
+      { contract_version: 1, project, run_id: started.run_id, section: 'summary' }, context);
+    assert.deepEqual(afterAnswer.result.unresolved_questions, []);
+    assert.deepEqual(afterAnswer.result.clarifications?.map(question => question.answer), [
+      'Keep the confirmation visible after checkout.',
+      'Yes, include the mobile checkout flow.',
+    ]);
+
+    f.providers.setJiraDescription(
+      'Acceptance Criteria:\n- A valid checkout keeps its confirmation visible for 60 seconds.\n- An invalid checkout shows an error.',
+    );
+    await f.runtime.workflowPort.refreshContext!({
+      contract_version: 1, project, run_id: started.run_id, request_id: 'clarification-context-refresh',
+    }, context);
+    await f.scheduler.runAll();
+
+    const refreshedStage = f.store.qa.readStageResult(project, started.run_id, 'context_pack')!;
+    assert.notEqual(refreshedStage.payload_hash, contextStage.payload_hash);
+    assert.deepEqual(f.store.qa.getQaClarifications(project, started.run_id), []);
+    assert.throws(
+      () => f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id, 'Late old answer.'),
+      /This clarification changed/,
+    );
+    assert.throws(
+      () => f.store.qa.recordQaClarificationQuestions(project, started.run_id, contextStage.payload_hash, ['Stale question']),
+      /stale QA context revision/,
+    );
+
+    const refreshedQuestions = ['Which confirmation should remain visible after the change?'];
+    f.store.qa.recordQaClarificationQuestions(project, started.run_id, refreshedStage.payload_hash, refreshedQuestions);
+    const refreshedScenarios = hostScenariosFromContext(refreshedStage.payload, project, 'refreshed');
+    const refreshedClarifications = f.store.qa.getQaClarifications(project, started.run_id);
+
+    const blockedAgain = await f.runtime.workflowPort.validate({
+      contract_version: 1, project, run_id: started.run_id,
+      context_revision: refreshedStage.payload_hash,
+      scenario_set_revision: 'clarification-set-2', scenarios: refreshedScenarios,
+    }, context);
+    assert.equal(blockedAgain.valid, false);
+    assert.equal(blockedAgain.diagnostics[0]?.code, 'error_pending_clarification');
+
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, refreshedClarifications[0]!.id,
+      'Keep the confirmation visible for at least 60 seconds.');
+    const refreshedResult = await f.runtime.workflowPort.result(
+      { contract_version: 1, project, run_id: started.run_id, section: 'summary' }, context);
+    assert.deepEqual(refreshedResult.result.unresolved_questions, []);
+    assert.equal(refreshedResult.result.clarifications?.[0]?.answer,
+      'Keep the confirmation visible for at least 60 seconds.');
+
+    const validated = await f.runtime.workflowPort.validate({
+      contract_version: 1, project, run_id: started.run_id,
+      context_revision: refreshedStage.payload_hash,
+      scenario_set_revision: 'clarification-set-2', scenarios: refreshedScenarios,
+    }, context);
+    assert.equal(validated.valid, true, JSON.stringify(validated.diagnostics));
+    assert.equal(validated.scenario_set_revision, 'clarification-set-2');
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });

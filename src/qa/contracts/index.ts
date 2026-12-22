@@ -956,6 +956,7 @@ const mcpQaResultSummarySchema = z.object({
   token_usage: QaTokenUsageSchema.optional(),
   context_budget: QaContextBudgetSummarySchema.optional(),
   unresolved_questions: z.array(z.string().min(1).max(500)).max(50),
+  clarifications: z.array(z.object({ id: z.string().regex(/^[a-f0-9]{64}$/), text: z.string().min(1).max(400), answer: z.string().min(1).max(500).optional() }).strict()).max(5).optional(),
   references: z.array(mcpQaOpaqueReferenceSchema).max(100),
   review: mcpQaReviewSummarySchema.optional(),
   execution: mcpQaExecutionSummarySchema.optional(),

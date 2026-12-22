@@ -16,6 +16,8 @@ type Detail = {
   work_item_id?: number;
   pull_requests: { url: string; label: string; status: string }[];
   xray: { status: string; updated_at: string; tests: (Link & { scenario_id: string })[] }[];
+  clarifications?: { id: string; text: string; answer?: string }[];
+  can_respond?: boolean;
   attempts: {
     attempt_id: string; attempt_number: number; status: string; started_at: string; session_ref?: string;
     scenarios: { scenario_id: string; title: string; outcome: string }[];
@@ -73,6 +75,29 @@ type Detail = {
                 <header class="detail-heading"><div><h2 id="qa-run-details-heading">{{chosen.issue_keys.join(', ') || 'QA run'}}</h2><small>{{chosen.run_id}}</small></div><span class="badge" [attr.data-status]="chosen.execution_status">{{label(chosen.execution_status)}}</span></header>
                 @if (detailError()) { <p class="error" role="alert">{{detailError()}}</p> }
                 @else if (detail(); as run) {
+                  @if (run.clarifications?.length) {
+                    <section class="clarifications" aria-labelledby="qa-clarifications-heading">
+                      <h2 id="qa-clarifications-heading">Questions from the QA agent</h2>
+                      @if (run.can_respond) { <p class="hint">Answer each question before review. Responses are saved in this run and shown to the QA agent. Do not enter credentials.</p> }
+                      @if (clarificationError()) { <p class="error" role="alert">{{clarificationError()}}</p> }
+                      @for (question of run.clarifications; track question.id) {
+                        <article class="clarification">
+                          <p>{{question.text}}</p>
+                          @if (question.answer) {
+                            <p class="clarification-answer"><strong>Saved response:</strong> {{question.answer}}</p>
+                          } @else if (run.can_respond) {
+                            <form (submit)="respond($event, chosen.run_id, question.id, reply.value)">
+                              <label [for]="'qa-reply-' + question.id">Your response</label>
+                              <textarea #reply [id]="'qa-reply-' + question.id" rows="3" maxlength="500" required [disabled]="!!clarificationSaving()"></textarea>
+                              <button uiButton type="submit" [disabled]="!!clarificationSaving()">{{clarificationSaving() === question.id ? 'Saving…' : 'Save response'}}</button>
+                            </form>
+                          } @else {
+                            <p class="hint">No response saved.</p>
+                          }
+                        </article>
+                      }
+                    </section>
+                  }
                   @if (run.jira_status_available) {
                     <div class="live">
                       <button uiButton type="button" [disabled]="jiraLoading()" (click)="checkJira(run)">
@@ -173,6 +198,8 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
   readonly jiraCheckedAt = signal('');
   readonly jiraMore = signal(false);
   readonly jiraError = signal('');
+  readonly clarificationSaving = signal('');
+  readonly clarificationError = signal('');
   private readonly jiraStatuses = signal(new Map<string, string | null>());
   private jiraOffset = 0;
   private jiraRequest?: AbortController;
@@ -226,6 +253,7 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
     this.resetJira();
     this.selected.set('');
     this.detail.set(null);
+    this.clarificationError.set('');
     const request = this.listRequest = new AbortController();
     const project = this.projectId;
     this.loading.set(true);
@@ -244,6 +272,31 @@ export class QaHistoryComponent implements OnChanges, OnDestroy {
       if (!request.signal.aborted) this.error.set('Could not load QA history. Refresh after checking the selected project.');
     } finally {
       if (!request.signal.aborted) this.loading.set(false);
+    }
+  }
+
+  async respond(event: Event, runId: string, questionId: string, answer: string): Promise<void> {
+    event.preventDefault();
+    const project = this.projectId;
+    if (!project || this.clarificationSaving()) return;
+    this.clarificationSaving.set(questionId);
+    this.clarificationError.set('');
+    try {
+      const response = await fetch('./api/qa/clarifications/respond', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project_id: project, run_id: runId, question_id: questionId, answer }),
+      });
+      const data = await response.json().catch(() => null) as { project_id?: string; run_id?: string; clarifications?: Detail['clarifications']; can_respond?: boolean; message?: string } | null;
+      if (!response.ok || !data || data.project_id !== project || data.run_id !== runId || !data.clarifications) {
+        throw new Error(data?.message || 'The response could not be saved. Refresh this QA run and try again.');
+      }
+      if (project !== this.projectId || runId !== this.selected()) return;
+      this.detail.update(current => current ? { ...current, clarifications: data.clarifications, can_respond: data.can_respond } : current);
+    } catch (error) {
+      if (project === this.projectId && runId === this.selected()) this.clarificationError.set(error instanceof Error ? error.message : 'The response could not be saved. Refresh this QA run and try again.');
+    } finally {
+      if (this.clarificationSaving() === questionId) this.clarificationSaving.set('');
     }
   }
 

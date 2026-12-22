@@ -48,6 +48,14 @@
 .detail-heading h2 { margin-bottom: 4px; font-size: 19px; }
 .detail-empty p { margin: 6px 0 0; color: var(--studio-muted); }
 .live { margin: 10px 0; }
+.clarifications { margin: 10px 0; padding: 10px; border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-canvas); }
+.clarifications > h2 { margin-bottom: 5px; }
+.clarification { padding: 8px 0; border-top: 1px solid var(--studio-line); }
+.clarification > p { margin: 0 0 6px; }
+.clarification form { display: grid; gap: 5px; }
+.clarification label { color: var(--studio-muted); font-size: 11px; font-weight: 650; }
+.clarification textarea { width: 100%; min-height: 70px; resize: vertical; border: 1px solid var(--studio-control-line); border-radius: 6px; padding: 8px; background: var(--studio-surface); color: var(--studio-ink); font: inherit; }
+.clarification-answer { color: var(--studio-positive); }
 .links { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; margin-top: 10px; }
 .links section { min-width: 0; border: 1px solid var(--studio-line); border-radius: 6px; padding: 9px; background: var(--studio-canvas); }
 .links h2 { margin-bottom: 6px; font-size: 12px; }

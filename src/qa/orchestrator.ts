@@ -134,6 +134,7 @@ export interface QaRunStore {
   cancelGeneration(project: QaProjectIdentity, runId: string, summary?: string, failure?: unknown): boolean;
   finishGeneration(project: QaProjectIdentity, runId: string, ownerId: string, outcome: 'blocked' | 'cancelled', summary: string, failure?: unknown): void;
   readStageResult(project: QaProjectIdentity, runId: string, stage: string): QaStageResult | null;
+  getQaClarifications(project: QaProjectIdentity, runId: string): ReturnType<QaPersistence['getQaClarifications']>;
   writeStageResult(input: QaStageWrite): QaStageResult;
   saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult;
   saveContextPackBuild(project: QaProjectIdentity, runId: string, ownerId: string, build: ContextPackBuildResult, tokenUsage?: QaTokenUsage): QaStageResult;
@@ -170,6 +171,7 @@ export class QaPersistenceRunStore implements QaRunStore {
   cancelGeneration(project: QaProjectIdentity, runId: string, summary?: string, failure?: unknown): boolean { return this.persistence.cancelGeneration(project, runId, summary, failure); }
   finishGeneration(project: QaProjectIdentity, runId: string, ownerId: string, outcome: 'blocked' | 'cancelled', summary: string, failure?: unknown): void { this.persistence.finishGeneration(project, runId, ownerId, outcome, summary, failure); }
   readStageResult(project: QaProjectIdentity, runId: string, stage: string): QaStageResult | null { return this.persistence.readStageResult(project, runId, stage); }
+  getQaClarifications(project: QaProjectIdentity, runId: string) { return this.persistence.getQaClarifications(project, runId); }
   writeStageResult(input: QaStageWrite): QaStageResult { return this.persistence.writeStageResult(input); }
   saveContextPack(project: QaProjectIdentity, runId: string, ownerId: string, pack: ContextPack, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPack(project, runId, ownerId, pack, tokenUsage); }
   saveContextPackBuild(project: QaProjectIdentity, runId: string, ownerId: string, build: ContextPackBuildResult, tokenUsage?: QaTokenUsage): QaStageResult { return this.persistence.saveContextPackBuild(project, runId, ownerId, build, tokenUsage); }
@@ -510,6 +512,9 @@ export class QaOrchestrator {
     let build: ContextPackBuildResult;
     try { build = ContextPackBuildResultSchema.parse(contextStage.payload) as ContextPackBuildResult; }
     catch { return { valid: false, diagnostics: [{ code: 'error_invalid_context', message: 'Bounded context does not match the current QA context contract.' }] }; }
+    if (this.#store.getQaClarifications(input.project, input.run_id).some(question => !question.answer)) {
+      return { valid: false, diagnostics: [{ code: 'error_pending_clarification', message: 'Respond to the QA agent questions in Studio before validating these scenarios.' }] };
+    }
     const requirements = [...new Map(build.batches.flatMap(batch => batch.context.requirements).map(item => [item.requirement_id, item])).values()];
     const evidenceIds = new Set(build.batches.flatMap(batch => batch.context.evidence.map(item => item.evidence_id)));
     const evidenceSources = new Set(build.batches.flatMap(batch => batch.context.evidence.map(item => item.source_ref.source_id)));
