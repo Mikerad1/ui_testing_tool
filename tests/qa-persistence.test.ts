@@ -9,6 +9,7 @@ import { CURRENT_SCHEMA_VERSION, Store } from '../src/memory/store.js';
 import { migrateQaPersistenceV19 } from '../src/qa/schema-v19.js';
 import { migrateQaPersistenceV20 } from '../src/qa/schema-v20.js';
 import { QaPersistenceError, type QaExecutionResultInput } from '../src/qa/persistence.js';
+import { studioJiraTestPublication } from '../src/studio/qa-jira-publish.js';
 import {
   type ContextPack,
   type CoverageReport,
@@ -57,6 +58,8 @@ function dropQaTables(database: Database.Database): void {
     'qa_execution_attempts',
     'qa_xray_imports',
     'qa_github_publications',
+    'qa_jira_test_issues',
+    'qa_forge_context',
     'qa_validated_references',
     'qa_decisions',
     'qa_scenario_sets',
@@ -70,7 +73,7 @@ function dropQaTables(database: Database.Database): void {
   ];
   for (const table of tables) database.exec('DROP TABLE IF EXISTS ' + table);
   database.exec('DROP TABLE IF EXISTS dev_history');
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25)').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25,26,27)').run();
 }
 
 function decisionFor(runId: string, scenarios: readonly Scenario[], suffix: string): Decision {
@@ -158,7 +161,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
   let store: Store | undefined;
   try {
     store = new Store(f.filename, 'storefront');
-    assert.equal(CURRENT_SCHEMA_VERSION, 25);
+    assert.equal(CURRENT_SCHEMA_VERSION, 27);
     store.createRun('memory-run');
     const nodeCount = (store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count;
     store.close();
@@ -176,7 +179,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
     native.close();
 
     store = await Store.open(f.filename, 'storefront');
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 25);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 27);
     assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
     assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_runs'").get());
   } finally {
@@ -205,7 +208,7 @@ test('schema v20 host-generation and Xray migration is atomic and restart-safe',
     store = await Store.open(f.filename, 'storefront');
     assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_xray_imports'").get() !== undefined, true);
     assert.equal((store.db.prepare("SELECT count(*) count FROM pragma_table_info('qa_runs') WHERE name='host_generation_pending'").get() as { count: number }).count, 1);
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 25);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 27);
   } finally {
     store?.close();
     await rm(f.directory, { recursive: true, force: true });
@@ -219,7 +222,7 @@ test('schema v24 adds Playwright history to an existing v23 database', async () 
     const { runId } = await prepareApprovedRun(store, 'playwright-v23');
     store.close();
     const old = new Database(filename);
-    old.exec('ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DROP TABLE dev_history; DELETE FROM schema_migrations WHERE version IN (24,25)');
+    old.exec('ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DROP TABLE dev_history; DROP TABLE qa_jira_test_issues; DROP TABLE qa_forge_context; DELETE FROM schema_migrations WHERE version IN (24,25,26,27)');
     old.close();
     const upgraded = await Store.open(filename, project.project_id, project.environment_id);
     try {
@@ -612,4 +615,107 @@ test('Studio QA History preserves partial attempts, multiple stories and recorde
     ], has_more: false });
 
   } finally { store.close(); }
+});
+
+test('v27 migrates without losing QA runs and Jira creation claims survive restart', async () => {
+  const { filename, directory } = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(filename, project.project_id, project.environment_id);
+    const { runId } = await prepareApprovedRun(store, 'v27-jira-claim');
+    store.close();
+    store = undefined;
+    const old = new Database(filename);
+    try { old.exec('DROP TABLE qa_jira_test_issues; DELETE FROM schema_migrations WHERE version=27'); }
+    finally { old.close(); }
+    store = await Store.open(filename, project.project_id, project.environment_id);
+    const destination = 'https://fixture.atlassian.net/SHOP';
+    assert(store.qa.claimJiraTestIssue(project, runId, destination, 'first', '10001'));
+    assert(store.qa.claimJiraTestIssue(project, runId, destination, 'rejected', '10002'));
+    store.qa.settleJiraTestIssue(project, runId, destination, 'rejected', '10002', null);
+    store.close();
+    store = undefined;
+    store = await Store.open(filename, project.project_id, project.environment_id);
+    assert.equal(store.qa.getRun(project, runId).run_id, runId);
+    assert.equal(store.qa.claimJiraTestIssue(project, runId, destination, 'first', '10002'), false);
+    assert.equal(store.qa.jiraTestIssue(project, runId, destination, 'first')?.issue_key, null);
+    assert.equal(store.qa.jiraTestIssue({ ...project, environment_id: 'different' }, runId, destination, 'first'), undefined);
+    store.qa.settleJiraTestIssue(project, runId, destination, 'first', '10001', 'SHOP-100');
+    assert.equal(store.qa.jiraTestIssue(project, runId, destination, 'first')?.issue_key, 'SHOP-100');
+    assert(store.qa.claimJiraTestIssue(project, runId, destination, 'rejected', '10002'));
+    assert.deepEqual(store.db.pragma('foreign_key_check'), []);
+  } finally {
+    store?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('approved direct Jira publication previews exact fields and never repeats an uncertain create', async () => {
+  const { filename, directory } = await fixture();
+  let store: Store | undefined;
+  try {
+    store = new Store(filename, project.project_id, project.environment_id);
+    const { runId } = await prepareApprovedRun(store, 'direct-jira-publish', {
+      ...request('start-direct-jira-publish'), requirement_ids: ['SHOP-7'],
+    });
+    const calls: Array<{ method: string; url: string; body?: any }> = [];
+    let created = false;
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/issuetypes') && !parsed.pathname.includes('/issuetypes/')) {
+        return Response.json({ startAt: 0, total: 1, issueTypes: [{ id: '10001', name: 'Test' }] });
+      }
+      if (parsed.pathname.endsWith('/issuetypes/10001')) {
+        return Response.json({ startAt: 0, total: 3, fields: [
+          { fieldId: 'summary', name: 'Summary', required: true, operations: ['set'] },
+          { fieldId: 'description', name: 'Description', required: false, operations: ['set'] },
+          { fieldId: 'labels', name: 'Labels', required: false, operations: ['set'] },
+        ] });
+      }
+      if (parsed.pathname.endsWith('/search/jql') && method === 'POST') {
+        return Response.json({ issues: [] });
+      }
+      if (parsed.pathname.endsWith('/issue') && method === 'POST') {
+        assert.equal(created, false, 'the fixture accepts at most one create request');
+        created = true;
+        return Response.json({ key: 'SHOP-101' }, { status: 201 });
+      }
+      throw new Error('Unexpected synthetic Jira request: ' + method + ' ' + parsed.pathname);
+    };
+    const provider = { id: 'jira', endpoint: 'https://fixture.atlassian.net/rest/api/3', credential_env: 'JIRA_TOKEN' } as const;
+    const base = { store: store.qa, identity: project, provider, sessionKey: 's'.repeat(64), fetcher,
+      environment: { JIRA_EMAIL: 'qa-fixture@example.test', JIRA_TOKEN: 'synthetic-token' }, stillSelected: () => true };
+    const destination = await studioJiraTestPublication({ ...base,
+      input: { action: 'destinations', project_id: project.project_id, run_id: runId, revision: 'set:7' } });
+    assert.equal('issue_types' in destination && destination.issue_types[0]?.id, '10001');
+    const preview = await studioJiraTestPublication({ ...base,
+      input: { action: 'preview', project_id: project.project_id, run_id: runId, revision: 'set:7', issue_type_id: '10001' } });
+    assert('approval_token' in preview);
+    assert.equal(preview.issues.length, 1);
+    assert.equal(preview.issues[0]?.fields.project.key, 'SHOP');
+    assert.equal(preview.issues[0]?.fields.summary, scenariosFixture[0]?.title);
+    assert.equal(created, false, 'preview does not write to Jira');
+    const result = await studioJiraTestPublication({ ...base,
+      input: { action: 'publish', project_id: project.project_id, run_id: runId, revision: 'set:7', issue_type_id: '10001',
+        approval_token: preview.approval_token, confirmed: true, offset: 0 } });
+    assert('issues' in result);
+    assert.deepEqual(result.issues, [{ scenario_id: scenariosFixture[0]?.scenario_id, state: 'created', issue_key: 'SHOP-101' }]);
+    const createCount = calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/issue')).length;
+    assert.equal(createCount, 1);
+    const retry = await studioJiraTestPublication({ ...base,
+      input: { action: 'publish', project_id: project.project_id, run_id: runId, revision: 'set:7', issue_type_id: '10001',
+        approval_token: preview.approval_token, confirmed: true, offset: 0 } });
+    assert('issues' in retry);
+    assert.deepEqual(retry.issues, result.issues);
+    assert.equal(calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/issue')).length, 1,
+      'a saved receipt prevents a duplicate Jira create');
+    assert.equal(calls.every(call => new URL(call.url).hostname === 'fixture.atlassian.net'), true);
+  } finally {
+    store?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

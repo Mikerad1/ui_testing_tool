@@ -1,6 +1,8 @@
 import { PlaywrightFollowupInput } from '../qa/playwright-followup.js';
 import { JiraRestAdapter } from '../qa/jira/rest.js';
+import { QaPersistenceError } from '../qa/persistence.js';
 import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
+import { JiraTestPublicationRequest, studioJiraTestPublication } from '../studio/qa-jira-publish.js';
 import { devRunSchema } from '../studio/dev-history.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
@@ -1384,6 +1386,32 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
             });return;
           }
+          if(req.method==='POST'&&requestPath==='/studio/api/qa/jira-publication'){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),revision=auth.projectRevision;
+            let input:unknown;try{input=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            const validated=JiraTestPublicationRequest.safeParse(input);
+            if(!validated.success){studioJson(res,400,{error:'invalid_request',message:'The Jira publication request is invalid.'});return;}
+            const {project_id}=validated.data;
+            if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==project_id){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh QA history before publishing.'});return;}
+            const project=projectById.get(project_id),qa=project?.config.qa;
+            const provider=qa?.sources?.providers.find(item=>item.id==='jira');
+            if(!project||!qa?.enabled||!qa.sources?.allowed_providers.includes('jira')||!provider){studioJson(res,409,{error:'jira_not_configured',message:'Configure an approved Jira provider for this project before publishing.'});return;}
+            const overrides=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
+            const stillSelected=()=>studioAuthCurrent(auth,authId,revision)&&auth.selectedProjectId===project_id;
+            try{
+              const result=await studioJiraTestPublication({store:project.store.qa,identity:{project_id,environment_id:project.store.memoryEnvironment},
+                input:validated.data,provider,sessionKey:createHmac('sha256',studioHolderSalt).update('qa-jira-publish:'+authId).digest('hex'),
+                xrayEnabled:qa.xray?.enabled,fetcher:overrides?.fetch??options.jiraFetch,environment:overrides?.environment,stillSelected});
+              if(!stillSelected()){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh QA history before publishing.'});return;}
+              studioJson(res,200,result);return;
+            }catch(error){
+              const code=error instanceof QaPersistenceError?error.code:'internal_error';
+              const status=code==='invalid_request'?400:['project_changed','stale_revision','conflict','invalid_state','not_found','environment_mismatch'].includes(code)?409:500;
+              studioJson(res,status,{error:code,message:error instanceof QaPersistenceError?error.message:'Studio could not verify the Jira publication.'});return;
+            }
+          }
           if(req.method==='POST'&&requestPath==='/studio/api/qa/history/jira-status'){
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
@@ -1477,8 +1505,14 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 const runId=url.searchParams.get('run_id')??'';
                 if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId)){studioJson(res,400,{error:'invalid_request'});return;}
                 const jira=project.config.qa?.sources?.providers.find(provider=>provider.id==='jira');
-                studioJson(res,200,{project_id:identity.project_id,run_id:runId,
-                  ...studioQaHistoryDetail(project.store.qa.getStudioHistoryRun(identity,runId),jira?.endpoint,studioHolderSalt)});return;
+                const detail=studioQaHistoryDetail(project.store.qa.getStudioHistoryRun(identity,runId),jira?.endpoint,studioHolderSalt);
+                const run=project.store.qa.getRun(identity,runId),decision=project.store.qa.getLatestDecision(identity,runId);
+                const publicationAllowed=Boolean(project.config.qa?.enabled&&project.config.qa.sources?.allowed_providers.includes('jira')&&jira
+                  &&!run.request.github_project_issue&&run.request.requirement_ids.length===1&&!run.cancel_requested
+                  &&run.lifecycle.generation_status==='approved_for_execution'&&run.scenario_set_revision
+                  &&decision?.decision==='approve_and_execute'&&decision.scenario_set_revision===run.scenario_set_revision);
+                studioJson(res,200,{project_id:identity.project_id,run_id:runId,...detail,
+                  ...(publicationAllowed?{jira_publication_revision:run.scenario_set_revision}: {})});return;
               }
               const key=(url.searchParams.get('q')??'').trim().toUpperCase();
               const status=url.searchParams.get('status')??'', offset=Number(url.searchParams.get('offset')??'0');

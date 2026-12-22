@@ -526,6 +526,15 @@ export class JiraRestAdapter implements JiraPort {
     }
   }
 
+  private browseUrl(issueKey: string): string {
+    const url = new URL(this.endpoint);
+    const basePath = url.pathname.replace(/\/rest\/api\/3\/?$/i, '').replace(/\/+$/, '');
+    url.pathname = `${basePath}/browse/${encodeURIComponent(issueKey)}`;
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  }
+
   private parseIssue(data: unknown, requestedKey: string, fieldIds: readonly string[]): JiraIssueResource {
     if (!isRecord(data) || !isRecord(data.fields) || data.key !== requestedKey) throw new JiraReadError('invalid_response', 'Jira returned an issue response that did not match the requested issue key.');
     const fields = data.fields;
@@ -556,7 +565,7 @@ export class JiraRestAdapter implements JiraPort {
       source_id: `jira:${requestedKey}`,
       source_type: 'requirement',
       revision: `sha256:${revision}`,
-      locator: requestedKey,
+      locator: this.browseUrl(requestedKey),
     };
     return {
       issue_key: requestedKey,

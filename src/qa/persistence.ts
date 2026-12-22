@@ -429,6 +429,28 @@ export class QaPersistence {
       .run(project.project_id, project.environment_id, runId, attemptId, digest);
   }
 
+  jiraTestIssue(projectInput: unknown, runId: string, destination: string, scenarioId: string) {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare(`SELECT issue_type_id,issue_key FROM qa_jira_test_issues
+      WHERE project_id=? AND environment_id=? AND run_id=? AND destination=? AND scenario_id=?`)
+      .get(project.project_id, project.environment_id, runId, destination, scenarioId) as { issue_type_id: string; issue_key: string | null } | undefined;
+  }
+
+  claimJiraTestIssue(projectInput: unknown, runId: string, destination: string, scenarioId: string, issueTypeId: string): boolean {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare(`INSERT INTO qa_jira_test_issues(project_id,environment_id,run_id,destination,scenario_id,issue_type_id)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,environment_id,run_id,destination,scenario_id) DO NOTHING`)
+      .run(project.project_id, project.environment_id, runId, destination, scenarioId, issueTypeId).changes === 1;
+  }
+
+  settleJiraTestIssue(projectInput: unknown, runId: string, destination: string, scenarioId: string, issueTypeId: string, issueKey: string | null): void {
+    const project = this.#assertProject(projectInput);
+    const where = 'WHERE project_id=? AND environment_id=? AND run_id=? AND destination=? AND scenario_id=? AND issue_type_id=? AND issue_key IS NULL';
+    const keys = [project.project_id, project.environment_id, runId, destination, scenarioId, issueTypeId];
+    if (issueKey) this.#database.prepare('UPDATE qa_jira_test_issues SET issue_key=? ' + where).run(issueKey, ...keys);
+    else this.#database.prepare('DELETE FROM qa_jira_test_issues ' + where).run(...keys);
+  }
+
   getXrayImport(projectInput: unknown, runId: string, revision: string, selectionHash: string): QaXrayImportSnapshot | null {
     const project = this.#assertProject(projectInput);
     const row = this.#database.prepare('SELECT status,result_json FROM qa_xray_imports WHERE project_id=? AND environment_id=? AND run_id=? AND scenario_set_revision=? AND selection_hash=?')

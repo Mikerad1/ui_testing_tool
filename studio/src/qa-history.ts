@@ -2,6 +2,7 @@ import { DatePipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, signal } from '@angular/core';
 import type { PlaywrightFollowup } from '../../src/qa/playwright-followup';
 import { Button } from '@ui-sdk/angular/button';
+import { QaJiraPublishComponent } from './qa-jira-publish';
 
 type Row = { run_id: string; execution_status: string; created_at: string; issue_keys: string[] };
 type Link = { key: string; url?: string };
@@ -9,6 +10,7 @@ type Detail = {
   project_id: string;
   run_id: string;
   jira_status_available: boolean;
+  jira_publication_revision?: string;
   github_board_url?: string;
   stories: Link[];
   work_item_id?: number;
@@ -23,7 +25,7 @@ type Detail = {
 
 @Component({
   selector: 'umb-qa-history',
-  imports: [DatePipe, Button],
+  imports: [DatePipe, Button, QaJiraPublishComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: "./qa-history.css",
   template: `
@@ -79,6 +81,11 @@ type Detail = {
                       @if (jiraCheckedAt()) { <span class="hint">Checked {{jiraCheckedAt() | date:'shortTime'}}</span> }
                       @if (jiraError()) { <span class="error" role="alert">{{jiraError()}}</span> }
                     </div>
+                  }
+                  @if (run.jira_publication_revision) {
+                    @defer (when run.jira_publication_revision) {
+                      <umb-qa-jira-publish [projectId]="projectId" [runId]="chosen.run_id" [revision]="run.jira_publication_revision"></umb-qa-jira-publish>
+                    } @placeholder { <p role="status">Loading approved Jira publication…</p> }
                   }
                   <div class="links">
                     <section><h2>{{run.github_board_url ? 'GitHub issue' : 'Jira stories'}}</h2>

@@ -8,6 +8,8 @@ export function resetQaPersistenceSchemaForLegacyFixture(database: Database.Data
     DROP TABLE IF EXISTS qa_execution_results;
     DROP TABLE IF EXISTS qa_execution_attempts;
     DROP TABLE IF EXISTS qa_xray_imports;
+    DROP TABLE IF EXISTS qa_jira_test_issues;
+    DROP TABLE IF EXISTS qa_forge_context;
     DROP TABLE IF EXISTS qa_github_publications;
     DROP TABLE IF EXISTS qa_validated_references;
     DROP TABLE IF EXISTS qa_decisions;
@@ -21,5 +23,5 @@ export function resetQaPersistenceSchemaForLegacyFixture(database: Database.Data
     DROP TABLE IF EXISTS qa_runs;
   `);
   database.exec('DROP TABLE IF EXISTS dev_history');
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25)').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25,26,27)').run();
 }

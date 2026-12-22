@@ -41,6 +41,8 @@ The comment includes scenario outcomes in their local QA report order, the attem
 
 Enabled QA requires an explicit issue selection and a provider/repository allowlist. The configuration below is for Jira. One or both of Azure DevOps and GitHub can supply a merged pull request. For Jira projects mapped to Azure DevOps, `qa_start` also requires the positive 32-bit `azure_devops_work_item_id`; that work item's linked pull request relations are the only Azure DevOps discovery source. UMB validates each reference against the configured organization, project, and repository allowlist and never scans repository history. The work item or linked PR metadata must evidence every selected Jira key. An explicit `issue_keys` selection ignores mentions of other tickets; legacy `issue_key` starts still reject conflicting associations. Missing or incomplete evidence fails closed. Changed-code evidence is normalized and bounded before it is added to the context pack. For legacy single-key starts, Jira links are followed only for same-project Jira issues through the configured Jira origin. Local UMB knowledge retrieval always remains available as the base context source.
 
+Jira/Azure DevOps runs also add optional, bounded context excerpts for the Jira summary, work-item title and description, and eligible linked PR metadata. Each excerpt carries a source link and provenance; PR metadata is tied to its immutable implementation revision. External record text is treated as untrusted context, unselected Jira keys are redacted, and provider or token-budget truncation is surfaced in the context warnings and budget report. Jira acceptance criteria remain the mandatory requirements.
+
 ```yaml
 qa:
   enabled: true
