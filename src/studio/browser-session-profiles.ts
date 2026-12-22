@@ -11,16 +11,23 @@ export type StudioBrowserProfileLease = { userDataDir: string; token: symbol; re
 const ENABLED_MARKER = 'UMB_STUDIO_BROWSER_SESSION_PROFILE_V1\n';
 const execFileAsync = promisify(execFile);
 const WINDOWS_PRIVATE_ACL_CHECK = [
-  "$ErrorActionPreference = 'Stop'",
-  '$targets = @()',
-  'for ($index = 0; $index -lt [int]$env:UMB_STUDIO_PROFILE_ACL_COUNT; $index++) { $targets += [System.Environment]::GetEnvironmentVariable("UMB_STUDIO_PROFILE_ACL_$index") }',
-  "if ($null -eq $targets -or $targets.Count -lt 1) { throw 'Missing profile path.' }",
-  '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+  '$target = $env:UMB_STUDIO_PROFILE_ACL_PATH',
+  "if ([string]::IsNullOrEmpty($target)) { [Console]::Out.Write('acl-target-missing'); exit }",
+  'try { $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { [Console]::Out.Write(\'acl-identity-unavailable\'); exit }',
   "$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0')",
-  'foreach ($target in $targets) { $attributes = [System.IO.File]::GetAttributes($target); $item = if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) { [System.IO.DirectoryInfo]::new($target) } else { [System.IO.FileInfo]::new($target) }; $acl = $item.GetAccessControl(); $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; if ($ownerSid -ne $userSid) { throw \'Profile path is not owned by the current user.\' }; foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Value; if ($allowed -notcontains $sid) { throw \'Profile path grants access to another principal.\' } } } }',
+  'try { $attributes = [System.IO.File]::GetAttributes($target); $item = if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) { [System.IO.DirectoryInfo]::new($target) } else { [System.IO.FileInfo]::new($target) }; $acl = $item.GetAccessControl() } catch { [Console]::Out.Write(\'acl-metadata-unavailable\'); exit }',
+  'try { $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { [Console]::Out.Write(\'acl-owner-unavailable\'); exit }',
+  "if ($ownerSid -ne $userSid) { [Console]::Out.Write('acl-owner-mismatch'); exit }",
+  'try { $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) } catch { [Console]::Out.Write(\'acl-rules-unavailable\'); exit }',
+  'foreach ($rule in $rules) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Value; if ($allowed -notcontains $sid) { [Console]::Out.Write(\'acl-unexpected-allow\'); exit } } }',
   "[Console]::Out.Write('private')",
 ].join('; ');
-const windowsAclEnvironment = (targets: string[]): NodeJS.ProcessEnv => {
+const WINDOWS_ACL_FAILURE_CATEGORIES = new Set([
+  'acl-target-missing', 'acl-identity-unavailable', 'acl-metadata-unavailable',
+  'acl-owner-unavailable', 'acl-owner-mismatch', 'acl-rules-unavailable',
+  'acl-unexpected-allow', 'acl-check-failed', 'acl-timeout', 'acl-process-unavailable',
+]);
+const windowsAclEnvironment = (target: string): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {};
   // Keep powershell.exe (5.1) on its trusted system module tree. A parent
   // PowerShell 7 process can pass paths to incompatible modules.
@@ -31,8 +38,7 @@ const windowsAclEnvironment = (targets: string[]): NodeJS.ProcessEnv => {
   const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
   if (!systemRoot) throw new Error('The Windows system module path is unavailable.');
   env.PSModulePath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
-  env.UMB_STUDIO_PROFILE_ACL_COUNT = String(targets.length);
-  targets.forEach((target, index) => { env[`UMB_STUDIO_PROFILE_ACL_${index}`] = target; });
+  env.UMB_STUDIO_PROFILE_ACL_PATH = target;
   return env;
 };
 
@@ -230,14 +236,27 @@ export class StudioBrowserSessionProfiles {
 
   private async assertWindowsPrivatePaths(targets: string[]): Promise<void> {
     if (process.platform !== 'win32' || targets.length === 0) return;
-    try {
-      await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PRIVATE_ACL_CHECK], {
-        env: windowsAclEnvironment([...new Set(targets)]),
-        timeout: 30000,
-        windowsHide: true,
-      });
-    } catch {
-      throw new Error('The Studio browser storage is not private or could not be verified.');
+    for (const target of new Set(targets)) {
+      let result: string;
+      try {
+        const { stdout } = await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PRIVATE_ACL_CHECK], {
+          env: windowsAclEnvironment(target),
+          timeout: 30000,
+          windowsHide: true,
+        });
+        result = stdout.trim();
+      } catch (error) {
+        const failure = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string; stdout?: string };
+        const marker = failure.stdout?.trim();
+        result = marker && WINDOWS_ACL_FAILURE_CATEGORIES.has(marker) ? marker
+          : failure.killed || failure.signal ? 'acl-timeout'
+            : failure.code === 'ENOENT' || failure.code === 'EACCES' ? 'acl-process-unavailable'
+              : 'acl-check-failed';
+      }
+      if (result !== 'private') {
+        const category = WINDOWS_ACL_FAILURE_CATEGORIES.has(result) ? result : 'acl-check-failed';
+        throw new Error(`The Studio browser storage is not private or could not be verified (${category}).`);
+      }
     }
   }
 
