@@ -12,21 +12,22 @@ import type { Config } from '../src/config/config.js';
 
 const listen=async(server:Server)=>{server.listen(0,'127.0.0.1');await once(server,'listening');return(server.address() as {port:number}).port;};
 const close=async(server:Server)=>{if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));};
+const privateTestRoot=process.platform==='win32'?os.homedir():os.tmpdir();
 
 test('Studio API remembers and forgets synthetic operator sessions across restarts with project, agent, and fallback isolation', {timeout:30000}, async()=>{
-  const temporary=await mkdtemp(path.join(os.tmpdir(),'umb-studio-session-api-')),probe=createServer(),port=await listen(probe);await close(probe);
+  const temporary=await mkdtemp(path.join(privateTestRoot,'umb-studio-session-api-')),probe=createServer(),port=await listen(probe);await close(probe);
   const dataDirectory=path.join(temporary,'app-data'),operatorCode='api-profile-fixture',projects:ServeProject[]=[],stores:Store[]=[],controllers:SyntheticBrowserController[]=[],persistedSessions=new Map<string,boolean>();
-  const failPersistent={next:false};let stopServer:(()=>Promise<void>)|undefined;
+  const failPersistent={next:false},failClose={next:false};let stopServer:(()=>Promise<void>)|undefined;
   const makeProject=async(id:string,name:string)=>{
     const projectRoot=path.join(temporary,id),knowledgeRoot=path.join(projectRoot,'knowledge'),database=path.join(projectRoot,'.umb','memory.sqlite');
     await mkdir(knowledgeRoot,{recursive:true});await mkdir(path.dirname(database),{recursive:true});
     const config={version:1,project:{id,name,base_url:'http://fixture.local/home'},server:{host:'127.0.0.1',port,auth:{mode:'none'}},browser:{engine:'chromium',headless:true,viewport:{width:800,height:600},allowed_origins:[]},memory:{database},knowledge:{path:knowledgeRoot}} as Config;
     const store=new Store(database,id);stores.push(store);
-    const project:ServeProject={config,store,projectRoot,knowledgeRoot,createBrowser:()=>{const controller=new SyntheticBrowserController(persistedSessions,failPersistent);controllers.push(controller);return controller as unknown as BrowserController;}};
+    const project:ServeProject={config,store,projectRoot,knowledgeRoot,createBrowser:()=>{const controller=new SyntheticBrowserController(persistedSessions,failPersistent,failClose);controllers.push(controller);return controller as unknown as BrowserController;}};
     projects.push(project);return project;
   };
   const first=await makeProject('synthetic-one','Synthetic one'),second=await makeProject('synthetic-two','Synthetic two');
-  const startServer=async()=>{stopServer=await serve(first.config,first.store,new SyntheticBrowserController(persistedSessions,failPersistent) as unknown as BrowserController,{projects,studioRoot:path.resolve('studio/src'),studioBrowserDataDir:dataDirectory,studioOperatorCode:operatorCode,studioAllowHeadlessRecordingTests:true,maxBrowserContexts:8,idleTimeoutMs:30000});};
+  const startServer=async()=>{stopServer=await serve(first.config,first.store,new SyntheticBrowserController(persistedSessions,failPersistent,failClose) as unknown as BrowserController,{projects,studioRoot:path.resolve('studio/src'),studioBrowserDataDir:dataDirectory,studioOperatorCode:operatorCode,studioAllowHeadlessRecordingTests:true,maxBrowserContexts:8,idleTimeoutMs:30000});};
   const studioOrigin=`http://127.0.0.1:${port}`,api=`${studioOrigin}/studio/api`;
   const login=async(projectId:string)=>{
     const response=await fetch(`${api}/session`,{method:'POST',headers:{origin:studioOrigin,'content-type':'application/json'},body:JSON.stringify({operator_code:operatorCode})});assert.equal(response.status,200);
@@ -74,12 +75,23 @@ test('Studio API remembers and forgets synthetic operator sessions across restar
     assert.equal((await post(owner,'start',first.config.project.id)).status,200);assert.equal(controllers.at(-1)!.isSignedIn(),true,'the saved profile remains intact after fallback');await post(owner,'close',first.config.project.id);
 
     assert.equal((await select(owner,second.config.project.id)).status,200);assert.equal((await view(owner)).browser_remembered,false);
-    assert.equal((await post(owner,'start',second.config.project.id)).status,200);assert.equal(controllers.at(-1)!.isSignedIn(),false,'a second project receives an independent empty profile');await post(owner,'close',second.config.project.id);
+    assert.equal((await post(owner,'remember',second.config.project.id)).status,200,'the second project can enable its own profile');
+    const secondProjectBrowser=controllers.at(-1)!;assert.equal(secondProjectBrowser.isSignedIn(),false,'a second project receives an independent empty profile');await post(owner,'close',second.config.project.id);
     assert.equal((await select(owner,first.config.project.id)).status,200);
+    const secondOwner=await login(second.config.project.id);
     assert.equal((await post(owner,'start',first.config.project.id)).status,200);const ownerBrowser=controllers.at(-1)!;assert.equal(ownerBrowser.isPersistent(),true);
-    const forgotten=await post(owner,'forget',first.config.project.id);assert.equal(forgotten.status,200);assert.equal((await forgotten.json() as any).browser_remembered,false);
+    failClose.next=true;
+    const failedForget=await post(owner,'forget',first.config.project.id),failedForgetBody=await failedForget.json() as {error?:string;message?:string};
+    assert.equal(failedForget.status,409);assert.equal(failedForgetBody.error,'browser_close_failed');assert.match(failedForgetBody.message??'',/close its Chromium window and retry/i);
+    assert.equal(ownerBrowser.browser.isConnected(),true,'a failed close keeps Chromium alive and its lease owned');
+    assert.equal((await view(owner)).browser_remembered,true,'a failed close leaves the saved profile in place');
+    assert.equal((await view(secondOwner)).browser_remembered,true,'the second project profile remains independent');
+    assert.equal((await post(secondOwner,'start',second.config.project.id)).status,200);assert.equal(controllers.at(-1)!.isPersistent(),true,'the second project can still use its own profile');await post(secondOwner,'close',second.config.project.id);
+    assert.equal((await post(owner,'forget',first.config.project.id)).status,200,'retrying Forget after the browser closes succeeds');
+    assert.equal((await post(secondOwner,'start',second.config.project.id)).status,200);assert.equal(controllers.at(-1)!.isPersistent(),true,'forgetting the first project leaves the second profile available');await post(secondOwner,'close',second.config.project.id);
     assert.equal(ownerBrowser.page.isClosed(),true,'the owning window closes its dedicated browser before forgetting the profile');
-    assert.deepEqual(await readdir(path.join(dataDirectory,'studio-browser-sessions')),[],'forget deletes the project profile data');
+    assert.deepEqual((await readdir(path.join(dataDirectory,'studio-browser-sessions'))).length,1,'forget deletes only the selected project profile');
+    assert.equal((await view(owner)).browser_remembered,false);
   }finally{
     await stopServer?.().catch(()=>{});for(const controller of controllers)await controller.close().catch(()=>{});for(const store of stores)store.close();await rm(temporary,{recursive:true,force:true});
   }
@@ -95,7 +107,7 @@ class SyntheticBrowserController {
   private disconnected?:()=>void;
   private profile?:string;
   userDataDir?:string;
-  constructor(private readonly persistedSessions:Map<string,boolean>,private readonly failPersistent:{next:boolean}){
+  constructor(private readonly persistedSessions:Map<string,boolean>,private readonly failPersistent:{next:boolean},private readonly failClose:{next:boolean}){
     this.browser={isConnected:()=>this.connected,once:(_event,listener)=>{this.disconnected=listener;}};
     this.page={url:()=>this.currentUrl,isClosed:()=>this.closed,bringToFront:async()=>{}};
   }
@@ -105,7 +117,7 @@ class SyntheticBrowserController {
     this.profile=options.userDataDir;this.userDataDir=options.userDataDir;this.signedIn=Boolean(this.profile&&this.persistedSessions.get(this.profile));return undefined;
   }
   async navigate(url:string){this.currentUrl=url;return undefined;}
-  async close(){if(this.profile)this.persistedSessions.set(this.profile,this.signedIn);this.closed=true;this.connected=false;this.disconnected?.();}
+  async close(){if(this.profile&&this.failClose.next){this.failClose.next=false;throw new Error('Synthetic persistent browser close failure.');}if(this.profile)this.persistedSessions.set(this.profile,this.signedIn);this.closed=true;this.connected=false;this.disconnected?.();}
   signIn(){this.signedIn=true;}
   isSignedIn(){return this.signedIn;}
   isPersistent(){return Boolean(this.profile);}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
-import { access, mkdir, readdir, rm } from 'node:fs/promises';
+import { access, mkdir, readdir, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { BrowserController } from '../dist/src/browser/controller.js';
@@ -74,7 +74,7 @@ test('Studio remembers a synthetic project session only in its dedicated per-pro
 
     const remembered=await browserAction(owner,'remember');assert.equal(remembered.status,200);
     const view=await remembered.json() as any;assert.equal(view.browser_remembered,true);assert.equal(view.browser_persistence_fallback,false);
-    const profilesRoot=path.join(dataDirectory,'studio-browser-sessions'),profileEntries=await readdir(profilesRoot);assert.equal(profileEntries.length,1,'only the selected project gets a local profile');
+    const profilesRoot=path.join(await realpath(dataDirectory),'studio-browser-sessions'),profileEntries=await readdir(profilesRoot);assert.equal(profileEntries.length,1,'only the selected project gets a local profile');
     const profileDirectory=path.join(profilesRoot,profileEntries[0]!);await assertPrivateProfilePath(profileDirectory,0o700);
     await access(path.join(profileDirectory,'.umb-studio-profile-enabled'));
     const persistent=browsers.at(-1)!;await signInNormally(persistent);
@@ -123,4 +123,4 @@ test('Studio remembers a synthetic project session only in its dedicated per-pro
   }
 });
 
-async function mkdtempSafe():Promise<string>{const root=path.join(os.tmpdir(),`umb-studio-browser-profile-${process.pid}-${Date.now()}`);await mkdir(root,{recursive:true,mode:0o700});return root;}
+async function mkdtempSafe():Promise<string>{const root=path.join(process.platform==='win32'?os.homedir():os.tmpdir(),`umb-studio-browser-profile-${process.pid}-${Date.now()}`);await mkdir(root,{recursive:true,mode:0o700});return root;}

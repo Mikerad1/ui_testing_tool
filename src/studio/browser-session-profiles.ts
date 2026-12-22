@@ -12,23 +12,20 @@ const ENABLED_MARKER = 'UMB_STUDIO_BROWSER_SESSION_PROFILE_V1\n';
 const execFileAsync = promisify(execFile);
 const WINDOWS_PRIVATE_ACL_CHECK = [
   "$ErrorActionPreference = 'Stop'",
-  '$target = $env:UMB_STUDIO_PROFILE_ACL_PATH',
-  "if ([string]::IsNullOrEmpty($target)) { throw 'Missing profile path.' }",
-  '$acl = Get-Acl -LiteralPath $target',
+  '$targets = @(ConvertFrom-Json $env:UMB_STUDIO_PROFILE_ACL_PATHS)',
+  "if ($null -eq $targets -or $targets.Count -lt 1) { throw 'Missing profile path.' }",
   '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-  '$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
-  "if ($ownerSid -ne $userSid) { throw 'Profile path is not owned by the current user.' }",
   "$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0')",
-  'foreach ($rule in $acl.Access) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($allowed -notcontains $sid) { throw \'Profile path grants access to another principal.\' } } }',
+  'foreach ($target in $targets) { $acl = Get-Acl -LiteralPath $target; $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; if ($ownerSid -ne $userSid) { throw \'Profile path is not owned by the current user.\' }; foreach ($rule in $acl.Access) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($allowed -notcontains $sid) { throw \'Profile path grants access to another principal.\' } } } }',
   "[Console]::Out.Write('private')",
 ].join('; ');
-const windowsAclEnvironment = (target: string): NodeJS.ProcessEnv => {
+const windowsAclEnvironment = (targets: string[]): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {};
   for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PSModulePath']) {
     const value = process.env[name];
     if (value) env[name] = value;
   }
-  env.UMB_STUDIO_PROFILE_ACL_PATH = target;
+  env.UMB_STUDIO_PROFILE_ACL_PATHS = JSON.stringify(targets);
   return env;
 };
 
@@ -37,7 +34,6 @@ export class StudioBrowserSessionProfiles {
   private readonly dataDirectory: string;
   private readonly active = new Map<string, symbol>();
   private readonly queues = new Map<string, Promise<void>>();
-  private readonly privateWindowsPaths = new Set<string>();
 
   constructor(dataDirectory = process.env.UMB_DESKTOP_DATA || path.join(os.homedir(), '.umb')) {
     this.dataDirectory = path.resolve(dataDirectory);
@@ -104,6 +100,7 @@ export class StudioBrowserSessionProfiles {
       if (activeLease && !ownsActiveLease) throw new Error('The saved Studio browser session is active in another Studio window.');
       await closeOwner();
       if (this.active.has(paths.key)) throw new Error('The saved Studio browser session is still open.');
+      await this.markerExists(paths.profileDirectory);
       const info = await lstat(paths.profileDirectory).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? undefined : Promise.reject(error));
       if (!info) return;
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('The saved Studio browser profile path is unsafe.');
@@ -175,7 +172,7 @@ export class StudioBrowserSessionProfiles {
     if (!dataInfo) return undefined;
     if (dataInfo.isSymbolicLink() || !dataInfo.isDirectory()) throw new Error('The Studio app-data directory is unsafe.');
     const dataRoot = await realpath(this.dataDirectory);
-    await this.assertWindowsPrivatePath(dataRoot);
+    await this.assertWindowsPrivatePaths([dataRoot]);
     const profilesDirectory = path.join(dataRoot, 'studio-browser-sessions');
     if (create) await this.ensurePrivateDirectory(profilesDirectory);
     else {
@@ -183,7 +180,7 @@ export class StudioBrowserSessionProfiles {
       if (!info) return undefined;
       if (info.isSymbolicLink() || !info.isDirectory() || await realpath(profilesDirectory) !== profilesDirectory) throw new Error('The Studio browser profile root is unsafe.');
       if (process.platform !== 'win32' && (info.mode & 0o777) !== 0o700) throw new Error('The Studio browser profile root is not private.');
-      await this.assertWindowsPrivatePath(profilesDirectory);
+      await this.assertWindowsPrivatePaths([profilesDirectory]);
     }
     return { key, profilesDirectory, profileDirectory: path.join(profilesDirectory, key) };
   }
@@ -193,13 +190,15 @@ export class StudioBrowserSessionProfiles {
     if (!directory) return false;
     if (directory.isSymbolicLink() || !directory.isDirectory() || await realpath(profileDirectory) !== profileDirectory) throw new Error('The saved Studio browser profile path is unsafe.');
     if (process.platform !== 'win32' && (directory.mode & 0o777) !== 0o700) throw new Error('The saved Studio browser profile is not private.');
-    await this.assertWindowsPrivatePath(profileDirectory);
     const marker = path.join(profileDirectory, '.umb-studio-profile-enabled');
     const file = await lstat(marker).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? undefined : Promise.reject(error));
-    if (!file) return false;
+    if (!file) {
+      await this.assertWindowsPrivatePaths([profileDirectory]);
+      return false;
+    }
     await this.validateMarker(marker, file);
     if (process.platform !== 'win32' && (file.mode & 0o777) !== 0o600) throw new Error('The Studio browser setting is not private.');
-    await this.assertWindowsPrivatePath(marker);
+    await this.assertWindowsPrivatePaths([profileDirectory, marker]);
     return true;
   }
 
@@ -215,23 +214,24 @@ export class StudioBrowserSessionProfiles {
     if (process.platform !== 'win32') {
       await chmod(directory, 0o700);
       if (((await lstat(directory)).mode & 0o777) !== 0o700) throw new Error('The Studio browser profile directory is not private.');
-    } else await this.assertWindowsPrivatePath(directory);
+    } else await this.assertWindowsPrivatePaths([directory]);
   }
 
   private async assertWindowsPrivatePath(target: string): Promise<void> {
-    if (process.platform !== 'win32') return;
-    const cacheKey = path.resolve(target).toLowerCase();
-    if (this.privateWindowsPaths.has(cacheKey)) return;
+    await this.assertWindowsPrivatePaths([target]);
+  }
+
+  private async assertWindowsPrivatePaths(targets: string[]): Promise<void> {
+    if (process.platform !== 'win32' || targets.length === 0) return;
     try {
       await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PRIVATE_ACL_CHECK], {
-        env: windowsAclEnvironment(target),
-        timeout: 10000,
+        env: windowsAclEnvironment([...new Set(targets)]),
+        timeout: 15000,
         windowsHide: true,
       });
     } catch {
       throw new Error('The Studio browser storage is not private or could not be verified.');
     }
-    this.privateWindowsPaths.add(cacheKey);
   }
 
   private async serialized<T>(key: string, action: () => Promise<T>): Promise<T> {

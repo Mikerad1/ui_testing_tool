@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { StudioBrowserSessionProfiles } from '../src/studio/browser-session-profiles.js';
 import { assertPrivateProfilePath, grantBroadProfileAccess } from './studio-browser-profile-privacy.js';
 
-test('Studio browser profile opt-in is private, per-project, and serialized with forget', {timeout:10000}, async()=>{
-  const temporary=await mkdtemp(path.join(os.tmpdir(),'umb-browser-profile-manager-'));
+const privateTestRoot=process.platform==='win32'?os.homedir():os.tmpdir();
+
+test('Studio browser profile opt-in is private, per-project, and serialized with forget', {timeout:30000}, async()=>{
+  const temporary=await mkdtemp(path.join(privateTestRoot,'umb-browser-profile-manager-'));
   try{
     const dataDirectory=path.join(temporary,'app-data'),projectRoot=path.join(temporary,'project-one'),otherProjectRoot=path.join(temporary,'project-two');
     await mkdir(projectRoot);await mkdir(otherProjectRoot);
@@ -17,7 +19,7 @@ test('Studio browser profile opt-in is private, per-project, and serialized with
     await profiles.remember(one);
     assert.equal(await profiles.isRemembered(one),true);
     assert.equal(await profiles.isRemembered(two),false);
-    const profileRoot=path.join(dataDirectory,'studio-browser-sessions'),projectDirectories=await readdir(profileRoot);assert.equal(projectDirectories.length,1);
+    const profileRoot=path.join(await realpath(dataDirectory),'studio-browser-sessions'),projectDirectories=await readdir(profileRoot);assert.equal(projectDirectories.length,1);
     const profileDirectory=path.join(profileRoot,projectDirectories[0]!);
     await assertPrivateProfilePath(profileRoot,0o700);
     await assertPrivateProfilePath(profileDirectory,0o700);
@@ -46,8 +48,8 @@ test('Studio browser profile opt-in is private, per-project, and serialized with
   }finally{await rm(temporary,{recursive:true,force:true});}
 });
 
-test('Studio refuses symlinked or broadly accessible saved browser profile directories', {timeout:10000}, async()=>{
-  const temporary=await mkdtemp(path.join(os.tmpdir(),'umb-browser-profile-permissions-'));
+test('Studio refuses symlinked or broadly accessible saved browser profile directories', {timeout:30000}, async()=>{
+  const temporary=await mkdtemp(path.join(privateTestRoot,'umb-browser-profile-permissions-'));
   try{
     const projectRoot=path.join(temporary,'project');await mkdir(projectRoot);
     const profiles=new StudioBrowserSessionProfiles(path.join(temporary,'app-data')),project={id:'profile',root:projectRoot};
@@ -60,5 +62,21 @@ test('Studio refuses symlinked or broadly accessible saved browser profile direc
     await rm(directory,{recursive:true,force:true});
     const outside=path.join(temporary,'outside-profile');await mkdir(outside);await symlink(outside,directory,process.platform==='win32'?'junction':undefined);
     await assert.rejects(profiles.isRemembered(project),/unsafe/);
+  }finally{await rm(temporary,{recursive:true,force:true});}
+});
+
+test('Studio rechecks Windows profile ACLs after widening and same-path recreation', {timeout:30000,skip:process.platform!=='win32'}, async()=>{
+  const temporary=await mkdtemp(path.join(privateTestRoot,'umb-browser-profile-acl-recheck-'));
+  try{
+    const projectRoot=path.join(temporary,'project');await mkdir(projectRoot);
+    const profiles=new StudioBrowserSessionProfiles(path.join(temporary,'app-data')),project={id:'acl-recheck',root:projectRoot};
+    await profiles.remember(project);
+    const profileRoot=path.join(temporary,'app-data','studio-browser-sessions'),entry=(await readdir(profileRoot))[0]!,directory=path.join(profileRoot,entry);
+    await grantBroadProfileAccess(directory);
+    await assert.rejects(profiles.isRemembered(project),/not private|could not be verified/i,'the same manager detects ACL widening after an earlier successful check');
+    await rm(directory,{recursive:true,force:true});
+    await mkdir(directory);
+    await grantBroadProfileAccess(directory);
+    await assert.rejects(profiles.isRemembered(project),/not private|could not be verified/i,'a recreated directory at the same path is checked again');
   }finally{await rm(temporary,{recursive:true,force:true});}
 });
