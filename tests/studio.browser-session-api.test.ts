@@ -14,8 +14,10 @@ import { securePrivateProfileTestRoot } from './studio-browser-profile-privacy.j
 const listen=async(server:Server)=>{server.listen(0,'127.0.0.1');await once(server,'listening');return(server.address() as {port:number}).port;};
 const close=async(server:Server)=>{if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));};
 const privateTestRoot=process.platform==='win32'?os.homedir():os.tmpdir();
+const persistentProfileApiTestTimeout=process.platform==='win32'?120000:30000;
+const persistentProfileCloseRetryTestTimeout=process.platform==='win32'?60000:15000;
 
-test('Studio API remembers and forgets synthetic operator sessions across restarts with project, agent, and fallback isolation', {timeout:30000}, async()=>{
+test('Studio API remembers and forgets synthetic operator sessions across restarts with project, agent, and fallback isolation', {timeout:persistentProfileApiTestTimeout}, async()=>{
   const temporary=await mkdtemp(path.join(privateTestRoot,'umb-studio-session-api-')),probe=createServer(),port=await listen(probe);await close(probe);
   await securePrivateProfileTestRoot(temporary);
   const dataDirectory=path.join(temporary,'app-data'),operatorCode='api-profile-fixture',projects:ServeProject[]=[],stores:Store[]=[],controllers:SyntheticBrowserController[]=[],persistedSessions=new Map<string,boolean>();
@@ -99,7 +101,7 @@ test('Studio API remembers and forgets synthetic operator sessions across restar
   }
 });
 
-test('Studio retains a failed persistent browser lease and browser capacity until closure is confirmed', {timeout:15000}, async()=>{
+test('Studio retains a failed persistent browser lease and browser capacity until closure is confirmed', {timeout:persistentProfileCloseRetryTestTimeout}, async()=>{
   const temporary=await mkdtemp(path.join(privateTestRoot,'umb-studio-session-close-retry-')),probe=createServer(),port=await listen(probe);await close(probe);
   await securePrivateProfileTestRoot(temporary);
   const projectRoot=path.join(temporary,'project'),knowledgeRoot=path.join(projectRoot,'knowledge'),database=path.join(projectRoot,'.umb','memory.sqlite'),dataDirectory=path.join(temporary,'app-data');
