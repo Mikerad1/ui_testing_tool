@@ -11,13 +11,14 @@ import { chromium } from 'playwright';
 import { Store } from '../src/memory/store.js';
 import { serve, type ServeProject } from '../src/mcp/server.js';
 import type { Config } from '../src/config/config.js';
-import { assertPrivateProfilePath } from './studio-browser-profile-privacy.js';
+import { assertPrivateProfilePath, securePrivateProfileTestRoot } from './studio-browser-profile-privacy.js';
 
 const listen=async(server:Server)=>{server.listen(0,'127.0.0.1');await once(server,'listening');return(server.address() as {port:number}).port;};
 const close=async(server:Server)=>{if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));};
 
 test('Studio remembers a synthetic project session only in its dedicated per-project browser profile', {timeout:90000,skip:process.env.UMB_REQUIRE_STUDIO_BROWSER!=='1'&&!existsSync(process.env.UMB_CHROMIUM_PATH??chromium.executablePath())}, async()=>{
-  const temp=await mkdtempSafe(),app=createServer((request,response)=>{
+  const temp=await mkdtempSafe();await securePrivateProfileTestRoot(temp);
+  const app=createServer((request,response)=>{
     if(request.url==='/login'&&request.method==='POST'){
       response.writeHead(303,{location:'/home','set-cookie':['fixture_persistent_session=synthetic-operator; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax','fixture_session_only=synthetic-temporary; Path=/; HttpOnly; SameSite=Lax']}).end();return;
     }

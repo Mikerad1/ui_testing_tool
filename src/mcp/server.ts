@@ -107,7 +107,8 @@ function reply(res: ServerResponse, status: number, message: string) { if (!res.
 export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;studioBrowserDataDir?:string;quietStudio?:boolean;onSessionCountChange?:(count:number)=>void;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean;/** Test harness only: pause preparation after an exclusive flow-test reservation is acquired. Never configured from Studio or project YAML. */studioFlowTestPreparationGate?:()=>Promise<void>};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true;profileLease?:StudioBrowserProfileLease;sessionNotice?:string};
-type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;recordingQueue?:Promise<unknown>;projectRevision:number};
+type StudioPendingBrowserCleanup={sessionBrowser:BrowserController;selectedProject:ServeProject;profileLease?:StudioBrowserProfileLease;sessionNotice:string};
+type StudioAuthSession={expiresAt:number;selectedProjectId?:string;timer?:NodeJS.Timeout;stopCapture?:(reason:string)=>Promise<void>;recordingBrowser?:StudioRecordingBrowser;pendingBrowserCleanup?:StudioPendingBrowserCleanup;recordingQueue?:Promise<unknown>;projectRevision:number};
 class StudioRecordingBrowserCloseError extends Error {}
 type StudioDiscoveryCapture={projectId:string;exactPath:boolean;status:'active'|'paused'|'ended';mcpSessionId?:string;tabId?:string;browserSessionId?:string;currentScreenId?:string;lastRevision:number;screens:Map<string,DiscoveredScreen>;notice?:string};
 type StudioDiscoveryCandidate={mcpSessionId:string;tabId:string};
@@ -209,25 +210,43 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     const dedicated=auth.recordingBrowser;
     return dedicated?.id===id?dedicated:sessions.get(id);
   }
+  function studioBrowserStillConnected(controller:BrowserController,closeCompleted:boolean):boolean{
+    try{
+      const probe=(controller as BrowserController&{isConnected?:()=>boolean}).isConnected;
+      if(typeof probe==='function')return probe.call(controller);
+      const browser=(controller as unknown as {browser?:{isConnected?:()=>boolean}}).browser;
+      return typeof browser?.isConnected==='function'?browser.isConnected():!closeCompleted;
+    }catch{return !closeCompleted;}
+  }
+  async function closeStudioBrowserController(controller:BrowserController){
+    let closeCompleted=false;
+    try{await controller.close();closeCompleted=true;}catch{}
+    if(studioBrowserStillConnected(controller,closeCompleted))throw new StudioRecordingBrowserCloseError('Studio could not confirm the dedicated Chromium browser is closed. Close its Chromium window and retry; the saved session is still protected.');
+  }
   async function closeStudioRecordingBrowser(auth:StudioAuthSession,reason='The dedicated recording browser was closed. Captured steps are ready for review.'){
-    const browser=auth.recordingBrowser;if(!browser)return;
-    cancelStudioFlowTests(auth,'The dedicated Studio browser closed.');
-    const recording=studioFlowRecordings.get(auth);
-    if(recording?.browserSessionId===browser.id)await auth.stopCapture?.(reason).catch(()=>{});
-    try{await browser.sessionBrowser.close();}catch{}
-    let stillConnected=true;
-    try{stillConnected=browser.sessionBrowser.browser.isConnected();}catch{}
-    if(stillConnected)throw new StudioRecordingBrowserCloseError('Studio could not confirm the dedicated Chromium browser is closed. Close its Chromium window and retry; the saved session is still protected.');
-    await browser.profileLease?.release();
-    auth.recordingBrowser=undefined;browser.closed=true;
-    const discovery=studioDiscoveryCaptures.get(auth);
-    if(discovery?.mcpSessionId===browser.id){
-      discovery.status='ended';discovery.mcpSessionId=undefined;discovery.tabId=undefined;
-      discovery.notice='The project browser was closed. Review and save your observed screens before starting again.';
+    const browser=auth.recordingBrowser;
+    if(browser){
+      cancelStudioFlowTests(auth,'The dedicated Studio browser closed.');
+      const recording=studioFlowRecordings.get(auth);
+      const discovery=studioDiscoveryCaptures.get(auth),discoveryOwned=discovery?.mcpSessionId===browser.id;
+      if(recording?.browserSessionId===browser.id)await auth.stopCapture?.(reason).catch(()=>{});
+      await closeStudioBrowserController(browser.sessionBrowser);
+      await browser.profileLease?.release();
+      auth.recordingBrowser=undefined;browser.closed=true;
+      if(discoveryOwned&&discovery&&studioDiscoveryCaptures.get(auth)===discovery&&(!discovery.mcpSessionId||discovery.mcpSessionId===browser.id)){
+        discovery.status='ended';discovery.mcpSessionId=undefined;discovery.tabId=undefined;
+        discovery.notice='The project browser was closed. Review and save your observed screens before starting again.';
+      }
+      if(recording?.browserSessionId===browser.id){
+        recording.status='ended';recording.browserSessionId=undefined;recording.tabId=undefined;recording.notice=reason;auth.stopCapture=undefined;
+      }
+      activeBrowserContexts=Math.max(0,activeBrowserContexts-1);
     }
-    if(recording?.browserSessionId===browser.id){
-      recording.status='ended';recording.browserSessionId=undefined;recording.tabId=undefined;recording.notice=reason;auth.stopCapture=undefined;
-    }
+    const pending=auth.pendingBrowserCleanup;
+    if(!pending)return;
+    await closeStudioBrowserController(pending.sessionBrowser);
+    await pending.profileLease?.release();
+    if(auth.pendingBrowserCleanup===pending)auth.pendingBrowserCleanup=undefined;
     activeBrowserContexts=Math.max(0,activeBrowserContexts-1);
   }
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
@@ -799,7 +818,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         const flowRecordingView=async(auth:StudioAuthSession)=>{
           const projectId=auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
           if(!project)return{project_id:projectId??null,supported:false,headless:true,browser_sessions:[],status:'idle',steps:[],notice:'Select a project before recording.'};
-          let browserRemembered=false,profileNotice=auth.recordingBrowser?.sessionNotice;
+          let browserRemembered=false,profileNotice=auth.pendingBrowserCleanup?.sessionNotice??auth.recordingBrowser?.sessionNotice;
           try{browserRemembered=await studioBrowserProfiles.isRemembered({id:project.config.project.id,root:project.projectRoot});}
           catch{profileNotice='The saved Studio browser profile could not be checked. The browser will use a temporary session until the profile is available.';}
           let recording=studioFlowRecordings.get(auth);
@@ -978,16 +997,18 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 catch(error){if(error instanceof StudioRecordingBrowserCloseError){studioJson(res,409,{error:'browser_close_failed',message:error.message});return;}throw error;}
               }
               else if(action==='forget'){
-                try{await studioBrowserProfiles.forget(profileProject,auth.recordingBrowser?.profileLease,async()=>{if(auth.recordingBrowser)await closeStudioRecordingBrowser(auth);});}
+                try{await studioBrowserProfiles.forget(profileProject,auth.recordingBrowser?.profileLease??auth.pendingBrowserCleanup?.profileLease,async()=>{await closeStudioRecordingBrowser(auth);});}
                 catch(error){
                   if(error instanceof StudioRecordingBrowserCloseError){studioJson(res,409,{error:'browser_close_failed',message:error.message});return;}
                   studioJson(res,409,{error:'browser_profile_busy',message:'Studio could not forget the saved session while its profile is active in another Studio window. Close the dedicated browser in the window that is using the saved session, then try again.'});return;
                 }
               }else{
+                if(action==='start'&&auth.pendingBrowserCleanup){try{await closeStudioRecordingBrowser(auth);}catch(error){if(error instanceof StudioRecordingBrowserCloseError){studioJson(res,409,{error:'browser_close_failed',message:error.message});return;}throw error;}}
                 if(!sharedRoute&&(project.config.browser.engine??'chromium')!=='chromium'){studioJson(res,409,{error:'chromium_required',message:'Recording requires a Chromium project. Set browser.engine to chromium and restart UMB.'});return;}
                 if(action==='remember'){
                   const recording=studioFlowRecordings.get(auth),running=[...(studioFlowTestRuns.get(auth)?.values()??[])].some(run=>run.status==='running');
                   if(recording?.status==='active'||recording?.status==='paused'||recording?.locatorPick?.status==='active'||running){studioJson(res,409,{error:'browser_profile_busy',message:'Stop the current recording or browser review before changing session remembering.'});return;}
+                  if(auth.pendingBrowserCleanup){try{await closeStudioRecordingBrowser(auth);}catch(error){if(error instanceof StudioRecordingBrowserCloseError){studioJson(res,409,{error:'browser_close_failed',message:error.message});return;}throw error;}}
                   try{await studioBrowserProfiles.remember(profileProject);}
                   catch{studioJson(res,409,{error:'browser_profile_unavailable',message:'Studio could not prepare a private local browser profile. The current browser was kept open.'});return;}
                   if(auth.recordingBrowser){
@@ -996,7 +1017,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                   }
                 }
                 const existing=auth.recordingBrowser;
-                if(!existing||existing.selectedProject!==project||existing.sessionBrowser.page.isClosed()||!existing.sessionBrowser.browser.isConnected()){
+                if(!existing||existing.selectedProject!==project||existing.sessionBrowser.page.isClosed()||!existing.sessionBrowser.isConnected()){
                   if(existing){
                     try{await closeStudioRecordingBrowser(auth);}
                     catch(error){if(error instanceof StudioRecordingBrowserCloseError){studioJson(res,409,{error:'browser_close_failed',message:error.message});return;}throw error;}
@@ -1004,7 +1025,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                   if(!current()){stale();return;}
                   if(activeBrowserContexts>=maxBrowserContexts){studioJson(res,429,{error:'browser_capacity_exceeded',message:'All browser contexts are in use. Close an unused browser session and try again.'});return;}
                   activeBrowserContexts++;
-                  let controller:BrowserController|undefined,profileLease:StudioBrowserProfileLease|undefined,sessionNotice:string|undefined,owned=false;
+                  let controller:BrowserController|undefined,profileLease:StudioBrowserProfileLease|undefined,sessionNotice:string|undefined,owned=false,controllerOwned=false,retainedPendingCleanup=false,staleLaunch=false;
                   try{
                     let remembered=false;
                     try{remembered=await studioBrowserProfiles.isRemembered(profileProject);}
@@ -1015,9 +1036,19 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                         if(!profileLease)throw new Error('Saved profile is unavailable.');
                         controller=project.createBrowser();
                         if(controller===sharedBrowser||[...sessions.values()].some(session=>session.sessionBrowser===controller))throw Error('Studio requires an isolated project browser.');
+                        controllerOwned=true;
                         await controller.start({headless:options.studioAllowHeadlessRecordingTests===true,userDataDir:profileLease.userDataDir});
-                      }catch{
-                        await controller?.close().catch(()=>{});controller=undefined;
+                      }catch(error){
+                        if(controller&&controllerOwned){
+                          try{await closeStudioBrowserController(controller);}
+                          catch(closeError){
+                            const message=closeError instanceof Error?closeError.message:'Studio could not confirm the dedicated Chromium browser is closed. Close its Chromium window and retry; the saved session is still protected.';
+                            auth.pendingBrowserCleanup={sessionBrowser:controller,selectedProject:project,...(profileLease?{profileLease}:{}),sessionNotice:message};
+                            controller=undefined;profileLease=undefined;controllerOwned=false;retainedPendingCleanup=true;
+                            throw new StudioRecordingBrowserCloseError(message);
+                          }
+                        }
+                        controller=undefined;controllerOwned=false;
                         await profileLease?.release().catch(()=>{});profileLease=undefined;
                         sessionNotice='The saved browser profile could not be opened. This browser is temporary; sign in may not persist.';
                       }
@@ -1025,22 +1056,35 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                     if(!controller){
                       controller=project.createBrowser();
                       if(controller===sharedBrowser||[...sessions.values()].some(session=>session.sessionBrowser===controller))throw Error('Studio requires an isolated project browser.');
+                      controllerOwned=true;
                       await controller.start({headless:options.studioAllowHeadlessRecordingTests===true});
                     }
-                    if(!current()){stale();return;}
+                    if(!current()){staleLaunch=true;throw new Error('The Studio session or project changed while the browser was starting.');}
                     await controller.navigate(project.config.project.base_url,'domcontentloaded',30000);
-                    if(!current()){stale();return;}
-                    if(!allowedDiscoveryPage(project,controller)||controller.page.isClosed()||!controller.browser.isConnected())throw Error('The configured project did not open.');
+                    if(!current()){staleLaunch=true;throw new Error('The Studio session or project changed while the browser was starting.');}
+                    if(!allowedDiscoveryPage(project,controller)||controller.page.isClosed()||!controller.isConnected())throw Error('The configured project did not open.');
                     const launched:StudioRecordingBrowser={id:randomBytes(18).toString('base64url'),selectedProject:project,sessionBrowser:controller,closed:false,browserOperations:0,operatorOwned:true,...(profileLease?{profileLease}:{}),...(sessionNotice?{sessionNotice}:{})};
                     auth.recordingBrowser=launched;owned=true;
                     controller.browser.once('disconnected',()=>void queueStudioRecording(auth,async()=>{
                       if(auth.recordingBrowser===launched)await closeStudioRecordingBrowser(auth);
                     }).catch(()=>{}));
-                  }catch{
-                    if(!current()){stale();return;}
+                  }catch(error){
+                    if(!owned&&!retainedPendingCleanup&&controller&&controllerOwned){
+                      try{await closeStudioBrowserController(controller);}
+                      catch(closeError){
+                        const message=closeError instanceof Error?closeError.message:'Studio could not confirm the dedicated Chromium browser is closed. Close its Chromium window and retry; the saved session is still protected.';
+                        auth.pendingBrowserCleanup={sessionBrowser:controller,selectedProject:project,...(profileLease?{profileLease}:{}),sessionNotice:message};
+                        controller=undefined;profileLease=undefined;controllerOwned=false;retainedPendingCleanup=true;
+                        error=new StudioRecordingBrowserCloseError(message);
+                      }
+                      if(!retainedPendingCleanup){controller=undefined;controllerOwned=false;}
+                    }
+                    if(!retainedPendingCleanup){await profileLease?.release().catch(()=>{});profileLease=undefined;}
+                    if(error instanceof StudioRecordingBrowserCloseError){studioJson(res,409,{error:'browser_close_failed',message:error.message});return;}
+                    if(staleLaunch||!current()){stale();return;}
                     studioJson(res,409,{error:'recording_browser_unavailable',message:'Could not open the project browser. Check that the project’s browser engine is installed, the app is running, and UMB has access to a desktop.'});return;
                   }finally{
-                    if(!owned){await controller?.close().catch(()=>{});await profileLease?.release().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}
+                    if(!owned&&!retainedPendingCleanup){await profileLease?.release().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}
                   }
                 }
               }

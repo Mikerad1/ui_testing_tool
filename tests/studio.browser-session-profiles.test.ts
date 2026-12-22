@@ -4,13 +4,14 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import { StudioBrowserSessionProfiles } from '../src/studio/browser-session-profiles.js';
-import { assertPrivateProfilePath, grantBroadProfileAccess } from './studio-browser-profile-privacy.js';
+import { assertPrivateProfilePath, grantBroadProfileAccess, securePrivateProfileTestRoot } from './studio-browser-profile-privacy.js';
 
 const privateTestRoot=process.platform==='win32'?os.homedir():os.tmpdir();
 
 test('Studio browser profile opt-in is private, per-project, and serialized with forget', {timeout:30000}, async()=>{
   const temporary=await mkdtemp(path.join(privateTestRoot,'umb-browser-profile-manager-'));
   try{
+    await securePrivateProfileTestRoot(temporary);
     const dataDirectory=path.join(temporary,'app-data'),projectRoot=path.join(temporary,'project-one'),otherProjectRoot=path.join(temporary,'project-two');
     await mkdir(projectRoot);await mkdir(otherProjectRoot);
     const profiles=new StudioBrowserSessionProfiles(dataDirectory),one={id:'profile-one',root:projectRoot},two={id:'profile-two',root:otherProjectRoot};
@@ -51,6 +52,7 @@ test('Studio browser profile opt-in is private, per-project, and serialized with
 test('Studio refuses symlinked or broadly accessible saved browser profile directories', {timeout:30000}, async()=>{
   const temporary=await mkdtemp(path.join(privateTestRoot,'umb-browser-profile-permissions-'));
   try{
+    await securePrivateProfileTestRoot(temporary);
     const projectRoot=path.join(temporary,'project');await mkdir(projectRoot);
     const profiles=new StudioBrowserSessionProfiles(path.join(temporary,'app-data')),project={id:'profile',root:projectRoot};
     await profiles.remember(project);const root=path.join(temporary,'app-data','studio-browser-sessions'),entry=(await readdir(root))[0]!;
@@ -68,6 +70,7 @@ test('Studio refuses symlinked or broadly accessible saved browser profile direc
 test('Studio rechecks Windows profile ACLs after widening and same-path recreation', {timeout:30000,skip:process.platform!=='win32'}, async()=>{
   const temporary=await mkdtemp(path.join(privateTestRoot,'umb-browser-profile-acl-recheck-'));
   try{
+    await securePrivateProfileTestRoot(temporary);
     const projectRoot=path.join(temporary,'project');await mkdir(projectRoot);
     const profiles=new StudioBrowserSessionProfiles(path.join(temporary,'app-data')),project={id:'acl-recheck',root:projectRoot};
     await profiles.remember(project);

@@ -45,3 +45,29 @@ export async function grantBroadProfileAccess(target: string): Promise<void> {
   assert.equal(process.platform, 'win32');
   await execFileAsync('icacls.exe', [target, '/grant', '*S-1-1-0:(F)'], { timeout: 10000, windowsHide: true, encoding: 'utf8' });
 }
+
+export async function securePrivateProfileTestRoot(target: string): Promise<void> {
+  if (process.platform !== 'win32') return;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '$target = $env:UMB_STUDIO_PROFILE_PRIVACY_TEST_PATH',
+    "if ([string]::IsNullOrEmpty($target)) { throw 'Missing profile path.' }",
+    '$acl = Get-Acl -LiteralPath $target',
+    '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User',
+    '$acl.SetAccessRuleProtection($true, $false)',
+    '$acl.SetOwner($userSid)',
+    'foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }',
+    '$inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit',
+    '$propagation = [System.Security.AccessControl.PropagationFlags]::None',
+    "foreach ($sid in @($userSid.Value, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0')) { $identity = [System.Security.Principal.SecurityIdentifier]::new($sid); $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($identity, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritance, $propagation, [System.Security.AccessControl.AccessControlType]::Allow); [void]$acl.AddAccessRule($rule) }",
+    'Set-Acl -LiteralPath $target -AclObject $acl',
+    "[Console]::Out.Write('private')",
+  ].join('; ');
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    env: windowsAclEnvironment(target),
+    timeout: 10000,
+    windowsHide: true,
+    encoding: 'utf8',
+  });
+  assert.equal(stdout, 'private', 'Windows temporary test root has only the current user and trusted system ACLs');
+}
