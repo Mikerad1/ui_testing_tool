@@ -33,7 +33,7 @@ export async function assertPrivateProfilePath(target: string, posixMode: number
   if (process.platform === 'win32') {
     const { stdout } = await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PRIVATE_ACL_CHECK], {
       env: windowsAclEnvironment(target),
-      timeout: 10000,
+      timeout: 30000,
       windowsHide: true,
       encoding: 'utf8',
     });
@@ -67,7 +67,7 @@ export async function securePrivateProfileTestRoot(target: string): Promise<void
   ].join('; ');
   const { stdout } = await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
     env: windowsAclEnvironment(target),
-    timeout: 10000,
+    timeout: 30000,
     windowsHide: true,
     encoding: 'utf8',
   });

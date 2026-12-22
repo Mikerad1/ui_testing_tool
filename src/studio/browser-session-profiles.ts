@@ -228,7 +228,7 @@ export class StudioBrowserSessionProfiles {
     try {
       await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PRIVATE_ACL_CHECK], {
         env: windowsAclEnvironment([...new Set(targets)]),
-        timeout: 15000,
+        timeout: 30000,
         windowsHide: true,
       });
     } catch {
