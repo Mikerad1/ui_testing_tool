@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,7 @@ import { qaContractFixtures } from './fixtures/qa-contracts.js';
 import { qaMcpAuthorizationScopeHash } from '../src/qa/mcp.js';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const qaToolNames=['qa_start','qa_status','qa_result','qa_cancel','qa_review','qa_execution_start','qa_execution_record'];
+const qaToolNames=['qa_start','qa_status','qa_result','qa_cancel','qa_review','qa_execution_start','qa_execution_record','qa_request_clarification'];
 
 async function freePort():Promise<number>{
   const server=createServer();server.listen(0,'127.0.0.1');await once(server,'listening');const port=(server.address() as {port:number}).port;await close(server);return port;
@@ -63,22 +63,27 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
   const projects:ServeProject[]=configs.map((config,index)=>({config,store:stores[index]!,projectRoot:root,knowledgeRoot:path.join(root,'knowledge'),createBrowser:browserStub}));
   const identities=projects.map(project=>({project_id:project.config.project.id,environment_id:project.store.memoryEnvironment}));
   const ports=new Map(identities.map(identity=>[identity.project_id,new FakeQaMcpWorkflowPort(identity,scenarioSet())]));
-  let evidenceAuthorized=false;let reviewAuthorized=true;let tamperReviewScope=false;let betaProviderAvailable=true;
+  let evidenceAuthorized=false;let contextAuthorized=false;let reviewAuthorized=true;let tamperReviewScope=false;let betaProviderAvailable=true;
   let stop:(()=>Promise<void>)|undefined;
   let client:Client|undefined;let transport:StreamableHTTPClientTransport|undefined;
   const browser=browserStub();
+  const studioRoot=path.join(root,'studio-static');
+  await mkdir(studioRoot,{recursive:true});
+  await writeFile(path.join(studioRoot,'index.html'),'<html><base href="/studio/"></html>');
   const base=`http://127.0.0.1:${mcpPort}/mcp`;
   try{
-    stop=await serve(configs[0]!,stores[0]!,browser,{projects,maxBrowserContexts:3,qaWorkflowProvider:project=>project.config.project.id==='qa-beta'&&!betaProviderAvailable?undefined:ports.get(project.config.project.id),qaHostAuthorization:async request=>{
+    stop=await serve(configs[0]!,stores[0]!,browser,{projects,studioRoot,maxBrowserContexts:3,qaWorkflowProvider:project=>project.config.project.id==='qa-beta'&&!betaProviderAvailable?undefined:ports.get(project.config.project.id),qaHostAuthorization:async request=>{
       const scope_hash=qaMcpAuthorizationScopeHash(request);
       return{
         review_authorized:request.action==='review'&&reviewAuthorized,
         ...(request.action==='review'?{review_authorization_scope_hash:tamperReviewScope?'0'.repeat(64):scope_hash}:{}),
         evidence_read_authorized:request.action==='evidence_read'&&evidenceAuthorized,
         ...(request.action==='evidence_read'?{evidence_read_scope_hash:scope_hash}:{}),
+        context_read_authorized:request.action==='context_read'&&contextAuthorized,
+        ...(request.action==='context_read'?{context_read_scope_hash:scope_hash}:{}),
         ...(request.action==='review'?{execution_authorization:{source:'authenticated_host' as const,explicit_human_approval:true as const,authorization_id:'host-approval-1',authorized_at:'2026-12-03T12:10:00.000Z',scope_hash}}:{}),
       };
-    }});
+    },studioOperatorCode:'qa-clarification-fixture',quietStudio:true});
     const unauthenticated=await fetch(base,{method:'POST',headers:{accept:'application/json, text/event-stream','content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'unauthenticated',version:'1'}}})});
     assert.equal(unauthenticated.status,401,'existing HTTP bearer auth protects the new tools');
     const clientTransport=new StreamableHTTPClientTransport(new URL(base),{
@@ -98,6 +103,34 @@ test('QA-18 authenticated HTTP tools bind project scope, page results, review re
     const disabled=await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18'}}) as any;
     assert.equal(errCode(disabled),'qa_disabled');
     await client.callTool({name:'project_select',arguments:{project_id:'qa-alpha'}});
+
+    const clarificationRequest={...structuredClone(qaContractFixtures.QaRunRequestSchema.valid),project:identities[0],idempotency_key:'qa-clarification-run'} as any;
+    const clarificationRun=stores[0]!.qa.startRun(clarificationRequest).run_id;
+    const generationClaim=stores[0]!.qa.claimGeneration(identities[0]!,clarificationRun,'qa-clarification-fixture');
+    const contextPack=structuredClone(qaContractFixtures.ContextPackSchema.valid) as any;contextPack.project=identities[0];
+    stores[0]!.qa.writeStageResult({project:identities[0]!,run_id:clarificationRun,owner_id:generationClaim.owner_id,stage:'context_pack',input:{fixture:'direct-provider'},payload:contextPack});
+    stores[0]!.qa.markAwaitingHostGeneration(identities[0]!,clarificationRun,generationClaim.owner_id);
+    const contextRevision=stores[0]!.qa.readStageResult(identities[0]!,clarificationRun,'context_pack')!.payload_hash;
+    const questionArgs={run_id:clarificationRun,context_revision:contextRevision,questions:['Which confirmation state should the scenario assert?','Does this apply to the mobile checkout too?']};
+    const deniedClarification=await client.callTool({name:'qa_request_clarification',arguments:questionArgs}) as any;
+    assert.equal(errCode(deniedClarification),'unauthorized','agent clarification requires one-time authorization for the exact context revision');
+    contextAuthorized=true;
+    const asked=data(await client.callTool({name:'qa_request_clarification',arguments:questionArgs}) as any);
+    assert.equal(asked.run_id,clarificationRun);assert.equal(asked.question_count,2);assert.equal(asked.status,'awaiting_operator');
+    const storedQuestions=stores[0]!.qa.getQaClarifications(identities[0]!,clarificationRun);
+    assert.equal(storedQuestions.length,2);assert.ok(storedQuestions.every(question=>!question.answer));
+    const origin=`http://127.0.0.1:${mcpPort}`;
+    const login=await fetch(`${origin}/studio/api/session`,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({operator_code:'qa-clarification-fixture'})});
+    assert.equal(login.status,200);const cookie=(login.headers.get('set-cookie')??'').split(';',1)[0]!;
+    assert.equal((await fetch(`${origin}/studio/api/project`,{method:'POST',headers:{origin,cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'qa-alpha'})})).status,200);
+    const historyUrl=`${origin}/studio/api/qa/history/run?project_id=qa-alpha&run_id=${encodeURIComponent(clarificationRun)}`;
+    const beforeReply=await(await fetch(historyUrl,{headers:{cookie}})).json() as any;
+    assert.equal(beforeReply.can_respond,true);assert.equal(beforeReply.clarifications.length,2);
+    const reply=await fetch(`${origin}/studio/api/qa/clarifications/respond`,{method:'POST',headers:{origin,cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'qa-alpha',run_id:clarificationRun,question_id:storedQuestions[0]!.id,answer:'Keep the confirmation visible after checkout.'})});
+    assert.equal(reply.status,200);const replied=await reply.json() as any;
+    assert.equal(replied.clarifications.find((question:any)=>question.id===storedQuestions[0]!.id).answer,'Keep the confirmation visible after checkout.');
+    const wrongOrigin=await fetch(`${origin}/studio/api/qa/clarifications/respond`,{method:'POST',headers:{origin:'http://evil.invalid',cookie,'content-type':'application/json'},body:JSON.stringify({project_id:'qa-alpha',run_id:clarificationRun,question_id:storedQuestions[1]!.id,answer:'No.'})});
+    assert.equal(wrongOrigin.status,403,'cross-origin clarification responses are rejected');
 
     const invalidKey=await client.callTool({name:'qa_start',arguments:{issue_key:'not an issue'}}) as any;
     assert.equal(errCode(invalidKey),'invalid_request');

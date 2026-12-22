@@ -27,6 +27,9 @@ test('real Chromium can edit QA, coordination, and shared instance settings in t
     projectId, memoryEnvironment: 'test', listBlockedWorkflowRuns: () => [], currentYamlWorkflow: (id: string) => ({ attributes_json: JSON.stringify({ schema_version: 1, kind: 'workflow', id, name: 'Fixture flow', steps: [{ id: 'open', action: 'navigate', path: '/not-mapped' }] }) }),
     qa: {
       listStudioHistory: () => ({ runs: [{ run_id: 'test-run', issue_keys: ['QA-42'], execution_status: 'completed', created_at: '2026-12-08T08:00:00Z' }], has_more: false }),
+      getRun: () => ({ request: { github_project_issue: undefined, requirement_ids: [] }, lifecycle: { generation_status: 'awaiting_review', execution_status: 'not_started' }, cancel_requested: false }),
+      getLatestDecision: () => null,
+      getQaClarifications: () => [],
       getStudioHistoryRun: () => ({
         issue_keys: ['QA-42'], sources: [], xray_imports: [],
         attempts: [

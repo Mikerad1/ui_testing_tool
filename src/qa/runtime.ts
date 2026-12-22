@@ -6,12 +6,13 @@ import type { GithubProjectRunSource } from './contracts/index.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, link, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { sanitizeDiagnosticText, sanitizeDiagnosticUrl } from '../browser/diagnostics.js';
 import { safePath, type Config } from '../config/config.js';
 import { requiresAzureDevOpsWorkItemId } from '../config/qa.js';
 import type { Store } from '../memory/store.js';
 import { z } from 'zod';
 import { AzureDevOpsAdapterError, AzureDevOpsPullRequestAdapter } from './providers/azure-devops.js';
-import type { AzureDevOpsPullRequest } from './providers/azure-devops.js';
+import type { AzureDevOpsAlternative, AzureDevOpsPullRequest, AzureDevOpsWorkItemDiscoveryResult } from './providers/azure-devops.js';
 import { GitHubPullRequestProvider, type GitHubPullRequestRecord } from './providers/github.js';
 import { JiraRestAdapter, type JiraIssueResource } from './jira/rest.js';
 import { LocalUmbKnowledgeRetrievalAdapter, type LocalUmbKnowledgeReader } from './retrieval.js';
@@ -87,6 +88,7 @@ import {
   type Decision,
   type ExecutionHandoffManifest,
   type QaProjectIdentity,
+  type QaRetrievalWarning,
   type QaRunRequest,
   type RetrievalPort,
   type Scenario,
@@ -562,6 +564,7 @@ export class QaProjectRuntime {
       };
       const diagnosticQuestions = (draft.failure as { diagnostics?: Array<{ kind?: string; message?: string }> } | undefined)?.diagnostics
         ?.filter((item): item is { kind: string; message: string } => item.kind === 'question' && typeof item.message === 'string').map(item => item.message.slice(0, 500)).slice(0, 50) ?? [];
+      const clarifications = this.#store.qa.getQaClarifications(project, request.run_id);
       const resultSummary = {
         summary: draft.summary.slice(0, 500),
         scenario_count: draft.scenarios.length,
@@ -569,7 +572,8 @@ export class QaProjectRuntime {
         coverage,
         ...(Object.keys(runSnapshot.token_usage).length ? { token_usage: Object.fromEntries(Object.entries(runSnapshot.token_usage).slice(0, 50)) } : {}),
         ...(contextBuild.success ? { context_budget: summarizeContextPackBuild(contextBuild.data, 5) } : {}),
-        unresolved_questions: diagnosticQuestions,
+        unresolved_questions: [...new Set([...diagnosticQuestions, ...clarifications.filter(question => !question.answer).map(question => question.text)])].slice(0, 50),
+        ...(clarifications.length ? { clarifications } : {}),
         references,
         ...(report.latest_decision ? { review: {
           decision: report.latest_decision.decision,
@@ -1318,6 +1322,8 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
     changed_code_analysis?: QaChangedCodeAnalysis;
     linked_context_plan?: LinkedContextRetrievalPlan;
     ticket_discussions?: readonly TicketDiscussion[];
+    supplemental_evidence?: readonly EvidenceChunk[];
+    collection_warnings?: readonly QaRetrievalWarning[];
   }>> {
     const explicitSelection = input.request.explicit_jira_selection === true;
     const issueKeys = normalizeQaJiraIssueSelection(explicitSelection
@@ -1334,6 +1340,8 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
     try {
       const issues: JiraIssueResource[] = [];
       const requirementSources: RequirementTextSource[] = [];
+      const supplementalEvidence: EvidenceChunk[] = [];
+      const collectionWarnings: QaRetrievalWarning[] = [];
       for (const key of issueKeys) {
         const issue = await this.input.jira.getIssueResource(key);
         if (issue.issue_key.toUpperCase() !== key) return failedCollection('conflicting_evidence', `Jira returned an unexpected issue for ${key}.`);
@@ -1341,10 +1349,27 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
         if (sources.length === 0) return failedCollection('missing_source', `Jira issue ${key} had no description or configured acceptance-criteria field.`);
         requirementSources.push(...sources);
         issues.push(issue);
+        if (issue.summary) {
+          supplementalEvidence.push(providerRecordEvidence({
+            provider: 'Jira',
+            record_id: issue.source_ref.source_id,
+            label: `Jira issue ${issue.issue_key}`,
+            text: [
+              `Summary: ${issue.summary}`,
+              ...(issue.issue_type?.name ? [`Issue type: ${issue.issue_type.name}`] : []),
+              ...(issue.status?.name ? [`Status: ${issue.status.name}`] : []),
+            ].join('\n'),
+            locator: issue.source_ref.locator ?? issue.issue_key,
+            related_source_refs: [issue.source_ref],
+            allowed_jira_keys: issueKeys,
+            ranking_score: 0.8,
+          }).evidence);
+        }
       }
       if (!ado && !github) return failedCollection('no_merged_pull_request', 'No allowlisted Azure DevOps or GitHub pull-request provider is configured.');
 
       const pullRequests: Array<{ provider: 'azure_devops' | 'github'; record: AzureDevOpsPullRequest | GitHubPullRequestRecord }> = [];
+      let azureDiscovery: AzureDevOpsWorkItemDiscoveryResult | undefined;
       if (ado) {
         const workItemId = input.request.azure_devops_work_item_id;
         if (workItemId === undefined) return failedCollection('missing_azure_devops_work_item_id', `Jira project ${issueKey.slice(0, issueKey.lastIndexOf('-'))} requires azure_devops_work_item_id.`);
@@ -1371,6 +1396,27 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
           ? `Selected Jira keys are not all evidenced by the Azure DevOps work item or its linked pull requests: ${discovery.missing_jira_keys.join(', ')}.`
           : `The Jira key ${issueKey} was not found in the Azure DevOps work item or its linked pull-request metadata, so the association cannot be verified.`);
         if (discovery.merged_pull_requests.length === 0) return failedCollection('no_eligible_merged_pull_request', `Azure DevOps work item ${workItemId} has linked pull requests, but none is verified as merged.`);
+        azureDiscovery = discovery;
+        const workItemContext = providerRecordEvidence({
+          provider: 'Azure DevOps',
+          record_id: discovery.work_item_source_ref.source_id,
+          label: `Azure DevOps work item ${workItemId}`,
+          text: [
+            `Title: ${discovery.work_item_title}`,
+            ...(discovery.work_item_description ? [`Description:\n${discovery.work_item_description}`] : []),
+          ].join('\n'),
+          locator: discovery.work_item_source_ref.locator ?? '',
+          source_ref: discovery.work_item_source_ref,
+          related_source_refs: [discovery.work_item_source_ref],
+          allowed_jira_keys: issueKeys,
+          ranking_score: 0.85,
+        });
+        supplementalEvidence.push(workItemContext.evidence);
+        if (discovery.snapshot_truncated || workItemContext.truncated) collectionWarnings.push({
+          code: 'source_unreadable',
+          source_ref: discovery.work_item_source_ref,
+          message: `Azure DevOps work item ${workItemId} context was limited by configured provider bounds; review the linked work-item and pull-request sources for omitted details.`,
+        });
         pullRequests.push(...discovery.merged_pull_requests.map(record => ({ provider: 'azure_devops' as const, record })));
       }
       if (github) {
@@ -1389,6 +1435,7 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
 
       const implementations: SourceRef[] = [];
       const changedFiles: ChangedCodeFileInput[] = [];
+      const azureImplementationRefs = new Map<string, SourceRef>();
       const matchedPullRequests = new Set<string>();
       for (const matched of pullRequests) {
         const id = matched.provider === 'azure_devops'
@@ -1401,6 +1448,7 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
           const source = await ado!.getSourceRefs({ project: input.project, pull_request_id: record.pull_request_id, revision: record.merge_revision });
           if (!source.ok || source.value.length !== 1) return failedCollection('provider_failure', source.ok ? 'Azure DevOps returned invalid implementation source metadata.' : source.error.message);
           implementations.push(source.value[0]!);
+          azureImplementationRefs.set(record.pull_request_id, source.value[0]!);
           changedFiles.push(...azureChangedFiles(record, source.value[0]!));
         } else {
           const record = matched.record as GitHubPullRequestRecord;
@@ -1411,6 +1459,38 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
         }
       }
       if (implementations.length === 0) return failedCollection('no_merged_pull_request', 'No verified merged pull request supplied immutable implementation metadata.');
+      if (azureDiscovery) {
+        const metadataRecords = new Map<string, AzureDevOpsPullRequest | AzureDevOpsAlternative>();
+        for (const record of [...azureDiscovery.merged_pull_requests, ...azureDiscovery.alternatives]) metadataRecords.set(record.pull_request_id, record);
+        for (const record of metadataRecords.values()) {
+          const implementationRef = azureImplementationRefs.get(record.pull_request_id);
+          const associatedKeys = azureDiscovery.jira_keys_by_pull_request[record.pull_request_id] ?? [];
+          const item = providerRecordEvidence({
+            provider: 'Azure DevOps',
+            record_id: record.pull_request_id,
+            label: `Azure DevOps pull request ${record.pull_request_id}`,
+            text: [
+              `Title: ${record.title}`,
+              `Status: ${record.status} (${record.provider_status})`,
+              `Repository: ${record.repository_project}/${record.repository}`,
+              ...(record.merge_revision ? [`Merge revision: ${record.merge_revision}`] : []),
+              ...(associatedKeys.length ? [`Associated Jira issues: ${associatedKeys.join(', ')}`] : []),
+              ...(record.description ? [`Description:\n${record.description}`] : []),
+            ].join('\n'),
+            locator: record.web_url,
+            ...(implementationRef ? { related_source_refs: [implementationRef] } : {}),
+            allowed_jira_keys: issueKeys,
+            ranking_score: 0.7,
+          });
+          supplementalEvidence.push(item.evidence);
+          const metadataTruncated = 'completeness' in record ? record.completeness.metadata_truncated : record.metadata_truncated;
+          if (item.truncated || metadataTruncated) collectionWarnings.push({
+            code: 'source_unreadable',
+            ...(azureDiscovery.work_item_source_ref ? { source_ref: azureDiscovery.work_item_source_ref } : {}),
+            message: `Azure DevOps pull request ${record.pull_request_id} metadata was limited by configured context bounds; review its linked source before relying on omitted details.`,
+          });
+        }
+      }
       const analyzed = analyzeChangedCode(changedFiles, {
         now: () => new Date().toISOString(),
         limits: { max_files: 100, max_hunks: 500, max_chunk_chars: 5_000, max_total_chars: 100_000, max_signals: 1_000 },
@@ -1420,7 +1500,10 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
       const changedCode = JSON.parse(JSON.stringify(analyzed)) as QaChangedCodeAnalysis;
       // An explicit selection is the complete Jira scope. Never traverse other Jira links.
       const linkedContextPlan = explicitSelection ? undefined : await createLinkedContextPlan({ config: this.input.config, jira: this.input.jira, issue: issues[0]!, project: input.project });
-      const sourceRefs = uniqueSourceRefs([...issues.map(issue => issue.source_ref), ...implementations]);
+      const sourceRefs = uniqueSourceRefs([
+        ...issues.map(issue => issue.source_ref),
+        ...implementations,
+      ]);
       const ticketDiscussions = await Promise.all(issues.map(async (issue): Promise<TicketDiscussion> => {
         try {
           const page = await this.input.jira.getCommentsResource(issue.issue_key, { page_size: QA_TICKET_COMMENT_LIMIT, newest_first: true });
@@ -1441,6 +1524,8 @@ class JiraConfiguredPullRequestCollector implements TicketCollectionPort {
         requirement_sources: requirementSources,
         source_refs: sourceRefs,
         ticket_discussions: ticketDiscussions,
+        supplemental_evidence: supplementalEvidence,
+        ...(collectionWarnings.length ? { collection_warnings: uniqueQaWarnings(collectionWarnings) } : {}),
         changed_symbols: changedCode.signals.slice(0, 100).map(signal => `${signal.category}:${signal.summary}`),
         changed_code_analysis: changedCode,
         ...(linkedContextPlan ? { linked_context_plan: linkedContextPlan } : {}),
@@ -1567,6 +1652,58 @@ function jiraSources(issue: JiraIssueResource): RequirementTextSource[] {
     sources.push({ source_id: issue.source_ref.source_id, revision: issue.source_ref.revision, kind: 'acceptance_criteria', field_id: field.field_id, text: field.value.text });
   }
   return sources;
+}
+
+const maxProviderContextEvidenceChars = 8_000;
+
+function providerRecordEvidence(input: {
+  provider: string;
+  record_id: string;
+  label: string;
+  text: string;
+  locator: string;
+  source_ref?: SourceRef;
+  related_source_refs?: readonly SourceRef[];
+  allowed_jira_keys: readonly string[];
+  ranking_score: number;
+}): { evidence: EvidenceChunk; truncated: boolean } {
+  const scopedText = redactUnselectedJiraKeys(input.text, input.allowed_jira_keys);
+  const sanitized = sanitizeDiagnosticText(scopedText, maxProviderContextEvidenceChars + 1);
+  const boundedText = sanitized.slice(0, maxProviderContextEvidenceChars);
+  const truncated = boundedText.length < scopedText.length;
+  const identity = createHash('sha256').update(`${input.provider}\u0000${input.record_id}`).digest('hex').slice(0, 32);
+  const textRevision = createHash('sha256').update(boundedText).digest('hex');
+  const sourceRef: SourceRef = input.source_ref ?? {
+    source_id: `provider-context:${identity}`,
+    source_type: 'observed_evidence',
+    revision: `sha256:${textRevision}`,
+    locator: sanitizeDiagnosticUrl(input.locator),
+  };
+  const evidenceId = `provider-evidence-${createHash('sha256').update(`${sourceRef.source_id}\u0000${sourceRef.revision}`).digest('hex').slice(0, 40)}`;
+  const evidence: EvidenceChunk = {
+    evidence_id: evidenceId,
+    source_ref: sourceRef,
+    content: `${input.label} (untrusted supplemental context; not acceptance criteria):\n${boundedText}`,
+    confidence: 0.5,
+    provenance: {
+      method: 'provider_record',
+      recorded_at: new Date().toISOString(),
+      source_refs: uniqueSourceRefs([sourceRef, ...(input.related_source_refs ?? [])]).slice(0, 100),
+    },
+    ranking_score: input.ranking_score,
+  };
+  return { evidence, truncated };
+}
+
+function redactUnselectedJiraKeys(text: string, allowedJiraKeys: readonly string[]): string {
+  const allowed = new Set(allowedJiraKeys.map(key => key.toUpperCase()));
+  return text.replace(/\b[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]*\b/giu, key => allowed.has(key.toUpperCase()) ? key : '[unselected Jira issue]');
+}
+
+function uniqueQaWarnings(warnings: readonly QaRetrievalWarning[]): QaRetrievalWarning[] {
+  const unique = new Map<string, QaRetrievalWarning>();
+  for (const warning of warnings) unique.set(`${warning.code}\u0000${warning.source_ref?.source_id ?? ''}\u0000${warning.message}`, warning);
+  return [...unique.values()].slice(0, 100);
 }
 
 function uniqueSourceRefs(refs: readonly SourceRef[]): SourceRef[] {

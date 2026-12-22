@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { QaClarificationQuestionTexts, QaClarificationSetSchema, qaClarificationId } from './clarifications.js';
 import { ContextPackBuildResultSchema, type ContextPackBuildResult } from './context-pack-builder.js';
 import {
   ContextPackSchema,
@@ -405,6 +406,78 @@ export class QaPersistence {
     return row ? this.getRun(project, row.run_id) : null;
   }
 
+  recordQaClarificationQuestions(projectInput: unknown, runId: string, contextRevision: string, input: unknown): number {
+    const project = this.#assertProject(projectInput);
+    const texts = QaClarificationQuestionTexts.parse(input);
+    if (!/^[a-f0-9]{64}$/.test(contextRevision)) throw new QaPersistenceError('invalid_request', 'QA clarification context revision is invalid.');
+    return this.#database.transaction(() => {
+      const run = this.getRun(project, runId);
+      if (run.lifecycle.generation_status !== 'awaiting_generation' || run.cancel_requested || run.lifecycle.execution_status !== 'not_started') {
+        throw new QaPersistenceError('invalid_state', 'This QA run is not accepting agent clarifications.');
+      }
+      if (this.readStageResult(project, runId, 'context_pack')?.payload_hash !== contextRevision) {
+        throw new QaPersistenceError('stale_revision', 'Clarification questions refer to a stale QA context revision.');
+      }
+      const rawPrior = run.progress.qa_clarifications;
+      const parsedPrior = rawPrior === undefined ? undefined : QaClarificationSetSchema.safeParse(rawPrior);
+      if (parsedPrior && !parsedPrior.success) throw new QaPersistenceError('internal_error', 'Stored QA clarification state is invalid.');
+      const prior = parsedPrior?.success && parsedPrior.data.context_revision === contextRevision ? parsedPrior.data.questions : [];
+      const merged = new Map(prior.map(question => [question.id, question]));
+      for (const text of texts) {
+        const id = qaClarificationId(contextRevision, text);
+        if (!merged.has(id)) merged.set(id, { id, text });
+      }
+      if (merged.size > 5) throw new QaPersistenceError('capacity_exceeded', 'This QA context revision already has five clarification questions.');
+      const progress = { ...run.progress, qa_clarifications: { context_revision: contextRevision, questions: [...merged.values()] } };
+      this.#database.prepare('UPDATE qa_runs SET progress_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?')
+        .run(boundedJson(progress, 50_000, 'QA progress'), this.#nowIso(), project.project_id, project.environment_id, runId);
+      return merged.size;
+    }).immediate();
+  }
+
+  getQaClarifications(projectInput: unknown, runId: string): ReturnType<typeof QaClarificationSetSchema.parse>['questions'] {
+    const project = this.#assertProject(projectInput);
+    const run = this.getRun(project, runId);
+    const raw = run.progress.qa_clarifications;
+    if (raw === undefined) return [];
+    const parsed = QaClarificationSetSchema.safeParse(raw);
+    if (!parsed.success) throw new QaPersistenceError('internal_error', 'Stored QA clarification state is invalid.');
+    if (this.readStageResult(project, runId, 'context_pack')?.payload_hash !== parsed.data.context_revision) return [];
+    return parsed.data.questions;
+  }
+
+  saveQaClarificationResponse(projectInput: unknown, runId: string, questionId: string, answerInput: string): void {
+    const project = this.#assertProject(projectInput);
+    const answer = typeof answerInput === 'string' ? answerInput.trim() : '';
+    if (!/^[a-f0-9]{64}$/.test(questionId) || !answer || answer.length > 500) {
+      throw new QaPersistenceError('invalid_request', 'The QA clarification question or response is invalid.');
+    }
+    this.#database.transaction(() => {
+      const run = this.getRun(project, runId);
+      if (run.lifecycle.generation_status !== 'awaiting_generation' || run.cancel_requested || run.lifecycle.execution_status !== 'not_started') {
+        throw new QaPersistenceError('invalid_state', 'This QA run is no longer accepting clarification responses.');
+      }
+      const raw = run.progress.qa_clarifications;
+      const parsed = QaClarificationSetSchema.safeParse(raw);
+      if (!parsed.success) throw new QaPersistenceError('conflict', 'This clarification changed. Refresh QA history and try again.');
+      if (this.readStageResult(project, runId, 'context_pack')?.payload_hash !== parsed.data.context_revision) {
+        throw new QaPersistenceError('stale_revision', 'This clarification belongs to an older QA context revision.');
+      }
+      if (!parsed.data.questions.some(question => question.id === questionId)) {
+        throw new QaPersistenceError('conflict', 'This clarification changed. Refresh QA history and try again.');
+      }
+      const existing = parsed.data.questions.find(question => question.id === questionId)!;
+      if (existing.answer !== undefined) {
+        if (existing.answer === answer) return;
+        throw new QaPersistenceError('conflict', 'This clarification already has a saved response. Refresh QA context to ask again.');
+      }
+      const questions = parsed.data.questions.map(question => question.id === questionId ? { ...question, answer } : question);
+      const progress = { ...run.progress, qa_clarifications: { context_revision: parsed.data.context_revision, questions } };
+      this.#database.prepare('UPDATE qa_runs SET progress_json=?,updated_at=? WHERE project_id=? AND environment_id=? AND run_id=?')
+        .run(boundedJson(progress, 50_000, 'QA progress'), this.#nowIso(), project.project_id, project.environment_id, runId);
+    }).immediate();
+  }
+
   getGitHubPublication(projectInput: unknown, runId: string, attemptId: string): { body_sha256: string; comment_id: number | null } | undefined {
     const project = this.#assertProject(projectInput);
     return this.#database.prepare('SELECT body_sha256,comment_id FROM qa_github_publications WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=?')
@@ -427,6 +500,28 @@ export class QaPersistence {
     const project = this.#assertProject(projectInput);
     this.#database.prepare('DELETE FROM qa_github_publications WHERE project_id=? AND environment_id=? AND run_id=? AND attempt_id=? AND body_sha256=? AND comment_id IS NULL')
       .run(project.project_id, project.environment_id, runId, attemptId, digest);
+  }
+
+  jiraTestIssue(projectInput: unknown, runId: string, destination: string, scenarioId: string) {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare(`SELECT issue_type_id,issue_key FROM qa_jira_test_issues
+      WHERE project_id=? AND environment_id=? AND run_id=? AND destination=? AND scenario_id=?`)
+      .get(project.project_id, project.environment_id, runId, destination, scenarioId) as { issue_type_id: string; issue_key: string | null } | undefined;
+  }
+
+  claimJiraTestIssue(projectInput: unknown, runId: string, destination: string, scenarioId: string, issueTypeId: string): boolean {
+    const project = this.#assertProject(projectInput);
+    return this.#database.prepare(`INSERT INTO qa_jira_test_issues(project_id,environment_id,run_id,destination,scenario_id,issue_type_id)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,environment_id,run_id,destination,scenario_id) DO NOTHING`)
+      .run(project.project_id, project.environment_id, runId, destination, scenarioId, issueTypeId).changes === 1;
+  }
+
+  settleJiraTestIssue(projectInput: unknown, runId: string, destination: string, scenarioId: string, issueTypeId: string, issueKey: string | null): void {
+    const project = this.#assertProject(projectInput);
+    const where = 'WHERE project_id=? AND environment_id=? AND run_id=? AND destination=? AND scenario_id=? AND issue_type_id=? AND issue_key IS NULL';
+    const keys = [project.project_id, project.environment_id, runId, destination, scenarioId, issueTypeId];
+    if (issueKey) this.#database.prepare('UPDATE qa_jira_test_issues SET issue_key=? ' + where).run(issueKey, ...keys);
+    else this.#database.prepare('DELETE FROM qa_jira_test_issues ' + where).run(...keys);
   }
 
   getXrayImport(projectInput: unknown, runId: string, revision: string, selectionHash: string): QaXrayImportSnapshot | null {
@@ -548,7 +643,6 @@ export class QaPersistence {
     const scope = [project.project_id, project.environment_id, runId];
     return this.#database.transaction(() => {
       const { run, execution_attempts } = this.getReportSnapshot(project, runId);
-      if (!execution_attempts.length) throw new QaPersistenceError('not_found', 'No execution history for this run.');
       const sourceRows = this.#database.prepare(`SELECT source_ref_json FROM qa_run_sources
         WHERE project_id=? AND environment_id=? AND run_id=? AND source_type='implementation'
         ORDER BY recorded_at DESC, source_id LIMIT 250`).all(...scope) as { source_ref_json: string }[];

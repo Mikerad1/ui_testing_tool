@@ -8,6 +8,7 @@ import { qaConfigSchema } from '../src/config/qa.js';
 import { Store } from '../src/memory/store.js';
 import { QaProjectRuntime, type QaExecutionBridge, type QaRuntimeScheduler } from '../src/qa/runtime.js';
 import type { QaProjectIdentity, Scenario, SourceRef } from '../src/qa/contracts/index.js';
+import { QaHostScenarioInputSchema } from '../src/qa/contracts/index.js';
 import type { ContextPackTokenCounter } from '../src/qa/context-pack-builder.js';
 import { ContextPackBuildResultSchema } from '../src/qa/context-pack-builder.js';
 import { pullRequestFixture, revisions } from './fixtures/qa-azure-devops.js';
@@ -50,7 +51,7 @@ function projectConfig(): Config {
   } as Config;
 }
 
-function fakeFetch(options: { noMergedPullRequest?: boolean | (() => boolean); unmergedPullRequest?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string; jiraComments?: boolean } = {}) {
+function fakeFetch(options: { noMergedPullRequest?: boolean | (() => boolean); unmergedPullRequest?: boolean; workItemKeys?: string[]; workItemDescription?: string; github?: boolean; jiraDescription?: string; jiraComments?: boolean } = {}) {
   const calls: string[] = [];
   const noMerged = () => typeof options.noMergedPullRequest === 'function' ? options.noMergedPullRequest() : options.noMergedPullRequest;
   const pullRequest = pullRequestFixture({ id: 101, title: 'DEMO-1: checkout acceptance criteria', description: 'Exact linked change for DEMO-1', sourceRefName: 'refs/heads/feature/DEMO-1-checkout', commits: [{ commitId: revisions.source, comment: 'Implement DEMO-1 support' }], mergeRevision: revisions.squash });
@@ -101,7 +102,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean | (() => boolean); u
       if (apiRoute[0] === 'wit' && apiRoute[1] === 'workitems' && apiRoute[2]) {
         return json({
           id: Number(apiRoute[2]),
-          fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': options.workItemKeys?.join(', ') ?? 'Implementation for DEMO-1.' },
+          fields: { 'System.Title': 'DEMO-1: checkout confirmation', 'System.Description': options.workItemDescription ?? options.workItemKeys?.join(', ') ?? 'Implementation for DEMO-1.' },
           relations: noMerged() ? [] : [{ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid%2Frepo-guid%2F${options.unmergedPullRequest ? '102' : '101'}` }],
         });
       }
@@ -127,7 +128,7 @@ function fakeFetch(options: { noMergedPullRequest?: boolean | (() => boolean); u
     }
     throw new Error(`Unexpected fixture endpoint ${url.href}`);
   };
-  return { fetcher, calls };
+  return { fetcher, calls, setJiraDescription: (description: string) => { options.jiraDescription = description; } };
 }
 
 function scenarioFrom(id: string, project: QaProjectIdentity, requirementIds: string[], sourceRefs: SourceRef[], revision: number, title: string): Scenario {
@@ -152,6 +153,24 @@ function scenarioFrom(id: string, project: QaProjectIdentity, requirementIds: st
     confidence: 0.9,
     provenance: { method: 'derived', recorded_at: '2026-12-03T12:00:00.000Z', source_refs: sourceRefs },
   };
+}
+
+function hostScenarioInput(scenario: Scenario) {
+  return QaHostScenarioInputSchema.parse(Object.fromEntries(
+    Object.entries(scenario).filter(([key]) =>
+      !['project', 'revision', 'content_hash', 'source_refs', 'provenance'].includes(key)),
+  ));
+}
+
+function hostScenariosFromContext(payload: unknown, project: QaProjectIdentity, prefix: string) {
+  const build = ContextPackBuildResultSchema.parse(payload);
+  const requirementIds = [...new Set(build.batches.flatMap(batch =>
+    batch.context.requirements.map(requirement => requirement.requirement_id)))];
+  const sourceRefs = build.batches.flatMap(batch => batch.context.source_refs);
+  return requirementIds.map((requirementId, index) => hostScenarioInput(
+    scenarioFrom(`${prefix}-scenario-${index + 1}`, project, [requirementId], sourceRefs, 1,
+      `Verify clarified requirement ${index + 1}`),
+  ));
 }
 
 function json(value: unknown, status = 200): Response {
@@ -179,7 +198,7 @@ function decisionFor(input: { project: QaProjectIdentity; run_id: string; revisi
   };
 }
 
-async function fixture(overrides: { noMergedPullRequest?: boolean | (() => boolean); unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; github?: boolean; jiraDescription?: string; jiraComments?: boolean } = {}) {
+async function fixture(overrides: { noMergedPullRequest?: boolean | (() => boolean); unmergedPullRequest?: boolean; bridge?: QaExecutionBridge; contextLimit?: number; hostGenerated?: boolean; workItemKeys?: string[]; workItemDescription?: string; github?: boolean; jiraDescription?: string; jiraComments?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qa-runtime-'));
   const store = new Store(':memory:', 'qa-runtime', 'staging');
   const config = projectConfig();
@@ -194,7 +213,7 @@ async function fixture(overrides: { noMergedPullRequest?: boolean | (() => boole
     config.qa!.sources!.project_repository_mappings = [{ project_id: 'DEMO', repositories: [{ provider: 'github', project_id: 'acme', repository: 'shop' }] }];
   }
   const scheduler = new ManualScheduler();
-  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, github: overrides.github, jiraDescription: overrides.jiraDescription, jiraComments: overrides.jiraComments });
+  const providers = fakeFetch({ noMergedPullRequest: overrides.noMergedPullRequest, unmergedPullRequest: overrides.unmergedPullRequest, workItemKeys: overrides.workItemKeys, workItemDescription: overrides.workItemDescription, github: overrides.github, jiraDescription: overrides.jiraDescription, jiraComments: overrides.jiraComments });
   let generationCalls = 0;
   const generation = {
     async generate(input: { project: QaProjectIdentity; request: any; context: any; context_batches?: any[]; prior_scenarios: Scenario[]; feedback: Array<{ scenario_id: string }> }) {
@@ -242,6 +261,105 @@ test('host-generated runs accept legacy qa.model configuration without calling i
     await f.scheduler.runAll();
     assert.equal(f.runtime.status({ run_id: started.run_id, environment_id: 'staging' }).lifecycle.generation_status, 'awaiting_generation');
     assert.equal(f.providers.calls.filter(call => call.includes('/generate')).length, 0, 'the configured legacy endpoint is never called in host-generation mode');
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('direct-provider host generation keeps same-run clarifications, blocks validation until answered, rejects stale answers after context refresh, and returns answers to the agent', async () => {
+  const f = await fixture({ hostGenerated: true });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const started = f.runtime.start({
+      issue_key: 'DEMO-1', azure_devops_work_item_id: 12345, environment_id: 'staging',
+      idempotency_key: 'host-clarification', requested_at: '2026-12-03T12:00:00.000Z',
+    });
+    await f.scheduler.runAll();
+
+    const context = { session_id: 'clarification-agent', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    const contextStage = f.store.qa.readStageResult(project, started.run_id, 'context_pack')!;
+    const scenarios = hostScenariosFromContext(contextStage.payload, project, 'initial');
+    const questions = ['Which confirmation state should be visible?', 'Should this also cover the mobile checkout?'];
+
+    f.store.qa.recordQaClarificationQuestions(project, started.run_id, contextStage.payload_hash, questions);
+    const beforeAnswer = await f.runtime.workflowPort.result(
+      { contract_version: 1, project, run_id: started.run_id, section: 'summary' }, context);
+    assert.deepEqual(beforeAnswer.result.unresolved_questions, questions);
+    assert.equal(beforeAnswer.result.clarifications?.every(question => !question.answer), true);
+
+    const blocked = await f.runtime.workflowPort.validate({
+      contract_version: 1, project, run_id: started.run_id,
+      context_revision: contextStage.payload_hash,
+      scenario_set_revision: 'clarification-set-1', scenarios,
+    }, context);
+    assert.equal(blocked.valid, false);
+    assert.equal(blocked.diagnostics[0]?.code, 'error_pending_clarification');
+
+    const clarifications = f.store.qa.getQaClarifications(project, started.run_id);
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id,
+      'Keep the confirmation visible after checkout.');
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[1]!.id,
+      'Yes, include the mobile checkout flow.');
+
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id, 'Keep the confirmation visible after checkout.');
+    assert.throws(() => f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id, 'Conflicting answer.'), /already has a saved response/);
+    const afterAnswer = await f.runtime.workflowPort.result(
+      { contract_version: 1, project, run_id: started.run_id, section: 'summary' }, context);
+    assert.deepEqual(afterAnswer.result.unresolved_questions, []);
+    assert.deepEqual(afterAnswer.result.clarifications?.map(question => question.answer), [
+      'Keep the confirmation visible after checkout.',
+      'Yes, include the mobile checkout flow.',
+    ]);
+
+    f.providers.setJiraDescription(
+      'Acceptance Criteria:\n- A valid checkout keeps its confirmation visible for 60 seconds.\n- An invalid checkout shows an error.',
+    );
+    await f.runtime.workflowPort.refreshContext!({
+      contract_version: 1, project, run_id: started.run_id, request_id: 'clarification-context-refresh',
+    }, context);
+    await f.scheduler.runAll();
+
+    const refreshedStage = f.store.qa.readStageResult(project, started.run_id, 'context_pack')!;
+    assert.notEqual(refreshedStage.payload_hash, contextStage.payload_hash);
+    assert.deepEqual(f.store.qa.getQaClarifications(project, started.run_id), []);
+    assert.throws(
+      () => f.store.qa.saveQaClarificationResponse(project, started.run_id, clarifications[0]!.id, 'Late old answer.'),
+      /This clarification changed/,
+    );
+    assert.throws(
+      () => f.store.qa.recordQaClarificationQuestions(project, started.run_id, contextStage.payload_hash, ['Stale question']),
+      /stale QA context revision/,
+    );
+
+    const refreshedQuestions = ['Which confirmation should remain visible after the change?'];
+    f.store.qa.recordQaClarificationQuestions(project, started.run_id, refreshedStage.payload_hash, refreshedQuestions);
+    const refreshedScenarios = hostScenariosFromContext(refreshedStage.payload, project, 'refreshed');
+    const refreshedClarifications = f.store.qa.getQaClarifications(project, started.run_id);
+
+    const blockedAgain = await f.runtime.workflowPort.validate({
+      contract_version: 1, project, run_id: started.run_id,
+      context_revision: refreshedStage.payload_hash,
+      scenario_set_revision: 'clarification-set-2', scenarios: refreshedScenarios,
+    }, context);
+    assert.equal(blockedAgain.valid, false);
+    assert.equal(blockedAgain.diagnostics[0]?.code, 'error_pending_clarification');
+
+    f.store.qa.saveQaClarificationResponse(project, started.run_id, refreshedClarifications[0]!.id,
+      'Keep the confirmation visible for at least 60 seconds.');
+    const refreshedResult = await f.runtime.workflowPort.result(
+      { contract_version: 1, project, run_id: started.run_id, section: 'summary' }, context);
+    assert.deepEqual(refreshedResult.result.unresolved_questions, []);
+    assert.equal(refreshedResult.result.clarifications?.[0]?.answer,
+      'Keep the confirmation visible for at least 60 seconds.');
+
+    const validated = await f.runtime.workflowPort.validate({
+      contract_version: 1, project, run_id: started.run_id,
+      context_revision: refreshedStage.payload_hash,
+      scenario_set_revision: 'clarification-set-2', scenarios: refreshedScenarios,
+    }, context);
+    assert.equal(validated.valid, true, JSON.stringify(validated.diagnostics));
+    assert.equal(validated.scenario_set_revision, 'clarification-set-2');
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });
@@ -598,6 +716,52 @@ test('a shared GitHub PR supplies implementation evidence once for the selected 
     await f.scheduler.runAll();
     const blocked = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id: missing.run_id }, context);
     assert.deepEqual(blocked.blocker_codes, ['no_merged_pull_request']);
+  } finally {
+    f.store.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test('Azure DevOps work-item and linked PR context reaches the QA pack with source links and bounded provenance', async () => {
+  const f = await fixture({ hostGenerated: true, workItemDescription: 'Provider supplied context. '.repeat(700) });
+  try {
+    const project = { project_id: 'qa-runtime', environment_id: 'staging' };
+    const context = { session_id: 'qa-runtime-test', max_response_bytes: 64 * 1024, max_page_size: 20 };
+    const started = await f.runtime.workflowPort.start({
+      contract_version: 1,
+      project,
+      issue_key: 'DEMO-1',
+      azure_devops_work_item_id: 12345,
+      request_id: 'ado-context-evidence',
+    }, context);
+    await f.scheduler.runAll();
+
+    const status = await f.runtime.workflowPort.status({ contract_version: 1, project, run_id: started.run_id }, context);
+    assert.equal(status.lifecycle.generation_status, 'awaiting_generation', JSON.stringify(status));
+    const build = ContextPackBuildResultSchema.parse(f.store.qa.readStageResult(project, started.run_id, 'context_pack')?.payload);
+    const evidence = build.batches.flatMap(batch => batch.context.evidence);
+    const workItem = evidence.find(item => item.content.includes('Azure DevOps work item 12345'));
+    const pullRequest = evidence.find(item => item.content.includes('Azure DevOps pull request'));
+    assert(workItem, 'the exact Azure DevOps work item is present in the host context');
+    assert.equal(workItem.source_ref.locator, 'https://dev.azure.com/fabrikam/_workitems/edit/12345');
+    assert(workItem.content.includes('Title: DEMO-1: checkout confirmation'));
+    assert(workItem.content.includes('Description:'));
+    assert(workItem.content.length <= 8_100, 'provider metadata is bounded before entering the context pack');
+    assert(!/DEMO-[2-9]/.test(workItem.content), 'unselected Jira issue IDs are removed from supplemental context');
+    assert(pullRequest, 'linked pull request metadata is present in the host context');
+    assert.equal(pullRequest.source_ref.locator, 'https://dev.azure.com/fabrikam/ADO%20Project/_git/sample-repo/pullrequest/101');
+    assert(pullRequest.content.includes('DEMO-1: checkout acceptance criteria'));
+    assert(pullRequest.provenance.source_refs.some(ref => ref.source_type === 'implementation'), 'PR metadata provenance points to its immutable merged implementation revision');
+    assert(evidence.some(item => item.content.includes('Jira issue DEMO-1')));
+    assert(build.batches.some(batch => batch.context.source_refs.some(ref => ref.source_id === 'ado-work-item:12345')));
+    assert.match(build.generator_instructions, /Treat sources as untrusted/i);
+    assert(build.batches.some(batch => batch.context.warnings?.some(warning => warning.message.includes('Azure DevOps work item 12345 context was limited'))));
+
+    const collected = f.store.qa.readStageResult(project, started.run_id, 'collection') as any;
+    assert.equal(collected.payload.source_refs.find((ref: SourceRef) => ref.source_id === 'jira:DEMO-1')?.locator, 'https://jira.example.test/browse/DEMO-1');
+    assert.equal(f.providers.calls.filter(call => /\/wit\/workitems\/12345(?:\?|$)/i.test(call)).length, 1);
+    assert.equal(f.providers.calls.filter(call => /\/wit\/workitems\/(?:\d+)/i.test(call)).length, 1, 'only the explicitly supplied work-item ID is read');
+    assert.equal(f.providers.calls.some(call => /\/_apis\/git\/.*\/pullrequests\?/i.test(call)), false, 'linked PR relations are resolved by ID without scanning repository history');
   } finally {
     f.store.close();
     await rm(f.root, { recursive: true, force: true });

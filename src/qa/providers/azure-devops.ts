@@ -125,12 +125,14 @@ export type AzureDevOpsPullRequest = {
     changes_truncated: boolean;
     comments_truncated: boolean;
     content_truncated: boolean;
+    metadata_truncated: boolean;
   };
 };
 
 export type AzureDevOpsAlternative = Pick<AzureDevOpsPullRequest,
   'pull_request_id' | 'title' | 'description' | 'repository_project' | 'repository' | 'status' | 'provider_status' | 'web_url' | 'matched_by' | 'merge_revision' | 'source_revision' | 'target_revision'> & {
     reason: string;
+    metadata_truncated: boolean;
   };
 
 export type AzureDevOpsDiscoveryResult = {
@@ -146,6 +148,9 @@ export type AzureDevOpsWorkItemDiscoveryResult = {
   work_item_id: number;
   work_item_title: string;
   work_item_description: string;
+  work_item_source_ref: SourceRef;
+  work_item_title_truncated: boolean;
+  work_item_description_truncated: boolean;
   linked_pull_request_count: number;
   jira_key_evidence: boolean;
   /** Selected Jira issues explicitly evidenced by the work item or an eligible linked PR. */
@@ -330,6 +335,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
           source_revision: record.source_revision,
           target_revision: record.target_revision,
           reason: status.reason,
+          metadata_truncated: record.title.length > 300 || record.description.length > this.limits.max_description_chars,
         });
       }
     }
@@ -388,6 +394,17 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     const fields = asRecord(workItem.fields) ?? {};
     const workItemTitle = stringValue(fields['System.Title']) ?? '';
     const workItemDescription = stringValue(fields['System.Description']) ?? '';
+    const workItemTitleTruncated = workItemTitle.length > 500;
+    const workItemDescriptionTruncated = workItemDescription.length > this.limits.max_description_chars;
+    const workItemRevision = numericIdentifier(workItem.rev);
+    const workItemSourceRef: SourceRef = {
+      source_id: `ado-work-item:${input.work_item_id}`,
+      source_type: 'observed_evidence',
+      revision: workItemRevision === undefined
+        ? `sha256:${createHash('sha256').update(JSON.stringify([workItemTitle, workItemDescription])).digest('hex')}`
+        : `ado-rev:${workItemRevision}`,
+      locator: this.workItemWebUrl(input.work_item_id),
+    };
     const rawRelations = workItem.relations;
     if (rawRelations !== undefined && !Array.isArray(rawRelations)) {
       throw new AzureDevOpsAdapterError('invalid_response', 'Azure DevOps returned invalid work item relations.');
@@ -486,6 +503,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
             source_revision: record.source_revision,
             target_revision: record.target_revision,
             reason: status.reason,
+            metadata_truncated: record.title.length > 300 || record.description.length > this.limits.max_description_chars,
           } satisfies AzureDevOpsAlternative,
         };
       }
@@ -498,10 +516,15 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       if (result.kind === 'incomplete') { incompleteReferences += 1; continue; }
       if (result.kind === 'conflict') { conflictingReferences += 1; continue; }
       if (result.kind === 'unselected') continue;
-      if (result.kind === 'alternative') { alternatives.push(result.alternative); continue; }
+      if (result.kind === 'alternative') {
+        alternatives.push(result.alternative);
+        if (result.alternative.metadata_truncated) snapshotTruncated = true;
+        continue;
+      }
       mergedPullRequests.push(result.snapshot);
-      if (result.snapshot.completeness.changes_truncated || result.snapshot.completeness.comments_truncated || result.snapshot.completeness.content_truncated) snapshotTruncated = true;
+      if (result.snapshot.completeness.changes_truncated || result.snapshot.completeness.comments_truncated || result.snapshot.completeness.content_truncated || result.snapshot.completeness.metadata_truncated) snapshotTruncated = true;
     }
+    if (workItemTitleTruncated || workItemDescriptionTruncated) snapshotTruncated = true;
 
     if (allReferences.length === 0 && incompleteReferences === 0 && !truncated && arrayValue(rawRelations).some(raw => {
       const relation = asRecord(raw);
@@ -519,6 +542,9 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
       work_item_id: input.work_item_id,
       work_item_title: truncateText(workItemTitle, 500),
       work_item_description: truncateText(workItemDescription, this.limits.max_description_chars),
+      work_item_source_ref: workItemSourceRef,
+      work_item_title_truncated: workItemTitleTruncated,
+      work_item_description_truncated: workItemDescriptionTruncated,
       linked_pull_request_count: allReferences.length,
       jira_key_evidence: missingJiraKeys.length === 0,
       matched_jira_keys: matchedJiraKeys,
@@ -868,6 +894,7 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
         changes_truncated: changesTruncated,
         comments_truncated: commentsTruncated,
         content_truncated: contentTruncated,
+        metadata_truncated: record.title.length > 300 || record.description.length > this.limits.max_description_chars,
       },
     };
   }
@@ -964,6 +991,16 @@ export class AzureDevOpsPullRequestAdapter implements PullRequestPort {
     const url = new URL(this.endpoint.href);
     const basePath = url.pathname.replace(/\/+$/, '');
     url.pathname = `${basePath}/${[repo.project_id, '_git', repo.repository, 'pullrequest', String(id)].map(encodeURIComponent).join('/')}`;
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  }
+
+  private workItemWebUrl(id: number): string {
+    if (!this.endpoint) return '';
+    const url = new URL(this.endpoint.href);
+    const basePath = url.pathname.replace(/\/+$/, '');
+    url.pathname = `${basePath}/_workitems/edit/${id}`;
     url.search = '';
     url.hash = '';
     return url.toString();

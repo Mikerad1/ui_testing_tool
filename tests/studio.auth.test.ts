@@ -213,13 +213,28 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
             created_at:'2026-12-07T10:12:00Z',execution_status:'partial',
           }],has_more:!next}});
         });
-        await page.route('**/qa/history/run?*',route=>route.fulfill({json:{
-          project_id:'one',run_id:'fixture-run',jira_status_available:true,stories:[{key:'QA-101'},{key:'QA-102'}],
+        const questionId='a'.repeat(64),clarificationRequests:any[]=[];
+        await page.route('**/qa/clarifications/respond',route=>{
+          const body=route.request().postDataJSON() as any;clarificationRequests.push(body);
+          return route.fulfill({json:{project_id:'one',run_id:'fixture-run-page-two',can_respond:true,clarifications:[{id:questionId,text:'Which status must be displayed?',answer:body.answer}]}});
+        });
+        await page.route('**/qa/history/run?*',route=>{
+          const requested=new URL(route.request().url()).searchParams.get('run_id');
+          if(requested==='fixture-run-page-two')return route.fulfill({json:{project_id:'one',run_id:requested,jira_status_available:false,stories:[{key:'QA-103'}],pull_requests:[],xray:[],attempts:[],can_respond:true,clarifications:[{id:questionId,text:'Which status must be displayed?'}]}});
+          return route.fulfill({json:{
+          project_id:'one',run_id:'fixture-run',jira_status_available:true,jira_publication_revision:'fixture-revision',stories:[{key:'QA-101'},{key:'QA-102'}],
           pull_requests:[{label:'web #39',url:'https://github.com/example/web/pull/39',status:'merged'}],
           xray:[{status:'created',updated_at:'2026-12-07T10:12:00Z',tests:[{key:'QA-103',scenario_id:'sc-1'}]}],
           attempts:[{attempt_id:'one',attempt_number:1,status:'partial',started_at:'2026-12-07T10:14:00Z',session_ref:'1a4a80c8f42b',
             scenarios:[{scenario_id:'sc-1',title:'Create an invoice from checkout',outcome:'passed'}],playwright:{status:'generated',verification:'discovered',files:[{path:'tests/e2e/invoice.spec.ts',change:'added',scenario_ids:['sc-1']}]}}],
-        }}));
+        }});});
+        const publicationRequests:any[]=[];
+        await page.route('**/api/qa/jira-publication',async route=>{
+          const body=route.request().postDataJSON() as any;publicationRequests.push(body);
+          if(body.action==='destinations')return route.fulfill({json:{site:'https://fixture.atlassian.net',project:'SHOP',source_issue:'SHOP-7',issue_types:[{id:'10001',name:'Test'}],xray_enabled:false}});
+          if(body.action==='preview')return route.fulfill({json:{approval_token:'1234567890123.'+'a'.repeat(64),issue_type_id:'10001',issue_type_name:'Test',site:'https://fixture.atlassian.net',project:'SHOP',source_issue:'SHOP-7',revision:'fixture-revision',issues:[{scenario_id:'scenario-1',state:'ready',fields:{project:{key:'SHOP'},issuetype:{id:'10001'},summary:'Approved synthetic test',description:{type:'doc',version:1,content:[{type:'paragraph',content:[{type:'text',text:'Reviewed fixture'}]}]},labels:['umb-qa-fixture']}}]}});
+          return route.fulfill({json:{issues:[{scenario_id:'scenario-1',state:'created',issue_key:'SHOP-101'}]}});
+        });
         let jiraStatusRequests=0;
         await page.route('**/qa/history/jira-status',route=>{
           jiraStatusRequests+=1;
@@ -230,9 +245,31 @@ test('Studio uses a separate operator session, strict same-origin writes, and ex
         await pageControls.getByRole('button',{name:'Next',exact:true}).click();
         await page.getByText('QA-103',{exact:true}).waitFor();
         assert.equal(await pageControls.getByRole('button',{name:'Next',exact:true}).isDisabled(),true);
+        await page.getByText('QA-103',{exact:true}).click();
+        const clarificationPanel=page.getByRole('region',{name:'Questions from the QA agent'});
+        await clarificationPanel.getByText('Which status must be displayed?',{exact:true}).waitFor();
+        await clarificationPanel.getByLabel('Your response').fill('Show the confirmed status.');
+        await clarificationPanel.getByRole('button',{name:'Save response'}).click();
+        await clarificationPanel.getByText('Show the confirmed status.',{exact:false}).waitFor();
+        assert.deepEqual(clarificationRequests,[{project_id:'one',run_id:'fixture-run-page-two',question_id:questionId,answer:'Show the confirmed status.'}]);
+        assert.equal(await clarificationPanel.getByRole('button',{name:'Save response'}).count(),0);
+        assert.equal(publicationRequests.length,0,'a pending clarification does not publish anything');
         await pageControls.getByRole('button',{name:'Previous',exact:true}).click();
         await page.getByText('QA-101, QA-102',{exact:true}).click();
         await page.getByText('Create an invoice from checkout',{exact:true}).waitFor();
+        await page.getByRole('heading',{name:'Jira destination'}).waitFor();
+        assert.equal(publicationRequests[0]?.action,'destinations','opening the approved panel only loads Jira metadata');
+        await page.getByLabel('Jira issue type').selectOption('10001');
+        await page.getByRole('button',{name:'Preview Jira fields'}).click();
+        const previewSummary=page.locator('umb-qa-jira-publish .preview-list > li > details > summary');
+        await previewSummary.filter({hasText:'Approved synthetic test'}).waitFor();
+        assert.equal((await previewSummary.textContent())?.trim(),'Approved synthetic test');
+        assert.equal(publicationRequests.filter(item=>item.action==='publish').length,0,'preview never publishes without explicit approval');
+        await page.getByLabel(/I approve this exact preview/).check();
+        await page.getByRole('button',{name:'Approve and publish to Jira'}).click();
+        await page.getByText('SHOP-101',{exact:true}).waitFor();
+        assert.equal(publicationRequests.at(-1)?.confirmed,true);
+        assert.equal(publicationRequests.at(-1)?.revision,'fixture-revision');
         assert.equal(jiraStatusRequests,0,'opening a saved run does not fetch live Jira status');
         await page.getByRole('button',{name:'Check Jira statuses',exact:true}).click();
         await page.getByText('In Review',{exact:true}).waitFor();

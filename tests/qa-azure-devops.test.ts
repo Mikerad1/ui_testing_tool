@@ -273,12 +273,13 @@ test('reports change and content truncation when local bounds are reached', asyn
   ] }, contents: {
     [`/src/large.ts@${revisions.base}`]: { content: 'abcdefghij' },
     [`/src/large.ts@${revisions.squash}`]: { content: 'abcdefghij' },
-  } }, { max_content_bytes_per_file: 4, max_content_bytes_per_pull_request: 4, max_changes_per_pull_request: 1 });
+  } }, { max_content_bytes_per_file: 4, max_content_bytes_per_pull_request: 4, max_changes_per_pull_request: 1, max_description_chars: 5 });
   const result = await instance.discover({ project, jira_key: 'DEMO-42' });
   const pr = result.merged_pull_requests[0]!;
   assert.equal(pr.changes.length, 1);
   assert.equal(pr.completeness.changes_truncated, true);
   assert.equal(pr.completeness.content_truncated, true);
+  assert.equal(pr.completeness.metadata_truncated, true);
   assert.equal(pr.changes[0]?.before.status, 'truncated');
   assert.ok((pr.changes[0]?.before.content?.length ?? 0) <= 4);
 });
@@ -354,6 +355,12 @@ test('discovers only work-item-linked pull requests and avoids scanning unrelate
   const result = await instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
 
   assert.equal(result.work_item_id, 42);
+  assert.equal(result.work_item_source_ref.source_id, 'ado-work-item:42');
+  assert.equal(result.work_item_source_ref.source_type, 'observed_evidence');
+  assert.equal(result.work_item_source_ref.locator, 'https://dev.azure.com/fabrikam/_workitems/edit/42');
+  assert.match(result.work_item_source_ref.revision, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(result.work_item_title_truncated, false);
+  assert.equal(result.work_item_description_truncated, false);
   assert.equal(result.jira_key_evidence, true);
   assert.equal(result.linked_pull_request_count, 1);
   assert.equal(result.merged_pull_requests.length, 1);
@@ -450,7 +457,7 @@ test('reports missing selected Jira keys while ignoring other keys and preservin
 });
 
 test('snapshot budget truncation is reported separately from linked pull-request list truncation', async () => {
-  const snapshotLimited = adapter({}, { max_changes_per_pull_request: 1, max_comment_chars: 5, max_content_bytes_per_file: 2 });
+  const snapshotLimited = adapter({}, { max_changes_per_pull_request: 1, max_comment_chars: 5, max_content_bytes_per_file: 2, max_description_chars: 5 });
   const snapshot = await snapshotLimited.instance.discoverForWorkItem({ project, jira_key: 'DEMO-42', work_item_id: 42 });
   assert.equal(snapshot.truncated, false, 'a complete linked pull-request list is not marked truncated');
   assert.equal(snapshot.snapshot_truncated, true);
@@ -458,6 +465,7 @@ test('snapshot budget truncation is reported separately from linked pull-request
   assert.equal(snapshot.merged_pull_requests[0]?.completeness.changes_truncated, true);
   assert.equal(snapshot.merged_pull_requests[0]?.completeness.comments_truncated, true);
   assert.equal(snapshot.merged_pull_requests[0]?.completeness.content_truncated, true);
+  assert.equal(snapshot.merged_pull_requests[0]?.completeness.metadata_truncated, true);
 
   const references = [101, 7].map(id => ({ rel: 'ArtifactLink', attributes: { name: 'Pull Request' }, url: `vstfs:///Git/PullRequestId/project-guid/repo-guid/${id}` }));
   const linkedListLimited = adapter({

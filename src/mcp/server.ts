@@ -1,6 +1,10 @@
 import { PlaywrightFollowupInput } from '../qa/playwright-followup.js';
 import { JiraRestAdapter } from '../qa/jira/rest.js';
+import { QaPersistenceError } from '../qa/persistence.js';
+import { QaClarificationQuestionTexts } from '../qa/clarifications.js';
+import { sanitizeDiagnosticText } from '../browser/diagnostics.js';
 import { readStudioJiraStatuses, studioQaHistoryDetail } from '../studio/qa-history.js';
+import { JiraTestPublicationRequest, studioJiraTestPublication } from '../studio/qa-jira-publish.js';
 import { devRunSchema } from '../studio/dev-history.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
@@ -499,6 +503,17 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
         strictTool('qa_validate','Validate host-generated BDD scenarios against the current bounded context revision, Gherkin syntax, evidence references, duplicate rules, and full requirement coverage. Valid scenarios become an immutable review revision.',z.object({run_id:z.string().min(1).max(128),context_revision:z.string().min(1).max(256),scenario_set_revision:z.string().min(1).max(256),scenarios:z.array(z.unknown()).min(1).max(100),token_usage:z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),z.number().int().min(0).max(1_000_000_000)).optional()}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),request=McpQaValidateRequestSchema.parse({contract_version:1,project:qaIdentity(project),...a});
           return qaResponse(McpQaValidateResponseSchema,await port.validate(request,qaContext(project)),project,a.run_id);
+        },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
+        strictTool('qa_request_clarification','Post up to five focused questions about the exact direct-provider QA context for the operator of this run. This only saves questions to Studio; it does not approve, execute, or publish anything. Requires one-time consent for the exact run and context revision.',z.object({
+          run_id:z.string().min(1).max(128),context_revision:z.string().regex(/^[a-f0-9]{64}$/),questions:QaClarificationQuestionTexts,
+        }).strict(),async a=>{
+          const project=requireQaProject(),identity=qaIdentity(project);
+          const authorization=await qaHostAuthorization(project,a.run_id,{action:'context_read',context:{context_revision:a.context_revision}});
+          const scope=qaMcpAuthorizationScopeHash({project:identity,session_id:session.id,run_id:a.run_id,action:'context_read',context:{context_revision:a.context_revision}});
+          if(!authorization?.context_read_authorized||authorization.context_read_scope_hash!==scope)qaError('unauthorized','Clarification questions require one-time consent for this exact QA run and context revision.');
+          const questions=QaClarificationQuestionTexts.parse(a.questions.map((text:string)=>sanitizeDiagnosticText(text,400).trim()));
+          const count=project.store.qa.recordQaClarificationQuestions(identity,a.run_id,a.context_revision,questions);
+          return {run_id:a.run_id,question_count:count,status:'awaiting_operator'};
         },()=>qaByteLimit(requireQaProject() as ServeProject)(),true);
         strictTool('qa_cancel','Cancel generation/revision or request a cooperative stop for active QA execution.',z.object({run_id:z.string().min(1).max(128)}).strict(),async a=>{
           const project=requireQaProject(),port=requireQaPort(project),identity=qaIdentity(project),request=McpQaCancelRequestSchema.parse({contract_version:1,project:identity,run_id:a.run_id,idempotency_key:`qa-cancel:${a.run_id}`});
@@ -1384,6 +1399,32 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               try{studioJson(res,200,await flowRecordingView(auth));}catch{studioJson(res,500,{error:'recording_unavailable',message:'Studio could not read the selected browser recording.'});}return;
             });return;
           }
+          if(req.method==='POST'&&requestPath==='/studio/api/qa/jira-publication'){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),revision=auth.projectRevision;
+            let input:unknown;try{input=await readJsonBody(req,16*1024);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            const validated=JiraTestPublicationRequest.safeParse(input);
+            if(!validated.success){studioJson(res,400,{error:'invalid_request',message:'The Jira publication request is invalid.'});return;}
+            const {project_id}=validated.data;
+            if(!studioAuthCurrent(auth,authId,revision)||auth.selectedProjectId!==project_id){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh QA history before publishing.'});return;}
+            const project=projectById.get(project_id),qa=project?.config.qa;
+            const provider=qa?.sources?.providers.find(item=>item.id==='jira');
+            if(!project||!qa?.enabled||!qa.sources?.allowed_providers.includes('jira')||!provider){studioJson(res,409,{error:'jira_not_configured',message:'Configure an approved Jira provider for this project before publishing.'});return;}
+            const overrides=typeof options.qaRuntimeOverrides==='function'?options.qaRuntimeOverrides(project):options.qaRuntimeOverrides;
+            const stillSelected=()=>studioAuthCurrent(auth,authId,revision)&&auth.selectedProjectId===project_id;
+            try{
+              const result=await studioJiraTestPublication({store:project.store.qa,identity:{project_id,environment_id:project.store.memoryEnvironment},
+                input:validated.data,provider,sessionKey:createHmac('sha256',studioHolderSalt).update('qa-jira-publish:'+authId).digest('hex'),
+                xrayEnabled:qa.xray?.enabled,fetcher:overrides?.fetch??options.jiraFetch,environment:overrides?.environment,stillSelected});
+              if(!stillSelected()){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh QA history before publishing.'});return;}
+              studioJson(res,200,result);return;
+            }catch(error){
+              const code=error instanceof QaPersistenceError?error.code:'internal_error';
+              const status=code==='invalid_request'?400:['project_changed','stale_revision','conflict','invalid_state','not_found','environment_mismatch'].includes(code)?409:500;
+              studioJson(res,status,{error:code,message:error instanceof QaPersistenceError?error.message:'Studio could not verify the Jira publication.'});return;
+            }
+          }
           if(req.method==='POST'&&requestPath==='/studio/api/qa/history/jira-status'){
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
@@ -1465,6 +1506,32 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             }catch{studioJson(res,500,{error:'history_unavailable'});}
             return;
           }
+          if(req.method==='POST'&&requestPath==='/studio/api/qa/clarifications/respond'){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const cookie=studioCookie(req),revision=auth.projectRevision,projectId=auth.selectedProjectId;
+            const project=projectId?projectById.get(projectId):undefined;
+            if(!project||!projectId){studioJson(res,409,{error:'project_selection_required'});return;}
+            let raw:unknown;try{raw=await readJsonBody(req,4096);}catch{studioJson(res,400,{error:'invalid_request'});return;}
+            const input=z.object({project_id:z.string().min(1).max(120),run_id:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
+              question_id:z.string().regex(/^[a-f0-9]{64}$/),answer:z.string().trim().min(1).max(500)}).strict().safeParse(raw);
+            if(!input.success){studioJson(res,400,{error:'invalid_request',message:'Enter a response of at most 500 characters.'});return;}
+            const stillSelected=()=>studioAuthCurrent(auth,cookie,revision)&&auth.selectedProjectId===projectId&&input.data.project_id===projectId;
+            if(!stillSelected()){studioJson(res,409,{error:'project_changed',message:'The selected project changed. No response was saved.'});return;}
+            if(!project.config.qa?.enabled){studioJson(res,409,{error:'qa_disabled',message:'QA is disabled for the selected project. The response was not saved.'});return;}
+            const identity={project_id:projectId,environment_id:project.store.memoryEnvironment};
+            try{
+              project.store.qa.saveQaClarificationResponse(identity,input.data.run_id,input.data.question_id,input.data.answer);
+              if(!stillSelected()){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh QA history before continuing.'});return;}
+              const run=project.store.qa.getRun(identity,input.data.run_id);
+              studioJson(res,200,{project_id:projectId,run_id:input.data.run_id,clarifications:project.store.qa.getQaClarifications(identity,input.data.run_id),
+                can_respond:!run.cancel_requested&&run.lifecycle.execution_status==='not_started'&&run.lifecycle.generation_status==='awaiting_generation'});return;
+            }catch(error){
+              const code=error instanceof QaPersistenceError?error.code:'internal_error';
+              const status=code==='invalid_request'?400:['not_found','conflict','stale_revision','invalid_state','environment_mismatch'].includes(code)?409:500;
+              studioJson(res,status,{error:code,message:error instanceof QaPersistenceError?error.message:'The QA response could not be saved.'});return;
+            }
+          }
           if(req.method==='GET'&&(requestPath==='/studio/api/qa/history'||requestPath==='/studio/api/qa/history/run')){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
             const project=auth.selectedProjectId?projectById.get(auth.selectedProjectId):undefined;
@@ -1477,8 +1544,16 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
                 const runId=url.searchParams.get('run_id')??'';
                 if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId)){studioJson(res,400,{error:'invalid_request'});return;}
                 const jira=project.config.qa?.sources?.providers.find(provider=>provider.id==='jira');
-                studioJson(res,200,{project_id:identity.project_id,run_id:runId,
-                  ...studioQaHistoryDetail(project.store.qa.getStudioHistoryRun(identity,runId),jira?.endpoint,studioHolderSalt)});return;
+                const detail=studioQaHistoryDetail(project.store.qa.getStudioHistoryRun(identity,runId),jira?.endpoint,studioHolderSalt);
+                const run=project.store.qa.getRun(identity,runId),decision=project.store.qa.getLatestDecision(identity,runId);
+                const clarifications=project.store.qa.getQaClarifications(identity,runId);
+                const publicationAllowed=Boolean(project.config.qa?.enabled&&project.config.qa.sources?.allowed_providers.includes('jira')&&jira
+                  &&!run.request.github_project_issue&&run.request.requirement_ids.length===1&&!run.cancel_requested
+                  &&run.lifecycle.generation_status==='approved_for_execution'&&run.scenario_set_revision
+                  &&decision?.decision==='approve_and_execute'&&decision.scenario_set_revision===run.scenario_set_revision);
+                studioJson(res,200,{project_id:identity.project_id,run_id:runId,...detail,
+                  clarifications,can_respond:Boolean(project.config.qa?.enabled&&!run.cancel_requested&&run.lifecycle.execution_status==='not_started'&&run.lifecycle.generation_status==='awaiting_generation'),
+                  ...(publicationAllowed?{jira_publication_revision:run.scenario_set_revision}: {})});return;
               }
               const key=(url.searchParams.get('q')??'').trim().toUpperCase();
               const status=url.searchParams.get('status')??'', offset=Number(url.searchParams.get('offset')??'0');

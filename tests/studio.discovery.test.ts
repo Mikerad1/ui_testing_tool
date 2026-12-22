@@ -165,14 +165,17 @@ test('Studio discovery lifecycle pins the selected MCP tab and only retains revi
     let releaseRecordingStatus!: () => void;
     const allowRecordingStatus = new Promise<void>(resolve => { releaseRecordingStatus = resolve; });
     await studioPage.route('**/studio/api/flow-recording', async route => { await allowRecordingStatus; await route.continue(); }, { times: 1 });
-    const recordingStatus = studioPage.waitForResponse(response => response.url() === `${api}/flow-recording` && response.ok());
+    const recordingRequest = studioPage.waitForRequest(request => request.url() === `${api}/flow-recording` && request.method() === 'GET');
+    const recordingStatus = studioPage.waitForResponse(response => response.url() === `${api}/flow-recording` && response.request().method() === 'GET');
     const recorder=studioPage.locator('umb-flow-recording'),candidateSelect=recorder.getByLabel('Recording browser tab'),startRecording=recorder.getByRole('button',{name:'Start recording'});
     try {
       await creditBranch.getByRole('button',{name:'Record this branch suffix on the same tab'}).click();
       await recorder.getByText(/Branch suffix mode/).waitFor();
       assert.equal(await startRecording.isDisabled(),true,'capture waits for the exact eligible tab to arrive');
     } finally { releaseRecordingStatus(); }
-    await recordingStatus;
+    await recordingRequest;
+    const recordingResponse = await recordingStatus;
+    assert.equal(recordingResponse.status(), 200, `Flow recording refresh returned ${recordingResponse.status()} ${recordingResponse.statusText()}`);
     await studioPage.waitForFunction(expected => document.querySelector<HTMLSelectElement>('umb-flow-recording select[aria-label="Recording browser tab"]')?.value === expected,currentCandidate,{timeout:7000});
     assert.equal(await candidateSelect.inputValue(),currentCandidate,'suffix recording is pinned to the same discovered tab');
     assert.equal(await candidateSelect.isDisabled(),true,'the confirmed branch tab cannot be changed in the recorder');
