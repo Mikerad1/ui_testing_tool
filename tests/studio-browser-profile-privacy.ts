@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { lstat } from 'node:fs/promises';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const WINDOWS_PRIVATE_ACL_CHECK = [
+  "$ErrorActionPreference = 'Stop'",
+  '$target = $env:UMB_STUDIO_PROFILE_PRIVACY_TEST_PATH',
+  "if ([string]::IsNullOrEmpty($target)) { throw 'Missing profile path.' }",
+  '$acl = Get-Acl -LiteralPath $target',
+  '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+  '$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+  "if ($ownerSid -ne $userSid) { throw 'Profile path is not owned by the current user.' }",
+  "$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0')",
+  'foreach ($rule in $acl.Access) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($allowed -notcontains $sid) { throw \'Profile path grants access to another principal.\' } } }',
+  "[Console]::Out.Write('private')",
+].join('; ');
+const windowsAclEnvironment = (target: string): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PSModulePath']) {
+    const value = process.env[name];
+    if (value) env[name] = value;
+  }
+  env.UMB_STUDIO_PROFILE_PRIVACY_TEST_PATH = target;
+  return env;
+};
+
+export async function assertPrivateProfilePath(target: string, posixMode: number): Promise<void> {
+  const info = await lstat(target);
+  if (process.platform === 'win32') {
+    const { stdout } = await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PRIVATE_ACL_CHECK], {
+      env: windowsAclEnvironment(target),
+      timeout: 10000,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    assert.equal(stdout, 'private', 'Windows path ACL is restricted to the current user and trusted system principals');
+    return;
+  }
+  assert.equal(info.mode & 0o777, posixMode);
+}
+
+export async function grantBroadProfileAccess(target: string): Promise<void> {
+  assert.equal(process.platform, 'win32');
+  await execFileAsync('icacls.exe', [target, '/grant', '*S-1-1-0:(F)'], { timeout: 10000, windowsHide: true, encoding: 'utf8' });
+}

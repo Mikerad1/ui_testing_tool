@@ -12,7 +12,7 @@ export type WorkflowLocatorTarget =
 export type WorkflowLocatorCandidate = { description: string; target: WorkflowLocatorTarget; verified: true };
 type RecordingAction = { kind: 'click'|'fill_placeholder'|'select'|'press'|'navigate'; target?: WorkflowLocatorTarget; candidates?: WorkflowLocatorCandidate[]; label?:string; choice?:string; choice_value?:string; key?:string; route?:string; ambiguous?:boolean; at?:number };
 type RecordingSession = { browser_session_id:string; label:string; operator_owned?:boolean };
-type RecordingView = { project_id:string|null; supported:boolean; headless:boolean; recording_browser_available?:boolean; browser_sessions:RecordingSession[]; status:'idle'|'active'|'paused'|'ended'; flow_id?:string; flow_name?:string; start_screen?:string; start_route?:string; steps:RecordingAction[]; overflow:boolean; locator_pick?:{request_id:string;preview_id?:string;step_id:string;status:'active'|'selected'|'cancelled'|'stale';label?:string;candidates?:WorkflowLocatorCandidate[];notice?:string}; notice?:string };
+type RecordingView = { project_id:string|null; supported:boolean; headless:boolean; recording_browser_available?:boolean; browser_remembered?:boolean; browser_persistence_fallback?:boolean; browser_session_notice?:string; browser_sessions:RecordingSession[]; status:'idle'|'active'|'paused'|'ended'; flow_id?:string; flow_name?:string; start_screen?:string; start_route?:string; steps:RecordingAction[]; overflow:boolean; locator_pick?:{request_id:string;preview_id?:string;step_id:string;status:'active'|'selected'|'cancelled'|'stale';label?:string;candidates?:WorkflowLocatorCandidate[];notice?:string}; notice?:string };
 
 type ReviewStep = { id:string; action:string; label:string; notes?:string; target?:any; targetVerified?:boolean; candidates?:WorkflowLocatorCandidate[]; value?:string; key?:string; condition?:string; ambiguous:boolean; source:RecordingAction; useFixture?:boolean; fixture?:string; verification?:boolean };
 export type BranchSuffixRequest={requestId:string;parentWorkflowId:string;choiceStepId:string;branchId:string;branchLabel:string;browserSessionId:string};
@@ -28,6 +28,7 @@ function sameVerifiedCandidates(left:WorkflowLocatorCandidate[],right:WorkflowLo
 
       @if(branchCapture(); as branch){<p class="branch-capture-note" role="status"><b>Branch suffix mode · {{branch.branchLabel}}</b><span>Start only on the selected active tab after you manually restore this branch’s validated checkpoint. The synthetic start-route is omitted, so the suffix cannot replay the shared prefix or reset the choice. Studio never restores state or runs a path for you.</span></p>}
       @if(view()&&!view()?.supported){<p class="hint">Guided recording requires Chromium. Set <code>browser.engine: chromium</code> in Project settings and restart UMB.</p>}
+      @if(view()?.browser_session_notice){<p class="hint" role="status">{{view()?.browser_session_notice}}</p>}
       @if(view()?.notice){<p class="notice" role="status">{{view()?.notice}}</p>}
       @if(error()){<p class="error" role="alert">{{error()}}</p>}
       @if(success()){<p class="success" role="status">{{success()}}</p>}
@@ -40,11 +41,19 @@ function sameVerifiedCandidates(left:WorkflowLocatorCandidate[],right:WorkflowLo
           <p class="capture-help">A manual, operator-led browser session.</p>
         @if(!branchCapture()){
         <div class="browser-launch">
-          <div><b>Shared Studio project browser</b><span>Use the same browser for manual Studio work. Agent MCP sessions stay separate.</span></div>
+          <div><b>Dedicated Studio project browser</b><span>Sign in here as you normally would. Agent MCP sessions stay separate.</span></div>
           @if(view()?.recording_browser_available){
             <button uiButton type="button" (click)="browserSession('close')" [disabled]="busy()">Close recording browser</button>
           }@else{
             <button uiButton class="primary" type="button" (click)="browserSession('start')" [disabled]="disabled||busy()||!view()?.supported">Open recording browser</button>
+          }
+        </div>
+        <div class="browser-launch session-preference">
+          <div><b>{{view()?.browser_remembered?'Remembering is on for this project':'Keep this project signed in on this computer'}}</b><span>Sign in normally in the Studio browser. Only site sessions the site permits to persist can survive a restart; temporary server sessions and session-only cookies may be lost when Chromium closes. Studio does not extend expiry or use your regular browser profile or saved account. No password is stored or filled, and other projects and agent sessions cannot use this profile.</span></div>
+          @if(view()?.browser_remembered){
+            <button uiButton class="danger" type="button" (click)="browserSession('forget')" [disabled]="busy()">Forget saved session</button>
+          }@else{
+            <button uiButton type="button" (click)="browserSession('remember')" [disabled]="disabled||busy()||!view()?.supported">Remember this project session</button>
           }
         </div>
         }
@@ -170,13 +179,13 @@ export class FlowRecordingComponent implements OnInit,OnChanges,OnDestroy {
       else if(item.kind==='select')steps.push({id:`${flowId}_${index+1}`,action:'select',label:`Select ${item.choice||'option'} in ${item.label||'control'}`,target,targetVerified,candidates,value:item.choice_value??'',ambiguous:ambiguous||!item.choice_value,source:item});
       else if(item.kind==='press')steps.push({id:`${flowId}_${index+1}`,action:'press',label:`Press ${item.key||'key'}${item.label?` in ${item.label}`:''}`,target,targetVerified,candidates,key:item.key||'Enter',ambiguous,source:item});
     }return steps;}
-  async browserSession(action:'start'|'close'):Promise<void>{
+  async browserSession(action:'start'|'close'|'remember'|'forget'):Promise<void>{
     if(!this.projectId)return;this.busy.set(true);this.error.set('');this.success.set('');
     try{
       const response=await fetch('/studio/api/flow-recording/browser-session/'+action,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({project_id:this.projectId})});
       const data=await response.json() as RecordingView&{message?:string};if(!response.ok)throw new Error(data.message??'Studio could not update its recording browser.');this.view.set(data);
       if(!this.branchCapture())this.sessionId.set(data.browser_sessions[0]?.browser_session_id??'');
-      this.success.set(action==='start'?'Dedicated recording browser opened. Navigate to the starting screen, then start recording.':'Dedicated recording browser closed.');
+      this.success.set(action==='start'?'Dedicated recording browser opened. Navigate to the starting screen, then start recording.':action==='close'?'Dedicated recording browser closed.':action==='remember'?'Remembering is on for this project. Sign in normally in the Studio browser; previous temporary browser state was not copied.':'Saved browser session forgotten. Open the browser and sign in again if needed.');
     }catch(error){this.error.set(error instanceof Error?error.message:'Studio could not update its recording browser.');}finally{this.busy.set(false);}
   }
   selectedTabAvailable(): boolean { const selected = this.branchCapture()?.browserSessionId ?? this.sessionId(); return this.view()?.browser_sessions.some(item => item.browser_session_id === selected) ?? false; }
