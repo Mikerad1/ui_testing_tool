@@ -12,11 +12,12 @@ const ENABLED_MARKER = 'UMB_STUDIO_BROWSER_SESSION_PROFILE_V1\n';
 const execFileAsync = promisify(execFile);
 const WINDOWS_PRIVATE_ACL_CHECK = [
   "$ErrorActionPreference = 'Stop'",
-  '$targets = @(ConvertFrom-Json $env:UMB_STUDIO_PROFILE_ACL_PATHS)',
+  '$targets = @()',
+  'for ($index = 0; $index -lt [int]$env:UMB_STUDIO_PROFILE_ACL_COUNT; $index++) { $targets += [System.Environment]::GetEnvironmentVariable("UMB_STUDIO_PROFILE_ACL_$index") }',
   "if ($null -eq $targets -or $targets.Count -lt 1) { throw 'Missing profile path.' }",
   '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
   "$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0')",
-  'foreach ($target in $targets) { $acl = Get-Acl -LiteralPath $target; $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; if ($ownerSid -ne $userSid) { throw \'Profile path is not owned by the current user.\' }; foreach ($rule in $acl.Access) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($allowed -notcontains $sid) { throw \'Profile path grants access to another principal.\' } } } }',
+  'foreach ($target in $targets) { $attributes = [System.IO.File]::GetAttributes($target); $item = if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) { [System.IO.DirectoryInfo]::new($target) } else { [System.IO.FileInfo]::new($target) }; $acl = $item.GetAccessControl(); $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; if ($ownerSid -ne $userSid) { throw \'Profile path is not owned by the current user.\' }; foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) { if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) { $sid = $rule.IdentityReference.Value; if ($allowed -notcontains $sid) { throw \'Profile path grants access to another principal.\' } } } }',
   "[Console]::Out.Write('private')",
 ].join('; ');
 const windowsAclEnvironment = (targets: string[]): NodeJS.ProcessEnv => {
@@ -30,7 +31,8 @@ const windowsAclEnvironment = (targets: string[]): NodeJS.ProcessEnv => {
   const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
   if (!systemRoot) throw new Error('The Windows system module path is unavailable.');
   env.PSModulePath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
-  env.UMB_STUDIO_PROFILE_ACL_PATHS = JSON.stringify(targets);
+  env.UMB_STUDIO_PROFILE_ACL_COUNT = String(targets.length);
+  targets.forEach((target, index) => { env[`UMB_STUDIO_PROFILE_ACL_${index}`] = target; });
   return env;
 };
 
