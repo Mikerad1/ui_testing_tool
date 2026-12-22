@@ -21,7 +21,9 @@ const WINDOWS_PRIVATE_ACL_CHECK = [
 ].join('; ');
 const windowsAclEnvironment = (targets: string[]): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {};
-  for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PSModulePath']) {
+  // Let Windows PowerShell build its own PSModulePath. A parent PowerShell 7
+  // process can pass paths to incompatible modules to powershell.exe (5.1).
+  for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
     const value = process.env[name];
     if (value) env[name] = value;
   }
