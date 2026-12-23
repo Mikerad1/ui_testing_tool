@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, EventEmitter, Input, OnChanges, Output, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
+import { RepositoryConfigurationComponent, type RepositoryValues } from './repository-configuration';
 
 type ApplyPoint = 'live' | 'next_run' | 'listener_restart' | 'process_restart';
 type Setting = { path: string; apply_point: ApplyPoint; action: string; effective: unknown; configured: unknown; pending: boolean; editable: boolean };
@@ -11,7 +12,7 @@ type ApprovalRule = { action: string; target: { by: 'test_id' | 'role'; value?: 
 @Component({
   selector: 'umb-runtime-configuration',
   standalone: true,
-  imports: [CommonModule, Button],
+  imports: [CommonModule, Button, RepositoryConfigurationComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="runtime-panel" aria-label="Runtime configuration">
@@ -30,6 +31,11 @@ type ApprovalRule = { action: string; target: { by: 'test_id' | 'role'; value?: 
             <div class="form-row"><span class="field-label">Project ID</span><strong class="readonly-value">{{state.project_id}}</strong></div>
             @for (field of projectFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control"><input [id]="field.path" [type]="field.kind" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))" [attr.aria-describedby]="field.hint ? field.path + '-hint' : null"><small [id]="field.path + '-hint'">{{field.hint || applyLabel(field.path)}}</small></div></div> }
           </fieldset>
+          @defer (on viewport) {
+            <umb-repository-configuration [projectId]="projectId" [repositories]="repositoriesValue()" [disabled]="disabled || busy() || state.draft_blocking" (repositoriesChange)="setRepositories($event)"></umb-repository-configuration>
+          } @placeholder {
+            <p class="runtime-loading">Repository settings are ready to load.</p>
+          }
           <fieldset class="settings-group compact-fields" [disabled]="busy()"><legend>Server &amp; access</legend>
             @if (state.instance_mode) { <p class="group-note manifest-note">Effective listener values come from the instance manifest. These read-only controls show this project file's stored values, which do not control the listener.</p> }
             @for (field of serverFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control">
@@ -330,6 +336,15 @@ export class RuntimeConfigurationComponent implements OnChanges {
     if (typeof value === 'object') return Array.isArray(value) ? `${value.length} configured` : 'Configured';
     return this.display(value);
   }
+  repositoriesValue(): RepositoryValues | null {
+    if (this.clearPaths().includes('repositories')) return null;
+    const current = Object.hasOwn(this.edits(), 'repositories') ? this.edits()['repositories'] : this.setting('repositories')?.configured;
+    return current && typeof current === 'object' && !Array.isArray(current) ? current as RepositoryValues : null;
+  }
+  setRepositories(value: RepositoryValues | null): void {
+    if (value === null) this.unsetField('repositories');
+    else this.setEdit('repositories', value);
+  }
   impacts(): string[] {
     const changes = this.payloadChanges(), messages: string[] = [];
     const values = Object.fromEntries(Object.entries(changes).map(([path, value]) => [path, value]));
@@ -349,8 +364,8 @@ export class RuntimeConfigurationComponent implements OnChanges {
     this.busy.set(true); this.error.set(''); this.notice.set('');
     try {
       const response = await fetch('/studio/api/runtime-config/apply', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ project_id: this.projectId, source_revision: state.source_revision, changes: this.payloadChanges(), clear_paths: this.clearPaths(), confirm_security_changes: this.confirmSecurityChanges() }) });
-      const result = await response.json() as { message?: string; applied?: boolean };
-      if (!response.ok) throw new Error(result.message ?? 'Runtime settings were not applied.');
+      const result = await response.json() as { message?: string; applied?: boolean; issues?: Array<{ role?: string; message: string }> };
+      if (!response.ok) throw new Error([result.message, ...(result.issues ?? []).map(issue => `${issue.role ? issue.role.replace('_', ' ') + ': ' : ''}${issue.message}`)].filter(Boolean).join(' '));
       await this.reload();
       this.notice.set('Reviewed settings were saved. Live and next-run values are active; restart-only values remain pending.');
       this.updated.emit();

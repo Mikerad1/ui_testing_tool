@@ -54,6 +54,7 @@ Commands taking the project lock fail while another lock-taking UMB process owns
 | `browser.diagnostics` | Event switches default true: `console_errors` (warnings and errors), `page_errors` (uncaught errors and unhandled rejections), `failed_requests`, and `http_errors` (all completed responses). Set any switch to false to disable that category. `capacity` defaults to 100 (1–1000). Diagnostics remain in bounded process memory; URLs and messages are sanitized, and headers, cookies, and request/response bodies are never captured. |
 | `browser.snapshot.redact_selectors` | Optional CSS selectors (maximum 100, each 1–500 characters) whose element values are omitted from compact, detailed, and raw browser snapshots. Password and hidden input values are always omitted; recognized credential/session URL parameters are redacted. Invalid selectors fail the snapshot request. |
 | `application_auth` | Optional strict object: `{mode: interactive}` or `{mode: workflow, workflow_id: <safe-id>}`. Interactive mode requires `browser.headless: false`. Startup does not sign in; use the configured MCP sign-in flow. |
+| `repositories` | Optional project-scoped local Git checkout map for Development, Test QA, and Security QA. Existing configs may omit it. Development includes a required `base_branch` when configured; QA roles are independently optional. See [repository configuration](#repository-configuration). |
 | `coordination.path` | Optional project-relative YAML rules file for per-project agent leases. A configured file is validated at serve startup against existing screen/action/workflow knowledge; an absent file uses a conservative project-wide exclusive lease on first browser use. |
 | `artifacts.directory` | Defaults to `./.umb/artifacts`; `init` writes this value. Paths stay within the config project root. |
 | `artifacts.max_file_bytes`, `max_total_bytes`, `max_count`, `max_age_days` | Defaults respectively 10,000,000; 100,000,000; 100; 30. Schema bounds are 1 KiB–100 MB, 1 KiB–1 GB, 1–10,000 files, and 1–3650 days. |
@@ -66,6 +67,28 @@ Commands taking the project lock fail while another lock-taking UMB process owns
 | `knowledge.path` | Defaults to `./umb-knowledge`; `init` writes this value. Contains knowledge YAML only, not config YAML. |
 | `security.high_risk` | Optional list (max 100) of strict approval rules. Each has an action (`click`, `fill`, `press`, `select`, `type`, `keyboard`, `upload`, or `any`), exact role/test-id target, trusted description, and optional exact origin. Matching actions require a current revision and local interactive approval; non-TTY use denies. |
 | `qa` | Optional project-scoped QA configuration. Omitted or `enabled: false` leaves QA integrations disabled. See [QA configuration](#qa-configuration). |
+
+#### Repository configuration
+
+Repository settings are stored in each project's `umb.config.yaml`. Each configured role records the absolute path to the checkout, a Git remote name, and a credential-free remote URL identity. Development also records the explicit base branch. Example:
+
+```yaml
+repositories:
+  development:
+    path: /work/storefront
+    remote_name: origin
+    remote_url: https://github.com/example/storefront.git
+    base_branch: main
+  test_qa:
+    path: /work/storefront-tests
+    remote_name: origin
+    remote_url: ssh://github.com/example/storefront-tests.git
+  # security_qa is optional and can be configured independently.
+```
+
+The project selector offers setup before opening a project, and Runtime Config offers revision-guarded edits for an open project. Both forms validate the checkout root, readable path, configured remote identity, and remote access. Development validation also confirms that the selected base branch exists on that remote. Validation uses local Git inspection and read-only `git ls-remote` queries; it does not fetch, checkout, or change repository contents. Git uses the credentials already available through its configured credential helpers. UMB never asks Studio users for credentials or stores them in project config or exports. Error responses are sanitized and omit local paths and credentials.
+
+Repository settings are isolated per project. Each MCP session captures a cloned repository configuration and revision when it starts or selects a project; edits apply to future sessions. Projects that omit `repositories` continue to work for existing UMB functionality. To prepare a legacy project for Dev/worktree features, use **Runtime Config** when Studio opens directly into a single project. In a multi-project selector, choose **Configure repositories** beside the project. Set up and validate a Development checkout and base branch, then save. Test QA and Security QA can remain unset or be added or cleared separately.
 
 #### QA configuration
 

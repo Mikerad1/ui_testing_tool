@@ -4,14 +4,15 @@ import { bootstrapApplication } from '@angular/platform-browser';
 import { Button } from '@ui-sdk/angular/button';
 import { WorkflowStudioComponent } from './workflow-studio';
 import { desktopAvailable } from './desktop-tools';
+import { RepositoryConfigurationComponent } from './repository-configuration';
 
-type Project = { project_id: string; name: string };
+type Project = { project_id: string; name: string; repositories?: { development_configured: boolean; test_qa_configured: boolean; security_qa_configured: boolean } };
 type StudioSession = { authenticated: boolean; selected_project_id: string | null; instance_mode: boolean; projects: Project[] };
 
 @Component({
   selector: 'umb-root',
   standalone: true,
-  imports: [Button, WorkflowStudioComponent],
+  imports: [Button, WorkflowStudioComponent, RepositoryConfigurationComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrls: ['./studio-sign-in.css', './studio-project-selector.css'],
   template: `
@@ -91,7 +92,7 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
               <div class="project-list">
                 @for (project of filteredProjects(); track project.project_id) {
                   <button uiButton class="project-row" type="button" [attr.aria-pressed]="projectPreview()?.project_id === project.project_id" (click)="previewProjectId.set(project.project_id)" [disabled]="busy()">
-                    <span><b>{{project.name}}</b><small>{{project.project_id}}</small></span>
+                    <span><b>{{project.name}}</b><small>{{project.project_id}} · {{project.repositories?.development_configured ? 'Development repo ready' : 'Development setup needed'}}</small></span>
                     @if (project.project_id === lastProjectId()) { <span class="selector-badge">Last opened</span> }
                   </button>
                 } @empty {
@@ -110,6 +111,20 @@ type StudioSession = { authenticated: boolean; selected_project_id: string | nul
                   <div><dt>Project knowledge</dt><dd>Maintain screens, actions, and navigation rules.</dd></div>
                   <div><dt>QA history</dt><dd>Review issue-linked runs and attempts.</dd></div>
                 </dl>
+                <section class="selector-repositories" aria-labelledby="selector-repositories-title">
+                  <div><h3 id="selector-repositories-title">Repositories</h3><p>Repository settings apply only to {{project.name}}.</p></div>
+                  <dl>
+                    <div><dt>Development</dt><dd>{{project.repositories?.development_configured ? 'Configured' : 'Needs setup for Dev worktrees'}}</dd></div>
+                    <div><dt>Test QA</dt><dd>{{project.repositories?.test_qa_configured ? 'Configured' : 'Optional · not configured'}}</dd></div>
+                    <div><dt>Security QA</dt><dd>{{project.repositories?.security_qa_configured ? 'Configured' : 'Optional · not configured'}}</dd></div>
+                  </dl>
+                  <button uiButton type="button" (click)="toggleRepositorySetup(project.project_id)" [attr.aria-expanded]="setupProjectId() === project.project_id" [disabled]="busy()">{{setupProjectId() === project.project_id ? 'Close repository setup' : 'Configure repositories'}}</button>
+                  @if (setupProjectId() === project.project_id) {
+                    @defer (on viewport) {
+                      <umb-repository-configuration [projectId]="project.project_id" [standalone]="true" (saved)="refresh()"></umb-repository-configuration>
+                    } @placeholder { <p>Repository setup is loading.</p> }
+                  }
+                </section>
                 <footer class="selector-footer"><span>You can switch projects from the Studio sidebar.</span><button uiButton class="selector-open" type="button" (click)="selectProject(project.project_id)" [disabled]="busy()">{{busy() && !endingSession() ? 'Opening…' : 'Open project'}}</button></footer>
               } @else {
                 <div class="selector-empty"><h2 id="selected-project-title">No project selected</h2><p>Choose a loaded project to see what’s in scope.</p></div>
@@ -145,6 +160,7 @@ class StudioApp {
   selectedProject = signal<Project | null>(null);
   readonly projectQuery = signal('');
   readonly previewProjectId = signal('');
+  readonly setupProjectId = signal('');
   readonly lastProjectId = signal('');
   readonly endingSession = signal(false);
   readonly filteredProjects = computed(() => {
@@ -172,6 +188,7 @@ class StudioApp {
     catch { this.error.set('Could not return to the launcher. Close and reopen UMB Desktop.'); }
   }
   inputValue(event: Event): string { return (event.target as HTMLInputElement).value; }
+  toggleRepositorySetup(projectId: string): void { this.setupProjectId.set(this.setupProjectId() === projectId ? '' : projectId); }
   async refresh(): Promise<void> {
     if (this.busy()) return;
     this.busy.set(true); this.error.set('');

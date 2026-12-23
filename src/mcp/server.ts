@@ -39,6 +39,7 @@ import { buildWorkflowTestPreview, createWorkflowTestStore, safeWorkflowText, ta
 import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess, compatibleRuntimeConfig, parseRuntimeConfig, replaceRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../studio/runtime-config.js';
 import { applyCoordinationRulesToYaml, DEFAULT_COORDINATION_PATH, readCoordinationConfig } from '../studio/coordination-config.js';
 import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstanceManifest } from '../studio/instance-config.js';
+import { inspectRepository, snapshotProjectRepositories, validateProjectRepositories } from '../studio/repositories.js';
 import { buildFlowBundle, buildFlowGroupBundle, importFlowBundle, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
 import { MAX_GROUP_BUNDLE_BYTES } from '../knowledge/flow-groups.js';
 import { buildDiscoveredScreen, type DiscoveredScreen, type RawChoiceGroup } from '../studio/discovery.js';
@@ -82,11 +83,16 @@ function projectListing(project: ServeProject) {
   return {
     project_id: project.config.project.id,
     name: project.config.project.name,
+    repositories: {
+      development_configured: Boolean(project.config.repositories?.development),
+      test_qa_configured: Boolean(project.config.repositories?.test_qa),
+      security_qa_configured: Boolean(project.config.repositories?.security_qa),
+    },
     qa_source_requirements: qaSourceRequirements(project.config.qa),
     ...(project.config.qa?.enabled && project.config.qa.github_projects ? { qa_github_projects: project.config.qa.github_projects } : {}),
   };
 }
-type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; idleDeadline?: number; closed: boolean; selectedProject?:ServeProject; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; browserOperations:number; queue:Promise<void>; cleanup?:Promise<void> };
+type Session = { id: string; server: McpServer; transport: any; timer?: NodeJS.Timeout; idleDeadline?: number; closed: boolean; selectedProject?:ServeProject; repositorySnapshot?:ReturnType<typeof snapshotProjectRepositories>; sessionBrowser?:BrowserController; ownsBrowser:boolean; applicationReady:boolean; browserOperations:number; queue:Promise<void>; cleanup?:Promise<void> };
 const MAX_BODY = 1024 * 1024;
 const MAX_STUDIO_DRAFT_BODY = 128 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
@@ -279,7 +285,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   function createSession(): Session {
     const mcp = new McpServer({ name: 'ui-memory-browser', version: '0.1.0' });
     const session: Session = { id: '', server: mcp, transport: undefined as unknown as StreamableHTTPServerTransport, closed: false,ownsBrowser:false,applicationReady:options.applicationReady??true,browserOperations:0,queue:Promise.resolve() };
-    if(!multiProject){session.selectedProject=projects[0]!;session.sessionBrowser=sharedBrowser;}
+    if(!multiProject){session.selectedProject=projects[0]!;session.repositorySnapshot=snapshotProjectRepositories(projects[0]!.config);session.sessionBrowser=sharedBrowser;}
     const selected=()=>{if(!session.selectedProject)throw Error('project_selection_required: call project_select before using project tools');return session.selectedProject;};
     const selectedBrowser=()=>{if(!session.sessionBrowser)throw Error('project_selection_required: select a project to create its isolated browser context');return session.sessionBrowser;};
     const dynamic=<T extends object>(get:()=>T):T=>new Proxy({} as T,{get(_target,key){const value=get();const member=Reflect.get(value,key,value);return typeof member==='function'?member.bind(value):member;},set(_target,key,value){const target=get();return Reflect.set(target,key,value,target);}});
@@ -299,11 +305,11 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
       const project=projectById.get(projectId);if(!project)throw Error('invalid_input: unknown project id');
       if(session.selectedProject?.config.project.id===projectId&&session.sessionBrowser)return{...projectListing(project),browser_ready:session.applicationReady};
       coordination.releaseSession(session.id);
-      if(session.ownsBrowser&&session.sessionBrowser){const previous=session.sessionBrowser;session.sessionBrowser=undefined;session.ownsBrowser=false;session.selectedProject=undefined;await previous.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}
+      if(session.ownsBrowser&&session.sessionBrowser){const previous=session.sessionBrowser;session.sessionBrowser=undefined;session.ownsBrowser=false;session.selectedProject=undefined;session.repositorySnapshot=undefined;await previous.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);}
       if(activeBrowserContexts>=maxBrowserContexts)throw Error(`capacity_exceeded: all ${maxBrowserContexts} browser contexts are in use`);
       activeBrowserContexts++;
       let nextBrowser:BrowserController|undefined;
-      try{nextBrowser=project.createBrowser();await nextBrowser.start();session.selectedProject=project;session.sessionBrowser=nextBrowser;session.ownsBrowser=true;session.applicationReady=false;return{...projectListing(project),browser_ready:false};}
+      try{nextBrowser=project.createBrowser();await nextBrowser.start();session.selectedProject=project;session.repositorySnapshot=snapshotProjectRepositories(project.config);session.sessionBrowser=nextBrowser;session.ownsBrowser=true;session.applicationReady=false;return{...projectListing(project),browser_ready:false};}
       catch(error){await nextBrowser?.close().catch(()=>{});activeBrowserContexts=Math.max(0,activeBrowserContexts-1);throw error;}
     };
     const setRequestHandler = mcp.server.setRequestHandler.bind(mcp.server);
@@ -781,7 +787,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           if(fetchSite&&fetchSite!=='same-origin'){reply(res,403,'Forbidden Origin');return false;}
           return true;
         };
-        const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,instance_mode:Boolean(options.instanceManifestPath),projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name}))});
+        const state=(session:StudioAuthSession)=>({authenticated:true,selected_project_id:session.selectedProjectId??null,instance_mode:Boolean(options.instanceManifestPath),projects:projects.map(project=>({project_id:project.config.project.id,name:project.config.project.name,repositories:{development_configured:Boolean(project.config.repositories?.development),test_qa_configured:Boolean(project.config.repositories?.test_qa),security_qa_configured:Boolean(project.config.repositories?.security_qa)}}))});
         const studioSession=()=>{const cookie=studioCookie(req),session=cookie?studioSessions.get(cookie):undefined;if(!session||session.expiresAt<Date.now()){if(cookie&&session)expireStudioAuth(cookie,session,'Studio session expired. Recording stopped; review captured steps if you sign in again.');else if(cookie)studioSessions.delete(cookie);return undefined;}return session;};
         const selectedDraftManager=(session:StudioAuthSession)=>{
           const project=session.selectedProjectId?projectById.get(session.selectedProjectId):undefined;
@@ -1772,39 +1778,71 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             }finally{restartingHelpers.delete(id);}
             return;
           }
+          if(req.method==='POST'&&requestPath==='/studio/api/repositories/inspect'){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=session.projectRevision;
+            let raw:unknown;try{raw=await readJsonBody(req,8192);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request'});return;}
+            const request=z.object({project_id:z.string().min(1).max(120),path:z.string().trim().min(1).max(2048),remote_name:z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional()}).strict().safeParse(raw);
+            if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Enter a local repository folder and a valid project.'});return;}
+            if(!projectById.has(request.data.project_id)){studioJson(res,404,{error:'project_not_found',message:'That project is not available in this local instance.'});return;}
+            try{
+              const inspected=await inspectRepository(request.data.path,request.data.remote_name);
+              if(!studioAuthCurrent(session,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'The Studio session changed. Refresh before inspecting the repository.'});return;}
+              studioJson(res,200,{project_id:request.data.project_id,...inspected});return;
+            }catch(error){
+              const safe=error as {code?:string;message?:string};
+              studioJson(res,422,{error:safe.code??'repository_invalid',message:safe.message??'Git could not inspect this repository.'});return;
+            }
+          }
           if(req.method==='GET'&&requestPath==='/studio/api/runtime-config'){
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
-            const selectedProjectId=session.selectedProjectId,project=selectedProjectId?projectById.get(selectedProjectId):undefined;
+            const requestedProjectId=new URL(req.url??'/', 'http://localhost').searchParams.get('project_id');
+            const selectedProjectId=requestedProjectId??session.selectedProjectId,project=selectedProjectId?projectById.get(selectedProjectId):undefined;
             if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             try{
-              const manager=selectedDraftManager(session),source=await manager.runtimeSource();
-              if(session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before viewing settings.'});return;}
+              const manager=requestedProjectId?studioDraftManagers.get(project.config.project.id):selectedDraftManager(session);
+              if(!manager){studioJson(res,503,{error:'runtime_config_unavailable',message:'Project setup requires a project config file and a built local Studio.'});return;}
+              const authId=studioCookie(req),selectionRevision=session.projectRevision,source=await manager.runtimeSource();
+              if(!studioAuthCurrent(session,authId,selectionRevision)||(!requestedProjectId&&session.selectedProjectId!==selectedProjectId)){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before viewing settings.'});return;}
               const configured=parseRuntimeConfig(source.config_text);
               const settings=runtimeSettingInventory(project.config,configured).map(item=>multiProject&&item.path.startsWith('server.')?{...item,editable:false}:item);
               // The typed QA form only receives authored configuration. Env references are
               // variable names; process.env and provider APIs are never consulted here.
-              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings,qa:configured.qa??null});
+              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings,qa:configured.qa??null,repositories:configured.repositories??null});
             }catch(error){sendDraftError(error);}return;
           }
           if(req.method==='POST'&&requestPath==='/studio/api/runtime-config/apply'){
             if(!requireSameOriginWrite())return;
             const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
             let body:any;try{body=await readJsonBody(req,64*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'Configuration update is invalid or too large.'});return;}
-            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','changes','clear_paths','confirm_security_changes','confirm_qa_impact'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)||(body.clear_paths!==undefined&&(!Array.isArray(body.clear_paths)||!body.clear_paths.every((item:any)=>typeof item==='string')))||(body.confirm_security_changes!==undefined&&typeof body.confirm_security_changes!=='boolean')||(body.confirm_qa_impact!==undefined&&typeof body.confirm_qa_impact!=='boolean')){
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','changes','clear_paths','confirm_security_changes','confirm_qa_impact','project_setup'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||!body.changes||typeof body.changes!=='object'||Array.isArray(body.changes)||(body.clear_paths!==undefined&&(!Array.isArray(body.clear_paths)||!body.clear_paths.every((item:any)=>typeof item==='string')))||(body.confirm_security_changes!==undefined&&typeof body.confirm_security_changes!=='boolean')||(body.confirm_qa_impact!==undefined&&typeof body.confirm_qa_impact!=='boolean')||(body.project_setup!==undefined&&typeof body.project_setup!=='boolean')){
               studioJson(res,400,{error:'invalid_request',message:'Configuration update is invalid.'});return;
             }
-            const selectedProjectId=session.selectedProjectId;
-            if(!selectedProjectId||body.project_id!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before applying settings.'});return;}
+            const projectSetup=body.project_setup===true,selectedProjectId=projectSetup?body.project_id:session.selectedProjectId;
+            if(!selectedProjectId||body.project_id!==selectedProjectId||!projectById.has(selectedProjectId)){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before applying settings.'});return;}
+            if(projectSetup&&([...Object.keys(body.changes as object),...(body.clear_paths??[])].some(key=>key!=='repositories'))){studioJson(res,400,{error:'invalid_request',message:'Project setup can only update repository settings.'});return;}
             if(multiProject&&Object.keys(body.changes as object).some(key=>key.startsWith('server.'))){studioJson(res,409,{error:'listener_in_manifest',message:'Listener settings come from the instance manifest and cannot be changed in a project form.'});return;}
             const project=projectById.get(selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
             try{
-              const manager=selectedDraftManager(session),source=await manager.runtimeSource();
+              const authId=studioCookie(req),selectionRevision=session.projectRevision;
+              const manager=projectSetup?studioDraftManagers.get(selectedProjectId):selectedDraftManager(session);
+              if(!manager){studioJson(res,503,{error:'runtime_config_unavailable',message:'Project setup requires a project config file and a built local Studio.'});return;}
+              const source=await manager.runtimeSource();
+              const stillAuthorized=()=>studioAuthCurrent(session,authId,selectionRevision)&&(projectSetup||session.selectedProjectId===selectedProjectId);
+              if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before applying settings.'});return;}
               if(source.source_revision!==body.source_revision)throw new StudioDraftError(409,'source_changed','Project files changed while settings were being edited. Refresh Studio before applying them.',{source_revision:source.source_revision});
               if(source.draft_blocking)throw new StudioDraftError(409,'draft_exists','Save or discard the current Studio draft before applying runtime configuration. No draft files were published.');
               let candidate, content, projected;
               try{const edited=applyRuntimeEditsToYaml(source.config_text,body.changes,body.clear_paths??[]);candidate=edited.config;content=edited.content;}catch(error){
                 const status=error instanceof ZodError?422:400;
                 studioJson(res,status,{error:status===422?'validation_failed':'invalid_request',message:status===422?'Configuration is invalid and was not applied.':'Only supported live settings can be changed here.'});return;
+              }
+              const repositoryChange=Object.hasOwn(body.changes as object,'repositories')||(body.clear_paths as string[]|undefined)?.includes('repositories');
+              if(repositoryChange){
+                const validation=await validateProjectRepositories(candidate.repositories);
+                if(!validation.valid){studioJson(res,422,{error:'repository_validation_failed',message:'Repository settings were not applied. Resolve each repository validation issue and try again.',issues:validation.issues});return;}
+                if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before applying settings.'});return;}
               }
               const configured=parseRuntimeConfig(source.config_text);
               if(Object.hasOwn(body.changes as object,'qa')&&(broadensQaAccess(project.config.qa,candidate.qa)||broadensQaAccess(configured.qa,candidate.qa))&&body.confirm_qa_impact!==true){
@@ -1823,7 +1861,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(weakensRuntimeSecurity(project.config,projected)&&body.confirm_security_changes!==true){
                 studioJson(res,409,{error:'security_confirmation_required',message:'Applying the saved compatible settings would weaken a currently active access, origin, TLS, or approval guard. Review the effective-to-configured diff and confirm before applying.'});return;
               }
-              const committed=await manager.applyRuntimeConfig({base_revision:body.source_revision,content},()=>session.selectedProjectId===selectedProjectId,()=>{
+              const committed=await manager.applyRuntimeConfig({base_revision:body.source_revision,content},stillAuthorized,()=>{
                 const previous=structuredClone(project.config) as Config;
                 try{
                   applyCompatibleRuntimeConfig(project.config,projected);
