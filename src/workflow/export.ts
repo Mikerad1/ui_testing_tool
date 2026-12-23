@@ -48,9 +48,9 @@ function locatorExpression(target:WorkflowTarget,store:Store):string {
      case'test_id':expression=`${root}.getByTestId(${value(scope.value)})`;break;
      case'id':if(!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(scope.value))throw Error('Malformed workflow scope ID');expression=`${root}.locator(${literal('#'+scope.value)})`;break;
      case'branch_scope':{
-       if(!['heading','disclosure'].includes(scope.anchor)||!Array.isArray(scope.path)||scope.path.length<2||scope.path.length>4||scope.path.some((tag:unknown)=>typeof tag!=='string'||!/^[a-z][a-z0-9-]{0,49}$/.test(tag)))throw Error('Malformed branch scope');
+       if(!['heading','disclosure','text'].includes(scope.anchor)||!Array.isArray(scope.path)||scope.path.length<1||scope.path.length>10||scope.path.some((tag:unknown)=>typeof tag!=='string'||!/^[a-z][a-z0-9-]{0,49}$/.test(tag)))throw Error('Malformed branch scope');
        const anchor=`anchor${index}`;
-       const anchorExpression=scope.anchor==='heading'?`${root}.getByRole('heading',{name:${value(scope.value)},exact:true})`:`${root}.getByRole('button',{name:${value(scope.value)},exact:true}).and(${root}.locator('[aria-expanded]'))`;
+       const anchorExpression=scope.anchor==='text'?`${root}.getByText(${value(scope.value)},{exact:true})`:scope.anchor==='heading'?`${root}.getByRole('heading',{name:${value(scope.value)},exact:true})`:`${root}.getByRole('button',{name:${value(scope.value)},exact:true}).and(${root}.locator('[aria-expanded]'))`;
        declarations.push(`const ${anchor} = ${anchorExpression}; assert.equal(await ${anchor}.count(), 1, 'Workflow scope anchor must be unique'); assert.ok(await ${anchor}.isVisible(), 'Workflow scope anchor must be visible');`);
        expression=anchor;for(const tag of scope.path)expression+=`.locator('..').and(${root}.locator(${literal(tag)}))`;
        break;

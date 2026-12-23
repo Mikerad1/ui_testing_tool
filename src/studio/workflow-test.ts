@@ -1,4 +1,4 @@
-import { isSafeRecordedCss, safeRecordedDirectPath } from '../browser/operator-recorder.js';
+import { isSafeRecordedCss, safeRecordedDirectPath, safeRecordedBranchPath } from '../browser/operator-recorder.js';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -96,11 +96,11 @@ const needsStepConfirmation = (action: string) => !['assert', 'wait', 'decision'
 const reviewedTarget = (target: unknown): boolean => {
   if (!target || typeof target !== 'object' || Array.isArray(target)) return false;
   const value = target as Record<string, any>;
-  if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text', 'css'].includes(value.by) || value.by === 'css' && (typeof value.value !== 'string' || !isSafeRecordedCss(value.value))) return false;
-  if (value.by === 'role' ? !safeText(value.role, 40) || !safeText(value.name, 80) : !safeText(value.value, 80)) return false;
-  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id','heading_parent','disclosure_parent','branch_scope'].includes(scope.by) || !safeText(scope.value, 80) || (scope.by==='branch_scope' && (!['heading','disclosure'].includes(scope.anchor)||!safeRecordedDirectPath(scope.path)||scope.path.length<2||scope.path.length>4)))))) return false;
+  if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text', 'css'].includes(value.by) || value.by === 'css' && (typeof value.value !== 'string' || !isSafeRecordedCss(value.value,Boolean(value.scope?.length)))) return false;
+  if (value.by === 'role' ? !safeText(value.role, 40) || !safeText(value.name, 80) : !safeText(value.value, 120)) return false;
+  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id','heading_parent','disclosure_parent','branch_scope'].includes(scope.by) || !safeText(scope.value, 80) || (scope.by==='branch_scope' && (!['heading','disclosure','text'].includes(scope.anchor)||!safeRecordedBranchPath(scope.path))))))) return false;
   if (value.direct_path !== undefined && (!safeRecordedDirectPath(value.direct_path) || !value.scope?.length || !['text','role'].includes(value.by))) return false;
-  if (value.frame !== undefined && (!value.frame || typeof value.frame !== 'object' || !safeText(value.frame.route, 80) || (value.frame.name !== undefined && !safeText(value.frame.name, 80)))) return false;
+  if (value.frame !== undefined && (!value.frame || typeof value.frame !== 'object' || !safeText(value.frame.route, 180) || (value.frame.name !== undefined && !safeText(value.frame.name, 80)))) return false;
   return true;
 };
 const stepDetail = (step: any): string | undefined => {
