@@ -9,17 +9,20 @@ const screenRef = z.union([safeId,z.string().max(127).regex(/^screen:[A-Za-z0-9]
 const roleRef = z.union([safeId,z.string().max(125).regex(/^role:[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/)]);
 const boundedText = z.string().max(10_000);
 const locatorScope = z.discriminatedUnion('by', [
+  z.object({by:z.literal('heading_parent'),value:z.string().min(1).max(60)}).strict(),
+  z.object({by:z.literal('disclosure_parent'),value:z.string().min(1).max(60)}).strict(),
   z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().min(1).max(500)}).strict(),
   z.object({by:z.literal('test_id'),value:z.string().min(1).max(1000)}).strict(),
   z.object({by:z.literal('id'),value:z.string().min(1).max(80).regex(/^[A-Za-z][A-Za-z0-9_-]*$/)}).strict(),
 ]);
 const locatorFrame = z.object({route:z.string().min(1).max(180).regex(/^\/(?!\/)[A-Za-z0-9/._~:-]*$/),name:z.string().min(1).max(80).regex(/^[A-Za-z][A-Za-z0-9_-]*$/).optional()}).strict();
+const directLocatorPath = z.array(z.string().regex(/^[a-z][a-z0-9-]{0,49}$/)).min(1).max(6);
 const locator = z.discriminatedUnion('by', [
-  z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().max(500).optional(),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().max(500).optional(),direct_path:directLocatorPath.optional(),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
   z.object({by:z.literal('label'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
   z.object({by:z.literal('placeholder'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
   z.object({by:z.literal('test_id'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
-  z.object({by:z.literal('text'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
+  z.object({by:z.literal('text'),value:z.string().min(1).max(1000),direct_path:directLocatorPath.optional(),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
   z.object({by:z.literal('css'),value:z.string().min(1).max(1000),scope:z.array(locatorScope).max(4).optional(),frame:locatorFrame.optional()}).strict(),
 ]);
 const locatorCandidate = z.object({description:z.string().min(1).max(240),target:locator,verified:z.literal(true)}).strict();

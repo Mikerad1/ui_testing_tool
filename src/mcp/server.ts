@@ -43,7 +43,7 @@ import { buildFlowBundle, buildFlowGroupBundle, importFlowBundle, previewFlowBun
 import { MAX_GROUP_BUNDLE_BYTES } from '../knowledge/flow-groups.js';
 import { buildDiscoveredScreen, type DiscoveredScreen, type RawChoiceGroup } from '../studio/discovery.js';
 import { safeDiscoveryText } from '../studio/discovery.js';
-import type { RecordedBrowserAction } from '../browser/operator-recorder.js';
+import { isSafeRecordedCss, safeRecordedDirectPath, type RecordedBrowserAction } from '../browser/operator-recorder.js';
 import { startKnowledgeWatcher, type KnowledgeWatchEvent, type KnowledgeWatchHandle } from '../knowledge/watcher.js';
 import { publishJiraScreenshotComment } from '../jira/comment.js';
 import { CoordinationConflictError, CoordinationManager, CoordinationRules, validateCoordinationDocument } from '../security/coordination.js';
@@ -807,18 +807,19 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           const safeLocatorTarget=(candidate:unknown):RecordedBrowserAction['target']=>{
             if(!candidate||typeof candidate!=='object'||Array.isArray(candidate))return;
             const locator=candidate as Record<string,any>;
-            if(!['role','label','placeholder','test_id'].includes(locator.by))return;
+            if(!['role','label','placeholder','test_id','text','css'].includes(locator.by))return;
             let frame:import('../workflow/contract.js').WorkflowLocatorTarget['frame'];
             if(locator.frame!==undefined){if(!locator.frame||typeof locator.frame!=='object'||Array.isArray(locator.frame))return;const route=safeRoute(locator.frame.route),name=locator.frame.name;if(!route||route!==locator.frame.route||name!==undefined&&(typeof name!=='string'||!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(name)||safeRecordingText(name)!==name))return;frame={route,...(typeof name==='string'?{name}:{})};}
             const scope:NonNullable<import('../workflow/contract.js').WorkflowLocatorTarget['scope']> = [];
-            if(locator.scope!==undefined){if(!Array.isArray(locator.scope)||locator.scope.length>3)return;for(const rawScope of locator.scope){if(!rawScope||typeof rawScope!=='object'||Array.isArray(rawScope))return;const entry=rawScope as Record<string,unknown>;if(entry.by==='role'&&typeof entry.role==='string'&&/^[a-z][a-z0-9_-]{0,39}$/.test(entry.role)&&safeRecordingText(entry.role)===entry.role&&typeof entry.name==='string'&&entry.name.length>0&&entry.name.length<=60&&safeRecordingText(entry.name)===entry.name)scope.push({by:'role',role:entry.role,name:entry.name});else if((entry.by==='test_id'||entry.by==='id')&&typeof entry.value==='string'&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(entry.value)&&safeRecordingText(entry.value)===entry.value)scope.push({by:entry.by,value:entry.value});else return;}}
-            const common={...(scope.length?{scope}:{}),...(frame?{frame}:{})};
+            if(locator.scope!==undefined){if(!Array.isArray(locator.scope)||locator.scope.length>3)return;for(const rawScope of locator.scope){if(!rawScope||typeof rawScope!=='object'||Array.isArray(rawScope))return;const entry=rawScope as Record<string,unknown>;if(entry.by==='role'&&typeof entry.role==='string'&&/^[a-z][a-z0-9_-]{0,39}$/.test(entry.role)&&safeRecordingText(entry.role)===entry.role&&typeof entry.name==='string'&&entry.name.length>0&&entry.name.length<=60&&safeRecordingText(entry.name)===entry.name)scope.push({by:'role',role:entry.role,name:entry.name});else if((entry.by==='heading_parent'||entry.by==='disclosure_parent')&&typeof entry.value==='string'&&entry.value.length>0&&entry.value.length<=60&&safeRecordingText(entry.value)===entry.value)scope.push({by:entry.by,value:entry.value});else if((entry.by==='test_id'||entry.by==='id')&&typeof entry.value==='string'&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(entry.value)&&safeRecordingText(entry.value)===entry.value)scope.push({by:entry.by,value:entry.value});else return;}}
+            const direct_path=safeRecordedDirectPath(locator.direct_path);if(locator.direct_path!==undefined&&(!direct_path||!scope.length||!['role','text'].includes(locator.by)))return;
+            const common={...(scope.length?{scope}:{}),...(frame?{frame}:{}),...(direct_path?{direct_path}:{})};
             if(locator.by==='role'){
               const role=safeRecordingText(locator.role),name=safeRecordingText(locator.name);
               return role&&role===locator.role&&/^[a-z][a-z0-9_-]{0,39}$/.test(role)&&name&&name===locator.name&&name.length<=120?{by:'role',role,name,...common}:undefined;
             }
             const value=safeRecordingText(locator.value);
-            if(!value||value!==locator.value||value.length>120||locator.by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(value))return;
+            if(!value||value!==locator.value||value.length>120||locator.by==='css'&&!isSafeRecordedCss(value)||locator.by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(value))return;
             return{by:locator.by,value,...common};
           };
           const safeTarget=target?safeLocatorTarget(target):undefined;
@@ -1304,7 +1305,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             const allowedKeys=action==='start'?['project_id','browser_session_id','flow_name','start_screen']:action==='preview'?['project_id','browser_session_id','target']:action==='pick-start'?['project_id','browser_session_id','step_id','source_at']:(action==='pick-preview'||action==='pick-accept')?['project_id','request_id','preview_id','target']:action==='pick-cancel'?['project_id','request_id']:action==='discard'?['project_id','flow_id']:['project_id'];
             const invalidPickStart=action==='pick-start'&&(typeof body?.browser_session_id!=='string'||typeof body?.step_id!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(body.step_id)||typeof body?.source_at!=='number'||!Number.isSafeInteger(body.source_at)||body.source_at<0);
             const invalidPickFinish=(action==='pick-accept'||action==='pick-preview'||action==='pick-cancel')&&(typeof body?.request_id!=='string'||!z.string().uuid().safeParse(body.request_id).success)||(action==='pick-accept'||action==='pick-preview')&&(typeof body?.preview_id!=='string'||body.preview_id.length>100)||(action==='pick-preview'&&!verifiedPickTarget)||(action==='pick-accept'&&body?.target!==undefined&&!verifiedPickTarget);
-            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!allowedKeys.includes(key))||action==='start'&&(typeof body.browser_session_id!=='string'||typeof body.flow_name!=='string'||body.start_screen!==undefined&&typeof body.start_screen!=='string')||action==='preview'&&(typeof body.browser_session_id!=='string'||!verifiedPreviewTarget||!['role','label','placeholder','test_id'].includes(verifiedPreviewTarget.by))||invalidPickStart||invalidPickFinish||action==='discard'&&typeof body.flow_id!=='string'){studioJson(res,400,{error:'invalid_request',message:'Choose the exact recorded step and an authorized browser tab to recover its locator.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.project_id!=='string'||Object.keys(body).some(key=>!allowedKeys.includes(key))||action==='start'&&(typeof body.browser_session_id!=='string'||typeof body.flow_name!=='string'||body.start_screen!==undefined&&typeof body.start_screen!=='string')||action==='preview'&&(typeof body.browser_session_id!=='string'||!verifiedPreviewTarget||(!['role','label','placeholder','test_id','text','css'].includes(verifiedPreviewTarget.by)||verifiedPreviewTarget.by==='css'&&!isSafeRecordedCss(verifiedPreviewTarget.value)))||invalidPickStart||invalidPickFinish||action==='discard'&&typeof body.flow_id!=='string'){studioJson(res,400,{error:'invalid_request',message:'Choose the exact recorded step and an authorized browser tab to recover its locator.'});return;}
             const authId=studioCookie(req),revision=auth.projectRevision;
             await queueStudioRecording(auth,async()=>{
               if(!studioAuthCurrent(auth,authId,revision)||!auth.selectedProjectId||body.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The selected project changed. Refresh Studio before recording.'});return;}

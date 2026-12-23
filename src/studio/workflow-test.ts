@@ -1,3 +1,4 @@
+import { isSafeRecordedCss, safeRecordedDirectPath } from '../browser/operator-recorder.js';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,6 +65,9 @@ export function targetDescription(target: unknown): string {
       return `${role}${name ? ` named “${name}”` : ''}`;
     }
     if (locator.by === 'test_id') return `test ID${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
+    if (locator.by === 'disclosure_parent') return `section expanded by “${safeText(locator.value, 60) ?? 'verified control'}”`;
+    if (locator.by === 'heading_parent') return `section headed “${safeText(locator.value, 60) ?? 'verified heading'}”`;
+    if (locator.by === 'css' && isSafeRecordedCss(locator.value)) return `named control ${locator.value}`;
     if (locator.by === 'id') return `section${safeText(locator.value, 80) ? ` "${safeText(locator.value, 80)}"` : ''}`;
     if (locator.by === 'label' || locator.by === 'placeholder') {
       const kind = locator.by === 'label' ? 'label' : 'placeholder';
@@ -77,6 +81,7 @@ export function targetDescription(target: unknown): string {
     const scopes = value.scope.slice(0, 4).map((scope: unknown) => scope && typeof scope === 'object' && !Array.isArray(scope) ? describeLocator(scope as Record<string, any>) : 'verified section');
     description += ` within ${scopes.join(' / ')}`;
   }
+  if (value.direct_path) description += ' (exact structural path)';
   if (value.frame && typeof value.frame === 'object') {
     const frameName = safeText(value.frame.name, 80);
     const frameRoute = safeText(value.frame.route, 80);
@@ -90,9 +95,10 @@ const needsStepConfirmation = (action: string) => !['assert', 'wait', 'decision'
 const reviewedTarget = (target: unknown): boolean => {
   if (!target || typeof target !== 'object' || Array.isArray(target)) return false;
   const value = target as Record<string, any>;
-  if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text'].includes(value.by)) return false;
+  if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text', 'css'].includes(value.by) || value.by === 'css' && (typeof value.value !== 'string' || !isSafeRecordedCss(value.value))) return false;
   if (value.by === 'role' ? !safeText(value.role, 40) || !safeText(value.name, 80) : !safeText(value.value, 80)) return false;
-  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id'].includes(scope.by) || !safeText(scope.value, 80))))) return false;
+  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id','heading_parent','disclosure_parent'].includes(scope.by) || !safeText(scope.value, 80))))) return false;
+  if (value.direct_path !== undefined && (!safeRecordedDirectPath(value.direct_path) || !value.scope?.length || !['text','role'].includes(value.by))) return false;
   if (value.frame !== undefined && (!value.frame || typeof value.frame !== 'object' || !safeText(value.frame.route, 80) || (value.frame.name !== undefined && !safeText(value.frame.name, 80)))) return false;
   return true;
 };

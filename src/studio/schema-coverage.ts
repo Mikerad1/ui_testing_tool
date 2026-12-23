@@ -80,6 +80,7 @@ export const KNOWLEDGE_FIXED_OR_GENERATED = [
   'workflow.steps[].locator_candidates[].description',
   'workflow.steps[].locator_candidates[].target.by', 'workflow.steps[].locator_candidates[].target.value',
   'workflow.steps[].locator_candidates[].target.role', 'workflow.steps[].locator_candidates[].target.name',
+  'workflow.steps[].locator_candidates[].target.direct_path[]',
   'workflow.steps[].locator_candidates[].target.scope[].by', 'workflow.steps[].locator_candidates[].target.scope[].value',
   'workflow.steps[].locator_candidates[].target.scope[].role', 'workflow.steps[].locator_candidates[].target.scope[].name',
   'workflow.steps[].locator_candidates[].target.frame.route', 'workflow.steps[].locator_candidates[].target.frame.name',
