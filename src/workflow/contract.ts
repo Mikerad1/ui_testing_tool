@@ -9,6 +9,7 @@ const screenRef = z.union([safeId,z.string().max(127).regex(/^screen:[A-Za-z0-9]
 const roleRef = z.union([safeId,z.string().max(125).regex(/^role:[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/)]);
 const boundedText = z.string().max(10_000);
 const locatorScope = z.discriminatedUnion('by', [
+  z.object({by:z.literal('branch_scope'),anchor:z.enum(['heading','disclosure']),value:z.string().min(1).max(60),path:z.array(z.string().regex(/^[a-z][a-z0-9-]{0,49}$/)).min(2).max(4)}).strict(),
   z.object({by:z.literal('heading_parent'),value:z.string().min(1).max(60)}).strict(),
   z.object({by:z.literal('disclosure_parent'),value:z.string().min(1).max(60)}).strict(),
   z.object({by:z.literal('role'),role:z.string().min(1).max(100),name:z.string().min(1).max(500)}).strict(),

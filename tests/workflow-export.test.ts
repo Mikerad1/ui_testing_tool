@@ -196,3 +196,17 @@ test('workflow export preserves recorded drawer hierarchy and exact structural l
   assert(!spec.includes('page.getByRole("button", {exact:true,name:"Reconciliation"})'),'the export never flattens the drawer into a global name lookup');
  }finally{f.store.close();await rm(f.root,{recursive:true,force:true});}
 });
+
+test('workflow export retains the sibling group anchor and guarded ancestry',async()=>{
+ const f=await setup();
+ try{
+   const recorded=source().replace('target: {screen: home, element: submit}','target: {by: role, role: button, name: Accounting, scope: [{by: branch_scope, anchor: disclosure, value: Finance drawer, path: [div, section]}]}');
+   await writeFile(path.join(f.knowledge,'workflow.yaml'),recorded);await reconcile(f.knowledge,f.store,testWriter(f.store));
+   const node=f.store.getByTypeKey('workflow','review-flow') as any;
+   assert.equal(f.store.verifyWorkflowExport('review-flow',addRun(f.store,node)),true);
+   const spec=generateWorkflowSpec(f.store,'review-flow','http://127.0.0.1:3000');
+   assert(spec.includes("anchor0.count(), 1"));
+   assert(spec.includes("anchor0.locator('..').and(page.locator(\"div\")).locator('..').and(page.locator(\"section\"))"));
+   assert(spec.includes('scope0.getByRole("button", {exact:true,name:"Accounting"})'));
+ }finally{f.store.close();await rm(f.root,{recursive:true,force:true});}
+});

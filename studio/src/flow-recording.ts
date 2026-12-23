@@ -4,7 +4,7 @@ import { Button } from '@ui-sdk/angular/button';
 import { mergeDraftChanges, readKnowledgeRecords } from './knowledge-model';
 import { StudioDraftApi, type StudioDraftSnapshot } from './draft-validation';
 import { dumpWorkflow, type WorkflowDoc } from './flow-model';
-export type WorkflowLocatorScope = { by: 'role'; role: string; name: string } | { by: 'test_id'|'id'|'heading_parent'|'disclosure_parent'; value: string };
+export type WorkflowLocatorScope = { by: 'role'; role: string; name: string } | { by: 'test_id'|'id'|'heading_parent'|'disclosure_parent'; value: string } | { by: 'branch_scope'; anchor: 'heading'|'disclosure'; value: string; path: string[] };
 export type WorkflowLocatorFrame = { route: string; name?: string };
 export type WorkflowLocatorTarget =
   | { by: 'role'; role: string; name?: string; direct_path?: string[]; scope?: WorkflowLocatorScope[]; frame?: WorkflowLocatorFrame }

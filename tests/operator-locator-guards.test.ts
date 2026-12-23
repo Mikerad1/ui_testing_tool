@@ -14,3 +14,9 @@ test('structural candidates use only direct, named tag paths and carry exact sem
  assert(workflowLocatorTargetSchema.safeParse({by:'role',role:'button',name:'Accounting',scope:[{by:'disclosure_parent',value:'Finance'}],direct_path:['div','button']}).success);
  assert(!workflowLocatorTargetSchema.safeParse({by:'role',role:'button',name:'Accounting',scope:[{by:'disclosure_parent',value:'Finance'}],direct_path:['div > button']}).success);
 });
+
+test('wrapped group scope is bounded and cannot contain positional or arbitrary selectors',()=>{
+ const target={by:'role',role:'button',name:'Accounting',scope:[{by:'branch_scope',anchor:'disclosure',value:'Finance',path:['div','section']}]};
+ assert(workflowLocatorTargetSchema.safeParse(target).success);
+ for(const path of [[],['div'],['div','*'],['div','button:nth-child(2)'],['a','b','c','d','e']])assert(!workflowLocatorTargetSchema.safeParse({...target,scope:[{...target.scope[0],path}]}).success);
+});
