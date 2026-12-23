@@ -446,11 +446,11 @@ export class BrowserController {
     return{snapshotId:this.snapshotElementSnapshots.get(umbId)??'unknown',revision:this.revision,element:toSnapshotElement(element,'detailed')};
   }
  private branchAnchor(root:Page|Frame|Locator,scope:Extract<LocatorScope[number],{by:'branch_scope'}>):Locator{
-   return scope.anchor==='heading'?root.getByRole('heading',{name:scope.value,exact:true}):root.getByRole('button',{name:scope.value,exact:true}).and(root.locator('[aria-expanded]'));
+   return scope.anchor==='text'?root.getByText(scope.value,{exact:true}):scope.anchor==='heading'?root.getByRole('heading',{name:scope.value,exact:true}):root.getByRole('button',{name:scope.value,exact:true}).and(root.locator('[aria-expanded]'));
  }
  private locatorScope(root:Page|Frame|Locator,scope:LocatorScope[number]):Locator{
    if(scope.by==='branch_scope'){
-     if(!Array.isArray(scope.path)||scope.path.length<2||scope.path.length>4||scope.path.some(tag=>!/^[a-z][a-z0-9-]{0,49}$/.test(tag)))throw Error('Invalid branch scope');
+     if(!Array.isArray(scope.path)||scope.path.length<1||scope.path.length>10||scope.path.some(tag=>!/^[a-z][a-z0-9-]{0,49}$/.test(tag)))throw Error('Invalid branch scope');
      let current=this.branchAnchor(root,scope);
      for(const tag of scope.path) current=current.locator('..').and(root.locator(tag));
      return current;

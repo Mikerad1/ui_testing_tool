@@ -18,15 +18,18 @@ const makeRecorderWorld = () => `umb.studio.operator.${Math.random().toString(36
 const unsafeLocatorText = /(?:password|passcode|secret|token|credential|authorization|api.?key|private.?key|username|user.?name|email|login|phone|address|card|cvv|ssn|account.?number)/i;
 const unsafeLocatorValue = /(?:\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_-]{32,}\b|\b\d{5,}\b)/;
 const isCleanLocatorText = (value: string): boolean => value.length > 0 && value.length <= 120 && value === value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim() && !unsafeLocatorText.test(value) && !unsafeLocatorValue.test(value);
-// Only exact, named element IDs and same-document fragments and named disclosure targets may be emitted as CSS.
-export function isSafeRecordedCss(value: unknown): value is string {
-  return typeof value === 'string' && isCleanLocatorText(value) && /^(?:#[A-Za-z][A-Za-z0-9_-]{0,59}|a\[href="#[A-Za-z][A-Za-z0-9_-]{0,59}"\]|\[aria-controls="[A-Za-z][A-Za-z0-9_-]{0,59}"\])$/.test(value) && !/\d(?:[\x22\]]*)$/.test(value);
+// Generated CSS is limited to named IDs, fragments, and bounded non-positional tag/class paths.
+export function isSafeRecordedCss(value: unknown, scoped=false): value is string {
+  if(typeof value!=='string'||!isCleanLocatorText(value))return false;
+  if(/^(?:#[A-Za-z][A-Za-z0-9_-]{0,59}|a\[href="#[A-Za-z][A-Za-z0-9_-]{0,59}"\]|\[aria-controls="[A-Za-z][A-Za-z0-9_-]{0,59}"\])$/.test(value)&&!/\d(?:[\x22\]]*)$/.test(value))return true;
+  return value.split(' > ').length<=10&&(scoped||/[.#]/.test(value))&&/^(?:[a-z][a-z0-9-]{0,49}(?:[.#][A-Za-z][A-Za-z0-9_-]{0,39}){0,2})(?: > [a-z][a-z0-9-]{0,49}(?:[.#][A-Za-z][A-Za-z0-9_-]{0,39}){0,2})*$/.test(value)&&!/[.#][A-Za-z][A-Za-z0-9_-]*\d(?:[.# ]|$)/.test(value);
 }
 export function safeRecordedDirectPath(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.length > 0 && value.length <= 6 && value.every(part => typeof part === 'string' && /^[a-z][a-z0-9-]{0,49}$/.test(part) && isCleanLocatorText(part)) ? [...value] : undefined;
 }
+export function safeRecordedBranchPath(value:unknown):string[]|undefined { return Array.isArray(value)&&value.length>=1&&value.length<=10&&value.every(part=>typeof part==='string'&&/^[a-z][a-z0-9-]{0,49}$/.test(part)&&isCleanLocatorText(part))?[...value]:undefined; }
 export type OperatorPickPreview={requestId:string;previewId:string;label:string;candidates:WorkflowLocatorCandidate[]};
-function safeOperatorLocatorTarget(raw:unknown):WorkflowLocatorTarget|undefined{
+export function safeOperatorLocatorTarget(raw:unknown):WorkflowLocatorTarget|undefined{
   if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
   const value=raw as Record<string,unknown>,by=value.by;if(by!=='role'&&by!=='label'&&by!=='placeholder'&&by!=='test_id'&&by!=='text'&&by!=='css')return;
   if(value.scope!==undefined&&(!Array.isArray(value.scope)||value.scope.length>3))return;
@@ -35,25 +38,32 @@ function safeOperatorLocatorTarget(raw:unknown):WorkflowLocatorTarget|undefined{
     if(!item||typeof item!=='object'||Array.isArray(item))return;
     const entry=item as Record<string,unknown>,entryValue=typeof entry.value==='string'?entry.value:'';
     if(entry.by==='role'&&typeof entry.role==='string'&&/^[a-z][a-z0-9_-]{0,39}$/.test(entry.role)&&typeof entry.name==='string'&&entry.name.length<=60&&isCleanLocatorText(entry.name))scope.push({by:'role',role:entry.role,name:entry.name});
-    else if(entry.by==='branch_scope'&&(entry.anchor==='heading'||entry.anchor==='disclosure')&&entryValue.length<=60&&isCleanLocatorText(entryValue)){const path=safeRecordedDirectPath(entry.path);if(!path||path.length<2||path.length>4)return;scope.push({by:'branch_scope',anchor:entry.anchor,value:entryValue,path});}
+    else if(entry.by==='branch_scope'&&(entry.anchor==='heading'||entry.anchor==='disclosure'||entry.anchor==='text')&&entryValue.length<=60&&isCleanLocatorText(entryValue)){const path=safeRecordedBranchPath(entry.path);if(!path)return;scope.push({by:'branch_scope',anchor:entry.anchor,value:entryValue,path});}
     else if((entry.by==='heading_parent'||entry.by==='disclosure_parent')&&entryValue.length<=60&&isCleanLocatorText(entryValue))scope.push({by:entry.by,value:entryValue});
     else if((entry.by==='test_id'||entry.by==='id')&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(entryValue)&&isCleanLocatorText(entryValue))scope.push({by:entry.by,value:entryValue});
     else return;
   }
   let frame:WorkflowLocatorTarget['frame'];
-  if(value.frame!==undefined){if(!value.frame||typeof value.frame!=='object'||Array.isArray(value.frame))return;const item=value.frame as Record<string,unknown>,route=typeof item.route==='string'?item.route:'',name=typeof item.name==='string'?item.name:'';if(!/^\/(?!\/)[A-Za-z0-9/._~:-]{1,180}$/.test(route)||item.name!==undefined&&(!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(name)||!isCleanLocatorText(name)))return;frame={route,...(name?{name}:{})};}
+  if(value.frame!==undefined){if(!value.frame||typeof value.frame!=='object'||Array.isArray(value.frame))return;const item=value.frame as Record<string,unknown>,route=typeof item.route==='string'?item.route:'',name=typeof item.name==='string'?item.name:'';if(!/^\/(?!\/)[A-Za-z0-9/._~:-]{0,179}$/.test(route)||item.name!==undefined&&(!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(name)||!isCleanLocatorText(name)))return;frame={route,...(name?{name}:{})};}
   const direct_path=safeRecordedDirectPath(value.direct_path);
   if(value.direct_path!==undefined&&(!direct_path||!scope.length||!['text','role'].includes(by)))return;
   const common={...(scope.length?{scope}:{}),...(frame?{frame}:{}),...(direct_path?{direct_path}:{})};
   if(by==='role'){const role=typeof value.role==='string'?value.role:'',name=typeof value.name==='string'?value.name:'';if(!/^[a-z][a-z0-9_-]{0,39}$/.test(role)||!isCleanLocatorText(name))return;return{by,role,name,...common};}
-  const locatorValue=typeof value.value==='string'?value.value:'';if(!isCleanLocatorText(locatorValue)||by==='css'&&!isSafeRecordedCss(locatorValue)||by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(locatorValue))return;return{by,value:locatorValue,...common};
+  const locatorValue=typeof value.value==='string'?value.value:'';if(!isCleanLocatorText(locatorValue)||by==='css'&&!isSafeRecordedCss(locatorValue,scope.length>0)||by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(locatorValue))return;return{by,value:locatorValue,...common};
 }
-function safeOperatorPickCandidates(raw:unknown):WorkflowLocatorCandidate[]{
+export function safeOperatorPickCandidates(raw:unknown):WorkflowLocatorCandidate[]{
   if(!Array.isArray(raw))return[];
-  return raw.slice(0,3).flatMap(item=>{if(!item||typeof item!=='object'||Array.isArray(item))return[];const candidate=item as Record<string,unknown>,target=safeOperatorLocatorTarget(candidate.target),description=typeof candidate.description==='string'?candidate.description:'';return candidate.verified===true&&target&&description.length>0&&description.length<=200&&!unsafeLocatorText.test(description)&&!unsafeLocatorValue.test(description)?[{target,description,verified:true as const}]:[];});
+  return raw.slice(0,12).flatMap(item=>{if(!item||typeof item!=='object'||Array.isArray(item))return[];const candidate=item as Record<string,unknown>,target=safeOperatorLocatorTarget(candidate.target),description=typeof candidate.description==='string'?candidate.description:'';return candidate.verified===true&&target&&description.length>0&&description.length<=120&&!unsafeLocatorText.test(description)&&!unsafeLocatorValue.test(description)?[{target,description,verified:true as const}]:[];}).slice(0,3);
 }
 const INIT = `(() => {
   if (location.origin !== __RECORDER_ORIGIN__) return;
+  const unsafeLocatorText = __LOCATOR_UNSAFE_TEXT__;
+  const unsafeLocatorValue = __LOCATOR_UNSAFE_VALUE__;
+  const isCleanLocatorText = __LOCATOR_CLEAN_TEXT__;
+  const isSafeRecordedCss = __LOCATOR_SAFE_CSS__;
+  const safeRecordedDirectPath = __LOCATOR_DIRECT_PATH__;
+  const safeRecordedBranchPath = __LOCATOR_BRANCH_PATH__;
+  const safeOperatorLocatorTarget = __LOCATOR_TARGET__;
   const key = '__umbStudioOperatorCapture';
   if (globalThis[key]) return;
   const state = { active: false, suppressed: 0, events: [], overflow: false, filled: new WeakSet(), lastGesture: 0, lastPath: location.pathname, picker: null };
@@ -100,14 +110,14 @@ const INIT = `(() => {
     if (tag === 'section' && element.hasAttribute('aria-label')) return 'region'; if (tag === 'form' && element.hasAttribute('aria-label')) return 'form';
     return '';
   };
-  const routeOf = raw => { try { const url = new URL(raw, location.origin); if (url.origin !== location.origin) return ''; return url.pathname.split('/').map(part => { let value; try { value = decodeURIComponent(part); } catch { return ':segment'; } return !value ? '' : /^\\d+$/.test(value) || /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(value) || /[A-Za-z0-9_-]{32,}/.test(value) || /@/.test(value) || value.length > 40 ? ':segment' : value.replace(/[^A-Za-z0-9._~-]/g, '_'); }).join('/').slice(0, 180) || '/'; } catch { return ''; } };
+  const routeOf = raw => { try { const url = new URL(raw, location.origin); if (url.origin !== location.origin) return ''; return url.pathname.split('/').map(part => { let value; try { value = decodeURIComponent(part); } catch { return ':segment'; } return !value ? '' : /^\\d+$/.test(value) || /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(value) || /[A-Za-z0-9_-]{32,}/.test(value) || /[.@]/.test(value) || /(?:token|secret|password|auth|session|customer|account|order)/i.test(value) || value.length > 40 ? ':segment' : value.replace(/[^A-Za-z0-9._~-]/g, '_'); }).join('/').slice(0, 180) || '/'; } catch { return ''; } };
   const frameFor = () => {
     if (window.top === window) return { frame: undefined, unique: true };
     const route = routeOf(location.href); if (!route) return { frame: undefined, unique: false };
     const rawName = String(window.name || ''), frameName = /^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(rawName) && !secret.test(rawName) && !entropy.test(rawName) ? rawName : undefined;
     const frame = { route, ...(frameName ? { name: frameName } : {}) };
     const matches = [];
-    const visit = current => { try { const currentRoute = routeOf(current.location.href); if (currentRoute && currentRoute === route && (!frameName || current.name === frameName)) matches.push(current); for (let index = 0; index < current.frames.length; index++) visit(current.frames[index]); } catch {} };
+    const visit = current => { try { const currentRoute = routeOf(current.location.href); if (current!==window.top && currentRoute && currentRoute === route && (!frameName || current.name === frameName)) matches.push(current); for (let index = 0; index < current.frames.length; index++) visit(current.frames[index]); } catch {} };
     try { visit(window.top); } catch {}
     return { frame, unique: matches.length === 1 && matches[0] === window };
   };
@@ -118,14 +128,14 @@ const INIT = `(() => {
     return '';
   };
   const humanRole = role => ({button:'Button',link:'Link',navigation:'Navigation',dialog:'Dialog',row:'Row',menu:'Menu',listitem:'List item',region:'Section',form:'Form',group:'Group'}[role] || (role ? role[0].toUpperCase() + role.slice(1) : 'Control'));
-  const allIn = (root, selector) => { try { const nodes = root.querySelectorAll(selector); return nodes.length <= 5000 ? Array.from(nodes) : []; } catch { return []; } };
+  const allIn = (root, selector) => { try { const nodes = root.querySelectorAll(selector); return nodes.length <= 30000 ? Array.from(nodes) : []; } catch { return []; } };
   const textOf = element => { const raw=String(element.textContent ?? '').replace(/\\s+/g,' ').trim(); return raw.length<=120?clean(raw):''; };
   const disclosure = element => element.hasAttribute('aria-expanded') && roleOf(element) === 'button';
   const locatorMatches = (root, spec) => {
     if(spec.by==='branch_scope'){
       const selector=spec.anchor==='heading'?'h1,h2,h3,h4,h5,h6,[role="heading"]':'[aria-expanded]';
-      const anchors=allIn(root,selector).filter(item=>visible(item)&&(spec.anchor==='heading'?heading(item):disclosure(item))&&nameOf(item)===spec.value);
-      if(anchors.length!==1)return [];
+      const anchors=spec.anchor==='text'?locatorMatches(root,{by:'text',value:spec.value}):allIn(root,selector).filter(item=>visible(item)&&(spec.anchor==='heading'?heading(item):disclosure(item))&&nameOf(item)===spec.value);
+      if(anchors.length!==1||!visible(anchors[0]))return [];
       let node=anchors[0];
       for(const tag of spec.path){node=node.parentElement;if(!node||node===root||node.tagName.toLowerCase()!==tag)return [];}
       return [node];
@@ -194,8 +204,8 @@ const INIT = `(() => {
     }
     const ranked = [], frame = frameResult.frame;
     const add = (spec, description, rank) => {
-      const target = { ...spec, ...(frame ? { frame } : {}) };
-      if (!resolvesTo(element, target)) return;
+      const target = safeOperatorLocatorTarget({ ...spec, ...(frame ? { frame } : {}) });
+      if (!target || !description || description.length>120 || clean(description)!==description || !resolvesTo(element, target)) return;
       const signature = JSON.stringify(target); if (ranked.some(item => item.signature === signature)) return;
       ranked.push({ target, description: String(description).slice(0, 200), verified: true, rank, signature });
     };
@@ -251,6 +261,52 @@ const INIT = `(() => {
       const spec=role?{by:'role',role,name}:text&&text===name?{by:'text',value:text}:null;
       if(spec)add({...spec,scope:path.map(item=>item.spec),direct_path},[...path.map(item=>item.label),'Exact structural path to '+displayName].join(' → '),20+(3-path.length));
     }
+    // General fallback: a group may have no heading role, or several unrelated labels.
+    // Try independently identifiable sibling labels, not just one semantic heading.
+    if(ranked.length<3 && name){
+      const anchorSpecs=[], targetSpec=role?{by:'role',role,name}:text&&text===name?{by:'text',value:text}:null;
+      let ancestor=element.parentElement;
+      for(let depth=0;ancestor&&ancestor!==document.body&&depth<10;depth++,ancestor=ancestor.parentElement){
+        const targetBranch=Array.from(ancestor.children).find(child=>child===element||child.contains(element));
+        if(!targetBranch)continue;
+        for(const branch of ancestor.children){
+          if(branch===targetBranch||!visible(branch))continue;
+          const leaves=[branch,...allIn(branch,'h1,h2,h3,h4,h5,h6,span,label,div,p,summary,[role],[aria-expanded]')].filter(item=>visible(item));
+          for(const anchor of leaves.slice(0,80)){
+            const title=textOf(anchor);if(!title||title===name||title.length>60||Array.from(anchor.children).some(child=>textOf(child)===title))continue;
+            const path=[];let parent=anchor.parentElement;
+            while(parent&&path.length<10){const tag=parent.tagName.toLowerCase();if(!/^[a-z][a-z0-9-]{0,49}$/.test(tag)||!clean(tag))break;path.push(tag);if(parent===ancestor)break;parent=parent.parentElement;}
+            if(parent!==ancestor||!path.length)continue;
+            const spec={by:'branch_scope',anchor:'text',value:title,path};
+            if(!anchorSpecs.some(item=>JSON.stringify(item)===JSON.stringify(spec)))anchorSpecs.push(spec);
+            if(targetSpec)add({...targetSpec,scope:[spec]},title+' → '+displayName,13+depth);
+            if(anchorSpecs.length>=40||ranked.length>=3)break;
+          }
+          if(anchorSpecs.length>=40||ranked.length>=3)break;
+        }
+        if(anchorSpecs.length>=40||ranked.length>=3)break;
+      }
+      // Exact structural CSS paths use stable names/classes, never child indices or text values.
+      const stableClass=value=>{const token=stable(value);return token&&token.length<=40&&!/\\d$/.test(token)&&!/(?:^|[-_])(?:active|selected|open|closed|focused|disabled|hover|expanded|collapsed|umb)(?:$|[-_])/i.test(token)?token:'';};
+      const segmentFor=node=>{
+        const tag=node.tagName.toLowerCase();if(!/^[a-z][a-z0-9-]{0,49}$/.test(tag)||!clean(tag))return [];
+        const id=stableClass(node.id),classes=Array.from(node.classList).map(stableClass).filter(Boolean).sort().slice(0,4);
+        return [...(id?[tag+'#'+id]:[]),...classes.map(cls=>tag+'.'+cls),...(classes.length>1?[tag+'.'+classes[0]+'.'+classes[1]]:[]),tag];
+      };
+      const segments=[];let node=element;
+      for(let level=0;node&&node!==document.body&&level<10;node=node.parentElement,level++){
+        const options=segmentFor(node);if(!options.length)break;segments.unshift(options);
+        for(const part of options){
+          const combinations=[ [part,...segments.slice(1).map(parts=>parts.at(-1))], [part,...segments.slice(1).map(parts=>parts[0])] ];
+          for(const path of combinations){
+            const selector=path.join(' > ');
+            if(selector.length<=120&&/[.#]/.test(selector))add({by:'css',value:selector},'Exact structural match: '+displayName,24+level);
+            for(const spec of anchorSpecs.slice(0,12)) if(selector.length<=120)add({by:'css',value:selector,scope:[spec]},spec.value+' → '+displayName+' (structure)',26+level);
+          }
+        }
+        if(ranked.length>=3)break;
+      }
+    }
     ranked.sort((left, right) => left.rank - right.rank);
     const candidates = ranked.slice(0, 3).map(({ target, description, verified }) => ({ target, description, verified }));
     return { ...(candidates[0] ? { target: candidates[0].target } : {}), ...(candidates.length ? { candidates } : {}), label: label || 'Unlabeled control', ambiguous: candidates.length === 0 };
@@ -284,7 +340,9 @@ const INIT = `(() => {
   const onPickPointerMove = event => {
     if (!state.picker) return;
     const element = interactive(event.composedPath().find(item => item instanceof Element));
-    if (element === state.picker.element) return;
+    if (element === state.picker.element && state.picker.current?.candidates?.length) return;
+    if (element === state.picker.element && Date.now()-(state.picker.lastChecked||0)<350)return;
+    state.picker.lastChecked=Date.now();
     if (!element || !visible(element) || element instanceof HTMLInputElement && ['password','hidden','file'].includes((element.getAttribute('type') || 'text').toLowerCase())) {
       if (state.picker.current?.element) { clearPickOverlay(); sendPickPreview(undefined, { label: '', candidates: [] }); }
       return;
@@ -379,7 +437,7 @@ export class OperatorCapture {
   private readonly onContextDestroyed = (event: { executionContextId: number }) => { this.contextIds.delete(event.executionContextId); this.trustedContextIds.delete(event.executionContextId); if(this.picker?.contextId===event.executionContextId){this.picker.contextId=undefined;this.picker.preview=undefined;} };
   private readonly onContextsCleared = () => { this.contextIds.clear(); this.trustedContextIds.clear(); if(this.picker){this.picker.contextId=undefined;this.picker.preview=undefined;} };
   private readonly onBinding = (event: { name: string; payload: string; executionContextId: number }) => {
-    if (this.closed || event.name !== this.bindingName || !this.trustedContextIds.has(event.executionContextId) || typeof event.payload !== 'string' || event.payload.length > 4096) return;
+    if (this.closed || event.name !== this.bindingName || !this.trustedContextIds.has(event.executionContextId) || typeof event.payload !== 'string' || event.payload.length > 16384) return;
     try {
       const value = JSON.parse(event.payload) as Record<string, unknown>;
       if(value.kind==='pick_hover'){
@@ -399,18 +457,11 @@ export class OperatorCapture {
       if (typeof value.key === 'string' && ['Enter','Tab','Escape','ArrowDown','ArrowUp','Home','End'].includes(value.key)) item.key = value.key as NonNullable<RecordedBrowserAction['key']>;
       item.ambiguous = value.ambiguous === true;
       const target = value.target as Record<string, unknown> | undefined;
-      const safeLocator = safeOperatorLocatorTarget;
-      const safeDescription = (raw: unknown) => typeof raw === 'string' && raw.length <= 200 && !/(?:username|user.?name|email|password|passcode|secret|token|credential|authorization|api.?key|private.?key|phone|address|account.?number|card|cvv|ssn)/i.test(raw) && !/(?:\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_-]{32,}\b|\b\d{5,}\b)/.test(raw) ? raw : undefined;
-      item.target = safeLocator(target);
-      if (Array.isArray(value.candidates)) {
-        const candidates = value.candidates.slice(0, 3).flatMap((candidate: unknown) => {
-          if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return [];
-          const entry = candidate as Record<string, unknown>, candidateTarget = safeLocator(entry.target), description = safeDescription(entry.description);
-          return entry.verified === true && candidateTarget && description ? [{ target: candidateTarget, description, verified: true as const }] : [];
-        });
-        if (candidates.length) item.candidates = candidates;
-        if (candidates.length) item.target = candidates[0]!.target;
-        else item.target = undefined;
+      item.target=safeOperatorLocatorTarget(target);
+      if(Array.isArray(value.candidates)){
+        const candidates=safeOperatorPickCandidates(value.candidates);
+        item.candidates=candidates.length?candidates:undefined;
+        item.target=candidates[0]?.target;
       }
       if (item.kind === 'navigate' && !item.route || item.kind === 'press' && !item.key) return;
       if (item.kind !== 'navigate' && !item.target) item.ambiguous = true;
@@ -420,7 +471,16 @@ export class OperatorCapture {
     } catch { /* Invalid isolated-world metadata is ignored. */ }
   };
 
-  private constructor(private readonly page: Page, readonly tabId: string, readonly origin: string, cdp: CDPSession, captureEvents=true) { this.cdp = cdp; this.active=captureEvents; this.lastObservedRoute = safeObservedRoute(page.url(), origin) ?? '/'; this.source = INIT.replace('__RECORDER_ORIGIN__', JSON.stringify(origin)).replaceAll('__RECORDER_BINDING__', `globalThis[${JSON.stringify(this.bindingName)}]`); }
+  private constructor(private readonly page: Page, readonly tabId: string, readonly origin: string, cdp: CDPSession, captureEvents=true) { this.cdp = cdp; this.active=captureEvents; this.lastObservedRoute = safeObservedRoute(page.url(), origin) ?? '/'; this.source = INIT
+    .replace('__RECORDER_ORIGIN__',JSON.stringify(origin))
+    .replace('__LOCATOR_UNSAFE_TEXT__',()=>unsafeLocatorText.toString())
+    .replace('__LOCATOR_UNSAFE_VALUE__',()=>unsafeLocatorValue.toString())
+    .replace('__LOCATOR_CLEAN_TEXT__',()=>isCleanLocatorText.toString())
+    .replace('__LOCATOR_SAFE_CSS__',()=>isSafeRecordedCss.toString())
+    .replace('__LOCATOR_DIRECT_PATH__',()=>safeRecordedDirectPath.toString())
+    .replace('__LOCATOR_BRANCH_PATH__',()=>safeRecordedBranchPath.toString())
+    .replace('__LOCATOR_TARGET__',()=>safeOperatorLocatorTarget.toString())
+    .replaceAll('__RECORDER_BINDING__', `globalThis[${JSON.stringify(this.bindingName)}]`); }
   static async attach(page: Page, tabId: string, allowedOrigins: Set<string>, captureEvents=true): Promise<OperatorCapture> {
     if (page.isClosed()) throw new Error('The selected browser tab is closed.');
     const url = new URL(page.url());
