@@ -35,6 +35,7 @@ function safeOperatorLocatorTarget(raw:unknown):WorkflowLocatorTarget|undefined{
     if(!item||typeof item!=='object'||Array.isArray(item))return;
     const entry=item as Record<string,unknown>,entryValue=typeof entry.value==='string'?entry.value:'';
     if(entry.by==='role'&&typeof entry.role==='string'&&/^[a-z][a-z0-9_-]{0,39}$/.test(entry.role)&&typeof entry.name==='string'&&entry.name.length<=60&&isCleanLocatorText(entry.name))scope.push({by:'role',role:entry.role,name:entry.name});
+    else if(entry.by==='branch_scope'&&(entry.anchor==='heading'||entry.anchor==='disclosure')&&entryValue.length<=60&&isCleanLocatorText(entryValue)){const path=safeRecordedDirectPath(entry.path);if(!path||path.length<2||path.length>4)return;scope.push({by:'branch_scope',anchor:entry.anchor,value:entryValue,path});}
     else if((entry.by==='heading_parent'||entry.by==='disclosure_parent')&&entryValue.length<=60&&isCleanLocatorText(entryValue))scope.push({by:entry.by,value:entryValue});
     else if((entry.by==='test_id'||entry.by==='id')&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(entryValue)&&isCleanLocatorText(entryValue))scope.push({by:entry.by,value:entryValue});
     else return;
@@ -121,6 +122,14 @@ const INIT = `(() => {
   const textOf = element => { const raw=String(element.textContent ?? '').replace(/\\s+/g,' ').trim(); return raw.length<=120?clean(raw):''; };
   const disclosure = element => element.hasAttribute('aria-expanded') && roleOf(element) === 'button';
   const locatorMatches = (root, spec) => {
+    if(spec.by==='branch_scope'){
+      const selector=spec.anchor==='heading'?'h1,h2,h3,h4,h5,h6,[role="heading"]':'[aria-expanded]';
+      const anchors=allIn(root,selector).filter(item=>visible(item)&&(spec.anchor==='heading'?heading(item):disclosure(item))&&nameOf(item)===spec.value);
+      if(anchors.length!==1)return [];
+      let node=anchors[0];
+      for(const tag of spec.path){node=node.parentElement;if(!node||node===root||node.tagName.toLowerCase()!==tag)return [];}
+      return [node];
+    }
     if (spec.by === 'disclosure_parent') return [...new Set(allIn(root,'[aria-expanded]').filter(item=>disclosure(item)&&visible(item)&&nameOf(item)===spec.value&&item.parentElement!==root).map(item=>item.parentElement))];
     if (spec.by === 'heading_parent') return [...new Set(allIn(root, 'h1,h2,h3,h4,h5,h6,[role="heading"]').filter(item => visible(item) && nameOf(item) === spec.value && item.parentElement !== root).map(item => item.parentElement))];
     if (spec.by === 'text') return allIn(root, '*').filter(item => !item.closest('script,style,noscript,template') && textOf(item) === spec.value && !Array.from(item.children).some(child => textOf(child) === spec.value));
@@ -157,6 +166,28 @@ const INIT = `(() => {
           const disclosures=Array.from(node.children).filter(child=>child!==element && disclosure(child) && visible(child));
           const title=disclosures.length===1?nameOf(disclosures[0]):'';
           if(title&&title.length<=60)scopeNodes.unshift({node,spec:{by:'disclosure_parent',value:title},label:title});
+        }
+        // A drawer header can sit in a wrapper beside, rather than above, the content branch.
+        // Anchor the common section by a unique semantic title and bounded upward tag path.
+        if(!scopeNodes.some(item=>item.node===node)){
+          const targetBranch=Array.from(node.children).find(child=>child===element||child.contains(element));
+          const anchors=allIn(node,'h1,h2,h3,h4,h5,h6,[role="heading"],[aria-expanded]').filter(item=>{
+            if(!visible(item)||!(heading(item)||disclosure(item)))return false;
+            const branch=Array.from(node.children).find(child=>child===item||child.contains(item));
+            return branch&&branch!==targetBranch;
+          });
+          if(anchors.length===1){
+            const anchor=anchors[0],title=nameOf(anchor),path=[];
+            let parent=anchor.parentElement;
+            while(parent&&path.length<4){
+              const tag=parent.tagName.toLowerCase();
+              if(!/^[a-z][a-z0-9-]{0,49}$/.test(tag)||!clean(tag))break;
+              path.push(tag);if(parent===node)break;parent=parent.parentElement;
+            }
+            if(parent===node&&path.length>=2&&title&&title.length<=60){
+              scopeNodes.unshift({node,spec:{by:'branch_scope',anchor:heading(anchor)?'heading':'disclosure',value:title,path},label:title});
+            }
+          }
         }
       }
       if (scopeNodes.length >= 4) break;

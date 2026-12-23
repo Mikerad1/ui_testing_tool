@@ -65,6 +65,7 @@ export function targetDescription(target: unknown): string {
       return `${role}${name ? ` named “${name}”` : ''}`;
     }
     if (locator.by === 'test_id') return `test ID${safeText(locator.value, 80) ? ` “${safeText(locator.value, 80)}”` : ''}`;
+    if (locator.by === 'branch_scope') return `drawer group “${safeText(locator.value, 60) ?? 'verified group'}”`;
     if (locator.by === 'disclosure_parent') return `section expanded by “${safeText(locator.value, 60) ?? 'verified control'}”`;
     if (locator.by === 'heading_parent') return `section headed “${safeText(locator.value, 60) ?? 'verified heading'}”`;
     if (locator.by === 'css' && isSafeRecordedCss(locator.value)) return `named control ${locator.value}`;
@@ -97,7 +98,7 @@ const reviewedTarget = (target: unknown): boolean => {
   const value = target as Record<string, any>;
   if ('screen' in value || !['role', 'test_id', 'label', 'placeholder', 'text', 'css'].includes(value.by) || value.by === 'css' && (typeof value.value !== 'string' || !isSafeRecordedCss(value.value))) return false;
   if (value.by === 'role' ? !safeText(value.role, 40) || !safeText(value.name, 80) : !safeText(value.value, 80)) return false;
-  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id','heading_parent','disclosure_parent'].includes(scope.by) || !safeText(scope.value, 80))))) return false;
+  if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 4 || value.scope.some((scope: any) => !scope || typeof scope !== 'object' || Array.isArray(scope) || (scope.by === 'role' ? !safeText(scope.role, 40) || !safeText(scope.name, 80) : !['test_id','id','heading_parent','disclosure_parent','branch_scope'].includes(scope.by) || !safeText(scope.value, 80) || (scope.by==='branch_scope' && (!['heading','disclosure'].includes(scope.anchor)||!safeRecordedDirectPath(scope.path)||scope.path.length<2||scope.path.length>4)))))) return false;
   if (value.direct_path !== undefined && (!safeRecordedDirectPath(value.direct_path) || !value.scope?.length || !['text','role'].includes(value.by))) return false;
   if (value.frame !== undefined && (!value.frame || typeof value.frame !== 'object' || !safeText(value.frame.route, 80) || (value.frame.name !== undefined && !safeText(value.frame.name, 80)))) return false;
   return true;

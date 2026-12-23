@@ -445,16 +445,25 @@ export class BrowserController {
     if(!actions.length)delete element.actions;
     return{snapshotId:this.snapshotElementSnapshots.get(umbId)??'unknown',revision:this.revision,element:toSnapshotElement(element,'detailed')};
   }
+ private branchAnchor(root:Page|Frame|Locator,scope:Extract<LocatorScope[number],{by:'branch_scope'}>):Locator{
+   return scope.anchor==='heading'?root.getByRole('heading',{name:scope.value,exact:true}):root.getByRole('button',{name:scope.value,exact:true}).and(root.locator('[aria-expanded]'));
+ }
  private locatorScope(root:Page|Frame|Locator,scope:LocatorScope[number]):Locator{
+   if(scope.by==='branch_scope'){
+     if(!Array.isArray(scope.path)||scope.path.length<2||scope.path.length>4||scope.path.some(tag=>!/^[a-z][a-z0-9-]{0,49}$/.test(tag)))throw Error('Invalid branch scope');
+     let current=this.branchAnchor(root,scope);
+     for(const tag of scope.path) current=current.locator('..').and(root.locator(tag));
+     return current;
+   }
    return scope.by==='role'?root.getByRole(scope.role as any,{name:scope.name,exact:true}):scope.by==='test_id'?root.getByTestId(scope.value):scope.by==='heading_parent'?root.getByRole('heading',{name:scope.value,exact:true}).locator('..'):scope.by==='disclosure_parent'?root.getByRole('button',{name:scope.value,exact:true}).and(root.locator('[aria-expanded]')).locator('..'):root.locator(`#${scope.value}`);
  }
  private async assertStructuralScope(target:Exclude<Target,{by:'ref'}>):Promise<void>{
-   if(!target.direct_path&&!target.scope?.some(scope=>scope.by==='heading_parent'||scope.by==='disclosure_parent'))return;
+   if(!target.direct_path&&!target.scope?.some(scope=>scope.by==='heading_parent'||scope.by==='disclosure_parent'||scope.by==='branch_scope'))return;
    if(!target.scope?.length)throw Error('Structural locator requires a named scope');
    if(target.direct_path&&(!['role','text'].includes(target.by)||!(target.by==='role'?target.name:target.value)||!target.direct_path.length||target.direct_path.length>6||target.direct_path.some(part=>!/^[a-z][a-z0-9-]{0,49}$/.test(part))))throw Error('Invalid structural locator');
    let root:Page|Frame|Locator=this.frameFor(target);
    for(const scope of target.scope){
-     const previous:Page|Frame|Locator=root;root=this.locatorScope(previous,scope);const count=await root.count();
+     const previous:Page|Frame|Locator=root;if(scope.by==='branch_scope'){const anchor=this.branchAnchor(previous,scope),count=await anchor.count();if(count!==1)throw Error(count?'Target scope is ambiguous (anchors: '+count+')':'Target scope is missing (anchors: 0)');if(!await anchor.isVisible())throw Error('Target scope anchor is not visible');}root=this.locatorScope(previous,scope);const count=await root.count();
      if(count!==1)throw Error(count?'Target scope is ambiguous (matches: '+count+')':'Target scope is missing (matches: 0)');
      if('and' in previous&&await previous.and(root).count())throw Error('Target scope no longer identifies a nested section');
      if(!await root.isVisible())throw Error('Target scope is not visible');
