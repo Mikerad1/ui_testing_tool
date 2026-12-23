@@ -23,7 +23,7 @@ async function until<T>(read:()=>Promise<T|undefined>,message:string,timeout=120
 function deferred<T=void>(){let resolve!:(value:T|PromiseLike<T>)=>void;const promise=new Promise<T>(done=>{resolve=done;});return{promise,resolve};}
 function preparationGate(){const started=deferred<void>(),released=deferred<void>();return{started:started.promise,start:()=>started.resolve(),wait:released.promise,release:()=>released.resolve()};}
 
-test('Studio runs a pinned draft only in its dedicated browser, reserves ownership, reviews whole fixed flows, and fails closed on ambiguity or foreign redirects', {timeout:180000}, async()=>{
+test('Studio tests pinned published and draft workflows in its dedicated browser with strict review, reservation and origin guards', {timeout:180000}, async()=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'umb-studio-flow-test-'));
   const tokenEnv=`UMB_STUDIO_FLOW_TEST_${process.pid}_${Date.now()}`,priorToken=process.env[tokenEnv],token=`test-token-${Date.now()}`,operatorCode='synthetic-flow-test';
   let store:Store|undefined,stopServer:(()=>Promise<void>)|undefined,uiBrowser:Awaited<ReturnType<typeof chromium.launch>>|undefined,client:Client|undefined,transport:StreamableHTTPClientTransport|undefined;
@@ -147,6 +147,20 @@ qa:
       - {id: unapproved-fixture, base_url: https://unapproved.example.test/, classification: test, safe_test_data: true}
       - {id: staging-fixture, base_url: https://staging.example.test, classification: staging, safe_test_data: true}
 `);
+  const publishedWorkflow=`schema_version: 1
+kind: workflow
+id: published-fixture
+name: Read the published synthetic page
+steps:
+  - id: verify-breadcrumb
+    label: Verify the synthetic breadcrumb
+    action: assert
+    condition: text
+    target: {by: role, role: navigation, name: Accounting breadcrumb}
+    expected: "Accounting / Journal / New entry"
+    match: exact
+`;
+  await writeFile(path.join(knowledgeRoot,'workflows','published-fixture.yaml'),publishedWorkflow);
   const loaded=await loadConfig(configPath,{loadEnv:false}),config=loaded.config as Config;config.server.port=mcpPort;
   store=new Store(database,config.project.id);const writer=testWriter(store);
   const project={config,store,learningWriter:writer,projectRoot,configPath,knowledgeRoot,createBrowser:()=>{const created=new BrowserController(config,projectRoot);browsers.push(created);return created;}};
@@ -166,9 +180,9 @@ qa:
     await studioPage.getByRole('link',{name:'Recording',exact:true}).click();
     const recorder=studioPage.locator('umb-flow-recording');await recorder.getByRole('button',{name:'Test saved draft',exact:true}).waitFor();
     await recorder.getByRole('button',{name:'Test saved draft',exact:true}).click();
-    const directTestPanel=studioPage.locator('umb-flow-test');await directTestPanel.getByRole('button',{name:'Preview flow'}).waitFor();
+    const directTestPanel=studioPage.locator('umb-flow-test');await directTestPanel.getByRole('button',{name:'Review test plan'}).waitFor();
     assert.equal(await directTestPanel.locator('#test-flow-choice').inputValue(),'accounting-entry');
-    assert.equal(await directTestPanel.getByRole('button',{name:'Preview flow'}).isDisabled(),true,'the Recording shortcut only opens Test flow; a test preview still needs an approved dedicated browser');
+    assert.equal(await directTestPanel.getByRole('button',{name:'Review test plan'}).isDisabled(),true,'the Recording shortcut only opens Test flow; a test preview still needs an approved dedicated browser');
     await studioPage.getByRole('link',{name:'Flows',exact:true}).click();await studioPage.getByRole('heading',{name:'Flows',exact:true}).waitFor();
 
     // An independent MCP browser is deliberately open first; Studio test readiness must ignore it.
@@ -192,13 +206,32 @@ qa:
     await panel.getByRole('button',{name:'Add environment',exact:true}).click();
     await panel.getByLabel('Environment ID',{exact:true}).fill('standalone-fixture');
     await panel.getByLabel('Base URL',{exact:true}).fill(`${origin}/home`);
-    const saveSettings=panel.getByRole('button',{name:'Save environments',exact:true});
+    const saveSettings=panel.getByRole('button',{name:'Save environment',exact:true});
     const invalidSave=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/environments`&&r.request().method()==='POST');
     await saveSettings.click();assert.equal((await invalidSave).status(),400);
     await panel.getByLabel('I confirm this environment uses safe test data.').check();
     const validSave=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/environments`&&r.request().method()==='POST');
     await saveSettings.click();assert.equal((await validSave).status(),200);
     await panel.locator('#test-env-choice option[value="standalone-fixture"]').waitFor({state:'attached'});
+    await panel.getByRole('dialog').waitFor({state:'hidden'});
+    assert.equal(await panel.getByText('Safe test data confirmed',{exact:true}).isVisible(),true);
+    assert.notEqual(await panel.locator('#test-env-choice').inputValue(),'','the selected environment is reflected in the actual native picker');
+    const screenshotDir=process.env.UMB_STUDIO_FLOW_TEST_SCREENSHOT_DIR;
+    await studioPage.setViewportSize({width:1440,height:1000});
+    if(screenshotDir){await mkdir(screenshotDir,{recursive:true});await studioPage.screenshot({path:path.join(screenshotDir,'environments-desktop.png'),fullPage:true});}
+    await studioPage.setViewportSize({width:390,height:844});assert.equal(await studioPage.evaluate(()=>document.documentElement.scrollWidth),390,'environment list fits narrow viewport');
+    if(screenshotDir)await studioPage.screenshot({path:path.join(screenshotDir,'environments-mobile.png'),fullPage:true});
+    await studioPage.setViewportSize({width:1440,height:1000});
+    await panel.getByRole('button',{name:'Edit standalone-fixture',exact:true}).click();
+    if(screenshotDir)await studioPage.screenshot({path:path.join(screenshotDir,'environment-edit-desktop.png'),fullPage:true});
+    const dialog=panel.getByRole('dialog');
+    await studioPage.setViewportSize({width:390,height:844});assert.equal(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth),true,'environment editor inputs fit its narrow dialog');
+    if(screenshotDir)await studioPage.screenshot({path:path.join(screenshotDir,'environment-edit-mobile.png'),fullPage:true});
+    await studioPage.setViewportSize({width:1440,height:1000});
+    await panel.getByLabel('Base URL',{exact:true}).fill(`${origin}/home?fixture=2`);
+    assert.equal(await panel.getByLabel('I confirm this environment uses safe test data.').isChecked(),false,'an edited target requires fresh confirmation');
+    await panel.getByRole('button',{name:'Cancel',exact:true}).click();
+    await panel.getByRole('button',{name:'Edit standalone-fixture',exact:true}).waitFor();
     const configured=await(await fetch(`${api}/flow-test/environments?project_id=${config.project.id}`,{headers:{cookie}})).json() as any;
     assert.equal(configured.configured_environments[0].id,'standalone-fixture');
     assert.equal((await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any).draft_revision,draft.draft_revision,'environment configuration never changes the saved draft');
@@ -208,9 +241,9 @@ qa:
     assert.equal((await fetch(`${api}/flow-test/environments`,{method:'POST',headers:{...headers,origin:'http://evil.invalid'},body:JSON.stringify(settings)})).status,403);
     const standalonePreview=await fetch(`${api}/flow-test/preview`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,workflow_id:'accounting-entry',source_revision:draft.source_revision,draft_revision:draft.draft_revision,environment_id:'standalone-fixture'})});assert.equal(standalonePreview.status,200);const removedPreview=await standalonePreview.json() as any;
     // Delete the last environment through Studio, then prove the old preview cannot run.
-    await panel.getByRole('button',{name:'Remove',exact:true}).click();
+    studioPage.once('dialog',dialog=>void dialog.accept());
     const removedSave=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/environments`&&r.request().method()==='POST');
-    await saveSettings.click();assert.equal((await removedSave).status(),200);
+    await panel.getByRole('button',{name:'Delete standalone-fixture',exact:true}).click();assert.equal((await removedSave).status(),200);
     await panel.locator('#test-env-choice option[value="standalone-fixture"]').waitFor({state:'detached'});
     assert.equal((await fetch(`${api}/flow-test/run`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,preview_id:removedPreview.preview_id,confirmed:true,confirm_mutations:true,inputs:{amount:'FIXTURE'}})})).status,409);
     assert.equal(entries,0);assert.equal(sentinels,0);
@@ -224,7 +257,7 @@ qa:
     await dedicatedBrowser.page.getByRole('button',{name:'Reorder sections'}).click();
     const order=await dedicatedBrowser.page.locator('main > section').evaluateAll(els=>els.map(element=>element.getAttribute('aria-label')));assert.deepEqual(order.slice(0,2),['Operations','Accounting'],'the synthetic fixture sections were reordered before the run');
 
-    const flowChoice=panel.locator('#test-flow-choice');assert.equal(await flowChoice.inputValue(),'accounting-entry',`the Flows toolbar button opens testing for the current flow; options=${await flowChoice.evaluate(element=>element.outerHTML)}; title=${await studioPage.locator('.flow-title').innerText()}`);await panel.locator('#test-env-choice').selectOption('local-fixture');const previewButton=panel.getByRole('button',{name:'Preview flow'});assert.equal(await previewButton.isEnabled(),true,await panel.innerText());const previewResponsePromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/preview`&&response.request().method()==='POST');
+    const flowChoice=panel.locator('#test-flow-choice');assert.equal(await flowChoice.inputValue(),'accounting-entry',`the Flows toolbar button opens testing for the current flow; options=${await flowChoice.evaluate(element=>element.outerHTML)}; title=${await studioPage.locator('.flow-title').innerText()}`);await panel.locator('#test-env-choice').selectOption('local-fixture');const previewButton=panel.getByRole('button',{name:'Review test plan'});assert.equal(await previewButton.isEnabled(),true,await panel.innerText());const previewResponsePromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/preview`&&response.request().method()==='POST');
     await previewButton.click();const previewResponse=await previewResponsePromise,preview=await previewResponse.json() as any;assert.equal(previewResponse.status(),200);assert.equal(preview.project_id,config.project.id);assert.equal(preview.workflow_id,'accounting-entry');assert.equal(preview.draft_revision,draft.draft_revision);assert.equal(preview.environment.origin,origin);assert.equal(preview.run_performs_actions,true);assert.equal(preview.steps.length,4);assert.equal(preview.inputs[0].name,'amount');assert.equal(JSON.stringify(preview).includes('ACCOUNTING_FIXTURE_VALUE_42'),false);
     await panel.getByText(draft.draft_revision,{exact:true}).waitFor();assert.equal(preview.whole_run_available,true,'the exact linear fixture is eligible for one reviewed whole-flow confirmation');await panel.getByRole('button',{name:'Run whole flow'}).waitFor();
     const missingMutationConfirmation=await fetch(`${api}/flow-test/run`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,preview_id:preview.preview_id,confirmed:true,inputs:{amount:'ACCOUNTING_FIXTURE_VALUE_42'}})});assert.equal(missingMutationConfirmation.status,409,'mutation-capable runs require explicit confirmation before any action');
@@ -262,11 +295,11 @@ qa:
     await dedicatedBrowser.page.goto(`${foreignOrigin}/`);
     const wrongOrigin=await fetch(`${api}/flow-test/preview`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,workflow_id:'accounting-entry',source_revision:draft.source_revision,draft_revision:draft.draft_revision,environment_id:'local-fixture'})});assert.equal(wrongOrigin.status,409,'preview refuses an unapproved current browser origin');
     await dedicatedBrowser.page.goto(`${origin}/home`);
-    await panel.locator('#test-flow-choice').selectOption('unsafe-navigation');const navPreviewPromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/preview`&&response.request().method()==='POST');await panel.getByRole('button',{name:'Preview flow',exact:true}).click();const navPreviewResponse=await navPreviewPromise,navPreview=await navPreviewResponse.json() as any;assert.equal(navPreviewResponse.status(),200);assert.equal(navPreview.whole_run_available,true);assert.equal(navPreview.steps[0].stepId,'external-redirect');await panel.getByRole('button',{name:'Run whole flow'}).waitFor();
+    await panel.locator('#test-flow-choice').selectOption('unsafe-navigation');const navPreviewPromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/preview`&&response.request().method()==='POST');await panel.getByRole('button',{name:'Review test plan',exact:true}).click();const navPreviewResponse=await navPreviewPromise,navPreview=await navPreviewResponse.json() as any;assert.equal(navPreviewResponse.status(),200);assert.equal(navPreview.whole_run_available,true);assert.equal(navPreview.steps[0].stepId,'external-redirect');await panel.getByRole('button',{name:'Run whole flow'}).waitFor();
     await panel.getByLabel(/I reviewed this plan/).check();const foreignBaseline=foreignHits;
     const navRunResponsePromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/run`&&response.request().method()==='POST');await panel.getByRole('button',{name:'Run whole flow',exact:true}).click();const navRunResponse=await navRunResponsePromise;assert.equal(navRunResponse.status(),202);const navRun=await navRunResponse.json() as any;
     const navTerminal=await until(async()=>{const response=await fetch(`${api}/flow-test/status?project_id=${config.project.id}&run_id=${navRun.run_id}`,{headers:{cookie}});const value=await response.json() as any;return value.status==='running'?undefined:value;},`The navigation run did not finish (foreign requests=${foreignHits-foreignBaseline}, sentinel actions=${sentinels-1}).`,5000);assert.equal(navTerminal.status,'failed',JSON.stringify({status:navTerminal.status,code:navTerminal.error_code,failedStep:navTerminal.failed_step_id,foreignRequests:foreignHits-foreignBaseline,sentinels:sentinels-1,attempts:navTerminal.step_attempts}));assert.equal(navTerminal.failed_step_id,'external-redirect');assert.equal(navTerminal.error_code,'navigation_denied');assert.equal(navTerminal.step_attempts.some((attempt:any)=>attempt.stepId==='sentinel-after-navigation'),false);assert.equal(foreignHits,foreignBaseline,'the rejected redirect sent no request to the foreign synthetic origin');assert.equal(sentinels,1,'the step after the rejected navigation did not run');assert.equal(new URL(dedicatedBrowser.page.url()).origin,origin);
-    await panel.locator('#test-flow-choice').selectOption('accounting-entry');await panel.getByRole('button',{name:'Preview flow'}).waitFor();const cancelPreviewPromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/preview`&&response.request().method()==='POST');await panel.getByRole('button',{name:'Preview flow'}).click();const cancelPreviewResponse=await cancelPreviewPromise;assert.equal(cancelPreviewResponse.status(),200);await panel.locator('#flow-input-amount').waitFor();
+    await panel.locator('#test-flow-choice').selectOption('accounting-entry');await panel.getByRole('button',{name:'Review test plan'}).waitFor();const cancelPreviewPromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/preview`&&response.request().method()==='POST');await panel.getByRole('button',{name:'Review test plan'}).click();const cancelPreviewResponse=await cancelPreviewPromise;assert.equal(cancelPreviewResponse.status(),200);await panel.locator('#flow-input-amount').waitFor();
     await panel.getByLabel(/Pause before each action/).check();await panel.locator('#flow-input-amount').fill('ACCOUNTING_FIXTURE_VALUE_42');await panel.getByLabel(/I reviewed this plan/).check();
     const stopResponsePromise=studioPage.waitForResponse(response=>response.url()===`${api}/flow-test/run`&&response.request().method()==='POST');await panel.getByRole('button',{name:'Run with step confirmations',exact:true}).click();const stopResponse=await stopResponsePromise,stopRun=await stopResponse.json() as any;
     await until(async()=>{const response=await fetch(`${api}/flow-test/status?project_id=${config.project.id}&run_id=${stopRun.run_id}`,{headers:{cookie}});const value=await response.json() as any;return value.pending_confirmation?.step_id==='fill-amount'?value.pending_confirmation:undefined;},'The cancellable test did not pause before its first action');
@@ -282,6 +315,29 @@ qa:
     const closeGateRun=fetch(`${api}/flow-test/run`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,preview_id:beforeClose.preview_id,confirmed:true,mode:'whole',confirm_mutations:true,inputs:{amount:'ACCOUNTING_FIXTURE_VALUE_42'}})});await closeGate.started;
     const browserClose=await fetch(`${api}/flow-recording/browser-session/close`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id})});assert.equal(browserClose.status,200);
     closeGate.release();const closedBrowserRun=await closeGateRun;assert.equal(closedBrowserRun.status,409);assert.equal((await closedBrowserRun.json() as any).error,'test_context_changed');assert.equal(entries,1);assert.equal(sentinels,1,'closing the dedicated browser during preparation did not start a test action');
+    // Discard only the synthetic draft and test the published flow through the real Studio entry point.
+    const discard=await fetch(`${api}/draft/discard`,{method:'POST',headers,body:'{}'});assert.equal(discard.status,200,await discard.text());
+    const published=await(await fetch(`${api}/draft`,{headers:{cookie}})).json() as any;assert.equal(published.draft_revision,null);assert.equal(published.validation.valid,true);
+    await studioPage.reload();await studioPage.getByRole('link',{name:'Test flow',exact:true}).waitFor();
+    await studioPage.getByRole('button',{name:'Open project browser',exact:true}).click();await studioPage.getByText(/Project browser is open/).waitFor();
+    await studioPage.getByRole('link',{name:'Test flow',exact:true}).click();
+    await panel.getByRole('button',{name:'Review test plan',exact:true}).waitFor();
+    await until(async()=>{const response=await fetch(`${api}/flow-test/environments?project_id=${config.project.id}`,{headers:{cookie}}),value=await response.json() as any;return value.environments?.find((env:any)=>env.id==='local-fixture'&&env.browser_ready)?value:undefined;},'Published test browser did not become ready');
+    await panel.locator('#test-flow-choice').selectOption('published-fixture');await panel.locator('#test-env-choice').selectOption('local-fixture');
+    await until(async()=>await panel.getByRole('button',{name:'Review test plan',exact:true}).isEnabled()?true:undefined,`Published workflow without a draft must be testable: ${await panel.innerText()}`);
+    const publishedPreviewResponse=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/preview`&&r.request().method()==='POST');
+    await panel.getByRole('button',{name:'Review test plan',exact:true}).click();const publishedPreview=await publishedPreviewResponse;assert.equal(publishedPreview.status(),200);const publishedPlan=await publishedPreview.json() as any;
+    assert.equal(publishedPlan.source_kind,'published');assert.equal(publishedPlan.draft_revision,null);assert.equal(publishedPlan.source_revision,published.source_revision);assert.equal(publishedPlan.has_mutations,false);
+    const publishedRunResponse=studioPage.waitForResponse(r=>r.url()===`${api}/flow-test/run`&&r.request().method()==='POST');
+    await panel.getByRole('button',{name:publishedPlan.whole_run_available?'Run whole flow':'Run test',exact:true}).click();const pubRun=await publishedRunResponse;assert.equal(pubRun.status(),202);const pubRunInfo=await pubRun.json() as any;
+    const pubStatus=await until(async()=>{const response=await fetch(`${api}/flow-test/status?project_id=${config.project.id}&run_id=${pubRunInfo.run_id}`,{headers:{cookie}});const value=await response.json() as any;return value.status==='running'?undefined:value;},'Published workflow did not finish');
+    assert.equal(pubStatus.status,'passed',JSON.stringify(pubStatus));assert.equal(pubStatus.source_kind,'published');assert.equal(pubStatus.source_revision,published.source_revision);assert.equal(entries,1);assert.equal(sentinels,1);
+    assert.equal(await readFile(path.join(knowledgeRoot,'workflows','published-fixture.yaml'),'utf8'),publishedWorkflow);
+    // A new draft after reviewing a published plan must invalidate it before any action.
+    const stalePubResponse=await fetch(`${api}/flow-test/preview`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,workflow_id:'published-fixture',source_revision:published.source_revision,draft_revision:null,environment_id:'local-fixture'})});assert.equal(stalePubResponse.status,200);const stalePub=await stalePubResponse.json() as any;
+    const newDraftResponse=await fetch(`${api}/draft`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,base_revision:published.source_revision,draft_revision:null,changes:[{path:'knowledge/workflows/published-fixture.yaml',content:publishedWorkflow.replace('Read the published synthetic page','Changed draft name')}]})});assert.equal(newDraftResponse.status,200,await newDraftResponse.text());
+    const blockedPublishedRun=await fetch(`${api}/flow-test/run`,{method:'POST',headers,body:JSON.stringify({project_id:config.project.id,preview_id:stalePub.preview_id,confirmed:true})});assert.equal(blockedPublishedRun.status,409);
+    assert.equal(entries,1);assert.equal(sentinels,1);
     const screenshots=process.env.UMB_STUDIO_FLOW_TEST_SCREENSHOT_DIR;if(screenshots){await mkdir(screenshots,{recursive:true});await studioPage.setViewportSize({width:1440,height:1000});await studioPage.screenshot({path:path.join(screenshots,'test-flow-desktop.png'),fullPage:true});await studioPage.setViewportSize({width:390,height:844});assert.equal(await studioPage.evaluate(()=>document.documentElement.scrollWidth),390);await studioPage.screenshot({path:path.join(screenshots,'test-flow-mobile.png'),fullPage:true});}
   }finally{
     if(client)await client.close().catch(()=>{});if(transport)await transport.close().catch(()=>{});await uiBrowser?.close().catch(()=>{});await stopServer?.().catch(()=>{});store?.close();for(const browser of browsers)await browser.close().catch(()=>{});await close(app);await close(foreign);if(priorToken===undefined)delete process.env[tokenEnv];else process.env[tokenEnv]=priorToken;await rm(root,{recursive:true,force:true});

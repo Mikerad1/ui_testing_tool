@@ -29,7 +29,7 @@ type CanvasNode = { id: string; action: string; label?: string; kind: string; ti
 const pages = [
   { id: 'flows', label: 'Flows', description: 'Design, validate and publish workflows' },
   { id: 'recording', label: 'Recording', description: 'Turn a browser demonstration into an editable draft' },
-  { id: 'test-flow', label: 'Test flow', description: 'Preview and run a saved draft in the dedicated test browser' },
+  { id: 'test-flow', label: 'Test flow', description: 'Review and test published flows or saved drafts in the dedicated browser' },
   { id: 'sharing', label: 'Import / export', description: 'Share reviewed flow bundles with teammates' },
   { id: 'discovery', label: 'Screen discovery', description: 'Observe screens, controls and available choices' },
   { id: 'learnings', label: 'Learnings', description: 'Browse and correct notes saved by agents' },
@@ -404,7 +404,7 @@ const pageGroups = [
       </section>
       @defer (when page() === 'test-flow') {
         <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'test-flow'" aria-labelledby="studio-page-title">
-          <umb-flow-test [projectId]="projectId" [active]="page() === 'test-flow'" [workflowId]="flowTestWorkflowId() || (doc()?.id ?? '')" [flows]="flows()" [sourceRevision]="snapshot()?.source_revision ?? ''" [draftRevision]="snapshot()?.draft_revision ?? null" [stale]="snapshot()?.stale ?? false" [dirty]="dirty()" [validationValid]="!!validation()?.valid"></umb-flow-test>
+          <umb-flow-test #testFlowPanel [projectId]="projectId" [active]="page() === 'test-flow'" [workflowId]="flowTestWorkflowId() || (doc()?.id ?? '')" [flows]="flows()" [sourceRevision]="snapshot()?.source_revision ?? ''" [draftRevision]="snapshot()?.draft_revision ?? null" [stale]="snapshot()?.stale ?? false" [dirty]="dirty()" [validationValid]="!!validation()?.valid"></umb-flow-test>
         </section>
       }
       @defer (when page() === 'sharing') {
@@ -525,6 +525,7 @@ export class WorkflowStudioComponent implements OnChanges {
   readonly browserNotice = signal('');
   private readonly discoverPanel = viewChild(ScreenDiscoveryComponent);
   private readonly recordPanel = viewChild(FlowRecordingComponent);
+  private readonly testFlowPanel = viewChild<FlowTestComponent>('testFlowPanel');
   readonly error = signal('');
   readonly notice = signal('');
   readonly inputNameDraft = signal('');
@@ -591,7 +592,7 @@ export class WorkflowStudioComponent implements OnChanges {
       if (!response.ok || result.project_id !== projectId || !result.open) throw new Error(result.message ?? 'Could not open the project browser.');
       if (this.projectId !== projectId) return;
       this.browserNotice.set('Project browser is open for your Studio work. Agent MCP sessions stay separate.');
-      await Promise.all([this.discoverPanel()?.refresh(false,true),this.recordPanel()?.refresh(false,true)]);
+      await Promise.all([this.discoverPanel()?.refresh(false,true),this.recordPanel()?.refresh(false,true),this.testFlowPanel()?.loadEnvironments()]);
     } catch (error) {
       if (this.projectId === projectId) this.browserError.set(error instanceof Error ? error.message : 'Could not open the project browser.');
     } finally { this.browserOpening.set(false); }
