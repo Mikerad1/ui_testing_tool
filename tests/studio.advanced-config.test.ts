@@ -85,6 +85,11 @@ const fullQa = {
 const fullProject = {
   version: 1,
   project: { id: 'demo', name: 'Demo', base_url: 'https://app.example.test' },
+  repositories: {
+    development: { path: '/workspace/app', remote_name: 'origin', remote_url: 'https://github.com/example/app.git', base_branch: 'trunk' },
+    test_qa: { path: '/workspace/qa-test', remote_name: 'origin', remote_url: 'https://github.com/example/qa-test.git' },
+    security_qa: { path: '/workspace/qa-security', remote_name: 'origin', remote_url: 'https://github.com/example/qa-security.git' },
+  },
   server: { host: '127.0.0.1', port: 7317, auth: { mode: 'token', token_env: 'UMB_TOKEN' } },
   browser: { engine: 'chromium', headless: true, ignore_https_errors: false, viewport: { width: 1440, height: 900 }, allowed_origins: ['https://app.example.test'], diagnostics: { console_errors: true, page_errors: true, failed_requests: true, http_errors: true, capacity: 100 }, snapshot: { redact_selectors: ['input.secret'] } },
   application_auth: { mode: 'workflow', workflow_id: 'sign-in' },

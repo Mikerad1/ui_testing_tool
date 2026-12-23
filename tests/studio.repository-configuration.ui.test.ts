@@ -126,8 +126,13 @@ test('repository setup, replacement, clearing and validation errors work in Stud
     await repositories.locator('.repository-role').first().getByRole('button', { name: 'Clear' }).click();
     await runtime.getByRole('button', { name: 'Review diff & impact' }).click();
     await runtime.getByRole('region', { name: 'Configuration diff and apply impact' }).waitFor({ state: 'visible' });
+    const clearApplyResponse = page.waitForResponse(response => response.url().endsWith('/studio/api/runtime-config/apply') && response.request().method() === 'POST');
     await runtime.getByRole('button', { name: 'Apply reviewed changes' }).click();
-    await runtime.getByText('Reviewed settings were saved.', { exact: false }).waitFor();
+    const clearResponse = await clearApplyResponse;
+    assert.equal(clearResponse.ok(), true, `Runtime Config should clear the last repository: ${await clearResponse.text()}`);
+    const clearBody = clearResponse.request().postDataJSON() as { changes?: Record<string, unknown>; clear_paths?: string[] };
+    assert.deepEqual(clearBody.changes, {}, 'clearing the last repository sends no replacement map');
+    assert.deepEqual(clearBody.clear_paths, ['repositories'], 'clearing the last repository sends the repository clear path');
     assert.equal((await loadConfig(projects[1]!.configPath!, { loadEnv: false })).config.repositories, undefined, 'clearing the last repository removes the optional map');
     await page.close();
   } finally { await browser?.close(); await stop?.(); await rm(root, { recursive: true, force: true }); }

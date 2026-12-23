@@ -15,6 +15,9 @@ export const QA_FORM_COVERAGE = [
 
 export const PROJECT_CONFIG_FORM_COVERAGE = [
   'project.name', 'project.base_url',
+  'repositories.development.path', 'repositories.development.remote_name', 'repositories.development.remote_url', 'repositories.development.base_branch',
+  'repositories.test_qa.path', 'repositories.test_qa.remote_name', 'repositories.test_qa.remote_url',
+  'repositories.security_qa.path', 'repositories.security_qa.remote_name', 'repositories.security_qa.remote_url',
   'server.host', 'server.port', 'server.auth.mode', 'server.auth.token_env',
   'browser.engine', 'browser.headless', 'browser.ignore_https_errors', 'browser.viewport.width', 'browser.viewport.height',
   'browser.allowed_origins[]', 'browser.diagnostics.console_errors', 'browser.diagnostics.page_errors',
