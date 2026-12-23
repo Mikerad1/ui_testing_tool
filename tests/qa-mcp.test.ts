@@ -296,7 +296,7 @@ test('QA-18 tools work over stdio with the same schemas and no token or stdout d
     await client.connect(transport);
     const tools=await client.listTools();assert.deepEqual(tools.tools.filter(tool=>qaToolNames.includes(tool.name)).map(tool=>tool.name).sort(),[...qaToolNames].sort());
     const projects=data(await client.callTool({name:'project_list',arguments:{}}) as any);
-    assert.deepEqual(projects,[{project_id:'qa-stdio-project',name:'qa-stdio-project',qa_source_requirements:[]}],'single-project mode exposes source requirements too');
+    assert.deepEqual(projects,[{project_id:'qa-stdio-project',name:'qa-stdio-project',repositories:{development_configured:false,test_qa_configured:false,security_qa_configured:false},qa_source_requirements:[]}],'single-project mode exposes repository readiness and source requirements');
     const started=data(await client.callTool({name:'qa_start',arguments:{issue_key:'QA-18',request_id:'stdio-request'}}) as any);
     assert.equal(started.created,true);assert.equal(started.project.project_id,'qa-stdio-project');
     const status=data(await client.callTool({name:'qa_status',arguments:{run_id:started.run_id}}) as any);assert.equal(status.lifecycle.status,'generating');

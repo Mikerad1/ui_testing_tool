@@ -1,0 +1,32 @@
+:host { display: block; min-width: 0; }
+.repository-panel { display: grid; gap: 12px; min-width: 0; color: var(--studio-ink); font-size: 13px; }
+.repository-panel * { box-sizing: border-box; }
+.repository-head, .repository-role-head, .repository-footer, .repository-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.repository-head h2 { margin: 0; font-size: 22px; letter-spacing: -.025em; }
+.repository-head p, .repository-role-head p, .repository-footer p { margin: 4px 0 0; color: var(--studio-muted); font-size: 12px; line-height: 1.5; }
+.repository-role { min-width: 0; padding: 12px; border: 1px solid var(--studio-line); border-radius: var(--studio-radius); background: var(--studio-surface); }
+.repository-role-head { align-items: flex-start; }
+.repository-role-head h3 { margin: 0; font-size: 14px; }
+.repository-required, .repository-optional { display: inline-block; margin-inline-start: 6px; color: var(--studio-muted); font-size: 10px; font-weight: 600; }
+.repository-required { color: var(--studio-warning); }
+.repository-fields { display: grid; gap: 10px; margin-top: 10px; }
+.repository-fields > label, .repository-remote-row > label { display: grid; gap: 5px; min-width: 0; font-size: 12px; font-weight: 650; }
+.repository-fields small { color: var(--studio-muted); font-size: 11px; font-weight: 400; line-height: 1.45; overflow-wrap: anywhere; }
+.repository-remote-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.repository-panel :is(input, select) { width: 100%; min-width: 0; min-height: 36px; padding: 6px 8px; border: 1px solid var(--studio-control-line); border-radius: 5px; background: var(--studio-canvas); color: var(--studio-ink); font: inherit; font-weight: 400; }
+.repository-panel :is(input, select, button):focus-visible { outline: 2px solid var(--studio-course); outline-offset: 2px; }
+.repository-panel :is(input, select):disabled { color: var(--studio-muted); background: var(--studio-subtle); }
+.repository-panel button { min-height: 36px; max-width: 100%; padding: 6px 9px; border: 1px solid var(--studio-line); border-radius: 6px; background: var(--studio-surface); color: var(--studio-course); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.repository-panel button:hover:not(:disabled) { background: var(--studio-subtle); }
+.repository-panel button:disabled { color: var(--studio-muted); background: var(--studio-subtle); cursor: not-allowed; }
+.repository-panel .remove-repository { color: var(--studio-danger); }
+.repository-actions { justify-content: flex-start; }
+.repository-ready { color: var(--studio-positive); font-size: 11px; }
+.repository-alert, .repository-notice { margin: 0; padding: 8px 10px; border-radius: 6px; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.repository-alert { color: var(--studio-danger); background: var(--studio-danger-pale); }
+.repository-notice { color: var(--studio-positive); background: var(--studio-positive-pale); }
+.repository-footer { align-items: flex-end; padding-top: 10px; border-top: 1px solid var(--studio-line); }
+.repository-footer p { max-width: 54ch; }
+.repository-panel .repository-save { background: var(--studio-course); border-color: var(--studio-course); color: #fff; }
+.repository-panel .repository-save:hover:not(:disabled) { background: var(--studio-course-hover); }
+@media (max-width: 620px) { .repository-remote-row { grid-template-columns: minmax(0, 1fr); } }

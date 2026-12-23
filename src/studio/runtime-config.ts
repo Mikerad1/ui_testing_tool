@@ -18,6 +18,7 @@ const descriptions: Array<{ path: string; apply_point: RuntimeApplyPoint; action
   { path: 'project.id', apply_point: 'process_restart', action: 'Project identity is fixed for this process.' },
   { path: 'project.name', apply_point: 'live', action: 'Applies to Studio and new project listings.', editable: true },
   { path: 'project.base_url', apply_point: 'process_restart', action: 'Restart UMB; existing browser contexts keep their original navigation base.', editable: true },
+  { path: 'repositories', apply_point: 'next_run', action: 'New sessions use this project repository mapping; sessions already started keep their captured repository snapshot.', editable: true },
   { path: 'server.host', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener to this address.', editable: true },
   { path: 'server.port', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener on this port.', editable: true },
   { path: 'server.auth.mode', apply_point: 'listener_restart', action: 'Restart UMB to change listener authentication.', editable: true },
@@ -120,6 +121,8 @@ export function compatibleRuntimeConfig(effective: Config, configured: Config): 
   // restart/context-bound settings out of the live object, so active contexts cannot be rebound.
   const next = structuredClone(effective) as Config;
   next.project.name = configured.project.name;
+  if (configured.repositories === undefined) delete next.repositories;
+  else next.repositories = structuredClone(configured.repositories);
   next.browser.diagnostics = structuredClone(configured.browser.diagnostics);
   next.memory.persistent_learning_writes = configured.memory.persistent_learning_writes;
   next.memory.trust_yaml_seeds = configured.memory.trust_yaml_seeds;
@@ -141,7 +144,7 @@ export function replaceRuntimeConfig(effective: Config, next: Config): void {
   Object.assign(effective, structuredClone(next));
 }
 
-const clearablePaths = new Set(['application_auth', 'application_auth.workflow_id', 'artifacts', 'security', 'memory.environment', 'memory.python_executable', 'memory.patterns_file']);
+const clearablePaths = new Set(['application_auth', 'application_auth.workflow_id', 'artifacts', 'security', 'repositories', 'memory.environment', 'memory.python_executable', 'memory.patterns_file']);
 
 export function applyRuntimeEdits(config: Config, edits: unknown, clearPaths: unknown = []): Config {
   if (!edits || typeof edits !== 'object' || Array.isArray(edits)) throw new Error('Configuration edits must be an object.');
@@ -156,6 +159,7 @@ export function applyRuntimeEdits(config: Config, edits: unknown, clearPaths: un
     if (path === 'application_auth') delete next.application_auth;
     else if (path === 'artifacts') delete next.artifacts;
     else if (path === 'security') delete next.security;
+    else if (path === 'repositories') delete next.repositories;
     else if (path.startsWith('memory.')) delete (next.memory as unknown as Record<string, unknown>)[path.slice('memory.'.length)];
   }
   // Parent objects are optional in YAML. Create them only for explicitly allowlisted form

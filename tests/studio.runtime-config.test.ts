@@ -133,6 +133,27 @@ test('grouped form patches edit typed leaves, round-trip defaults, and clear opt
   assert.equal(weakensRuntimeSecurity(activePolicy, compatibleRuntimeConfig(activePolicy, configuredWithoutPolicy)), true, 'a previously saved but unapplied policy removal is still detected against the active runtime');
 });
 
+test('repository settings can be staged and the complete optional map can be cleared', () => {
+  const configured = parseRuntimeConfig(`${configText}repositories:
+  development:
+    path: /workspace/app
+    remote_name: origin
+    remote_url: https://github.com/example/app.git
+    base_branch: trunk
+  test_qa:
+    path: /workspace/qa
+    remote_name: origin
+    remote_url: https://github.com/example/qa.git
+`);
+  const cleared = applyRuntimeEdits(configured, {}, ['repositories']);
+  assert.equal(cleared.repositories, undefined, 'clearing the final repository removes the optional config section');
+  const revisedRepositories = structuredClone(configured.repositories)!;
+  revisedRepositories.development!.base_branch = 'release';
+  const updated = applyRuntimeEdits(configured, { repositories: revisedRepositories });
+  assert.equal(updated.repositories?.development?.base_branch, 'release');
+  assert.equal(updated.repositories?.test_qa?.remote_url, 'https://github.com/example/qa.git', 'editing Development preserves the independent QA entry');
+});
+
 test('config-only apply is atomic, live settings take effect without restart, and invalid edits preserve last good state', async () => {
   const f = await fixture();
   try {

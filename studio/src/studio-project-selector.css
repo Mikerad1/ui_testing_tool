@@ -50,3 +50,12 @@
 }
 
 .selector-scope { margin-bottom: 14px; }
+.selector-repositories { display: grid; gap: 8px; margin: 2px 0 14px; padding: 12px; border: 1px solid var(--studio-line); border-radius: var(--studio-radius); background: var(--studio-canvas); }
+.selector-repositories h3 { margin: 0; font-size: 14px; }
+.selector-repositories p { margin: 3px 0 0; color: var(--studio-muted); font-size: 11px; line-height: 1.45; }
+.selector-repositories dl { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 7px; margin: 0; }
+.selector-repositories dl div { min-width: 0; padding: 7px; border: 1px solid var(--studio-line); border-radius: 5px; background: var(--studio-surface); }
+.selector-repositories dt { font-size: 11px; font-weight: 700; }
+.selector-repositories dd { margin: 3px 0 0; color: var(--studio-muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.selector-repositories umb-repository-configuration { margin-top: 4px; }
+@media(max-width: 620px) { .selector-repositories dl { grid-template-columns: minmax(0,1fr); } }
