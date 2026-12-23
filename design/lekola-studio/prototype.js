@@ -1,10 +1,10 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const views = ["sessions", "history", "knowledge", "settings", "project", "projects", "signin", "workflow", "specialists", "launcher"];
+  const views = ["sessions", "history", "knowledge", "settings", "project", "projects", "signin", "workflow", "agents", "launcher"];
   const titles = {
     sessions: "Sessions", history: "History", knowledge: "Knowledge", settings: "Settings",
-    project: "Project setup", projects: "Project selection", signin: "Sign in", workflow: "Workflows", specialists: "Specialists and hooks", launcher: "Workspace launcher"
+    project: "Project setup", projects: "Project selection", signin: "Sign in", workflow: "Workflows", agents: "Custom agents and hooks", launcher: "Workspace launcher"
   };
   const toast = $("#toast");
   let toastTimer;
@@ -32,7 +32,7 @@
     }
     $("#page-crumb").textContent = titles[view];
     $$(".main-nav [data-view]").forEach((button) => {
-      const selected = button.dataset.view === view || (view === "workflow" && button.dataset.view === "sessions") || (view === "specialists" && button.dataset.view === "sessions");
+      const selected = button.dataset.view === view || (view === "workflow" && button.dataset.view === "sessions") || (view === "agents" && button.dataset.view === "settings");
       if (selected) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
     });
     if (history) window.history.pushState({ view }, "", `#${view}`);
@@ -482,6 +482,80 @@
     }
   });
 
+  const agentEditor = $("#agent-editor");
+  const hookEditor = $("#hook-editor");
+  const runPreview = $("#agent-run-preview");
+  function showEditor(editor, focusSelector) {
+    editor.hidden = false;
+    editor.querySelector(focusSelector)?.focus();
+    editor.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  $$("[data-agent-editor-open]").forEach((button) => button.addEventListener("click", () => showEditor(agentEditor, '[name="agent-name"]')));
+  $$("[data-agent-editor-close]").forEach((button) => button.addEventListener("click", () => { agentEditor.hidden = true; announce("Unsaved agent definition closed. Nothing was added to the registry."); }));
+  $("[data-hook-editor-open]").addEventListener("click", () => showEditor(hookEditor, 'input'));
+  const hookWorkflow = $("[data-hook-workflow]");
+  const hookEvent = $("[data-hook-event]");
+  const hookEvents = {
+    "Development": ["Context intake", "Plan proposed", "Before implementation", "After implementation", "Before handoff", "On failure", "Manual run"],
+    "Test QA": ["Context intake", "Plan proposed", "Before test execution", "After QA", "Before handoff", "On failure", "Manual run"],
+    "Security QA": ["Context intake", "Plan proposed", "Before authorized testing", "After testing", "Before handoff", "On failure", "Manual run"]
+  };
+  hookWorkflow.addEventListener("change", () => {
+    hookEvent.replaceChildren(new Option("Choose supported event", "", true, true));
+    for (const eventName of hookEvents[hookWorkflow.value] || []) hookEvent.add(new Option(eventName, eventName));
+    hookEvent.disabled = !hookEvents[hookWorkflow.value];
+  });
+  $$("[data-hook-editor-close]").forEach((button) => button.addEventListener("click", () => { hookEditor.hidden = true; announce("Unsaved hook draft closed. No workflow behavior changed."); }));
+  $("[data-run-preview-open]").addEventListener("click", () => {
+    runPreview.hidden = !runPreview.hidden;
+    if (!runPreview.hidden) runPreview.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  $("[data-agent-import]").addEventListener("change", (event) => {
+    if (event.target.files?.length) announce("Import preview requires validation before a user definition can be added.");
+  });
+
+  const resultStates = {
+    pass: { state: "Pass · configured gate satisfied", tone: "ready", uncertainty: "Uncertainty · low", title: "Configured checks satisfied", copy: "The user-defined output contract is satisfied for this selected scope. Evidence is linked and the configured gate can advance.", evidence: "Evidence: source-fragment-01 · revision 3 · lines 2–7", next: "The primary workflow may continue under its saved gate policy." },
+    finding: { state: "Findings · gate pending", tone: "waiting", uncertainty: "Uncertainty · medium", title: "Sample output", copy: "One finding is linked to the selected input. The primary workflow remains paused until the configured reviewer resolves the gate.", evidence: "Evidence: source-fragment-02 · revision 3 · lines 8–11", next: "Suggested next step: request a second source fragment and review the result." },
+    change: { state: "Request information or changes · held", tone: "waiting", uncertainty: "Uncertainty · medium", title: "The parent needs an update", copy: "The configured output contract requests more context or a change before the workflow can continue.", evidence: "Evidence: input-fragment-01 · revision 3 · lines 2–7", next: "A bounded request is handed to the parent for user review." },
+    insufficient: { state: "Insufficient evidence · held", tone: "needs", uncertainty: "Uncertainty · high", title: "Evidence is incomplete", copy: "The selected context does not support a complete result. This state stays distinct from pass and needs the configured handling policy.", evidence: "Evidence: 1 of 3 required input fragments · sample", next: "Suggested next step: request the missing context or escalate for review." },
+    na: { state: "Not applicable · separate outcome", tone: "needs", uncertainty: "Uncertainty · low", title: "Configured criteria do not apply", copy: "The agent returned not applicable with a reason and supporting context. This outcome is not treated as pass.", evidence: "Evidence: selected scope and condition summary · sample", next: "Suggested next step: record the reason under the configured hook policy." },
+    error: { state: "Fail or error · gate remains closed", tone: "error", uncertainty: "Usage · provider unavailable", title: "Child run did not complete", copy: "The provider could not complete this run. No result passed to the parent and the configured failure policy remains active.", evidence: "Run ID: sample-child-04 · definition v1 · isolated context", next: "Retry is available only within the configured retry and budget limits." }
+  };
+  const agentViewMode = new URLSearchParams(location.search).get("agent");
+  if (location.hash === "#agents") {
+    if (agentViewMode === "builder") agentEditor.hidden = false;
+    if (agentViewMode === "hook") hookEditor.hidden = false;
+    if (agentViewMode === "run") runPreview.hidden = false;
+  }
+
+  const runPhases = {
+    queued: "Queued · waiting for provider",
+    running: "Running · streaming structured output",
+    interrupted: "Interrupted · recoverable under saved policy",
+    cancelled: "Cancelled · no result passed to parent",
+    complete: "Complete · configured gate pending review"
+  };
+  $$("[data-run-phase]").forEach((button) => button.addEventListener("click", () => {
+    $$("[data-run-phase]").forEach((item) => { item.classList.toggle("selected", item === button); item.setAttribute("aria-pressed", String(item === button)); });
+    announce(`Sample child run: ${runPhases[button.dataset.runPhase]}.`);
+  }));
+
+  $$("[data-agent-result]").forEach((button) => button.addEventListener("click", () => {
+    const state = resultStates[button.dataset.agentResult];
+    if (!state) return;
+    $$("[data-agent-result]").forEach((item) => { item.classList.toggle("selected", item === button); item.setAttribute("aria-pressed", String(item === button)); });
+    const panel = $("#agent-result");
+    $("#agent-result-state", panel).className = `status-label ${state.tone}`;
+    $("#agent-result-state", panel).innerHTML = `<i></i>${state.state}`;
+    $("#agent-result-uncertainty", panel).textContent = state.uncertainty;
+    $("#agent-result-title", panel).textContent = state.title;
+    $("#agent-result-copy", panel).textContent = state.copy;
+    $("#agent-result-evidence", panel).textContent = state.evidence;
+    $("#agent-result-next", panel).textContent = state.next;
+    announce(`Sample child run state changed to ${state.state}.`);
+  }));
+
   const workflowContent = {
     Dev: { role: "Dev", roleClass: "dev", title: "Checkout reliability review", subtitle: "Scope, plan approval, implementation, review, and handoff.", plan: "Implement checkout retry boundary", steps: ["Inspect the checkout retry behavior in the selected development worktree.", "Keep the change within the reviewed session scope.", "Return a summary and evidence for human review; do not publish automatically."], destination: "Development destination", destinationNote: "Changes stay in the selected development worktree.", environment: "Development", provider: "Codex", path: ".lekola/dev/checkout-reliability/" },
     "Test QA": { role: "Test QA", roleClass: "test", title: "Payment flow verification", subtitle: "Ticket context, requirements, plan review, authorized execution, and findings.", plan: "Verify checkout error and retry handling", steps: ["Run the saved Checkout happy path flow in QA Sample.", "Verify retry behavior after an intermittent sample response.", "Capture a redacted report; do not commit or publish automatically."], destination: "Test QA destination", destinationNote: "Test QA repository is not configured. Results remain transient unless this run is explicitly approved.", environment: "QA Sample", provider: "Copilot", path: ".lekola/test-qa/QA-142/" },
@@ -570,7 +644,7 @@
   }
 
   const settingViews = {
-    "Runtime Config": `<p>Review saved settings and the effective local runtime. Changes are project-scoped.</p><div class="config-columns"><div><h3>Repositories</h3><div class="config-row"><span><b>Development</b><small>Required · storefront-web · base branch main</small></span><span class="status-label ready"><i></i>Ready</span></div><div class="config-row"><span><b>Test QA</b><small>Optional · not configured</small></span><span class="status-label needs"><i></i>Optional</span></div><div class="config-row"><span><b>Security QA</b><small>Optional · not configured</small></span><span class="status-label needs"><i></i>Optional</span></div></div><div><h3>Environments</h3><div class="config-row"><span><b>Local</b><small>127.0.0.1:3000 · sample safe data</small></span><span class="status-label ready"><i></i>Ready</span></div><div class="config-row"><span><b>Development</b><small>dev.sample.invalid · authorization required</small></span><span class="status-label ready"><i></i>Ready</span></div><div class="config-row"><span><b>QA · UAT</b><small>Not configured</small></span><span class="status-label needs"><i></i>Setup</span></div></div></div><div class="provider-ready"><h3>Provider readiness</h3><span>Codex · available</span><span>Copilot · sign-in required</span><span>Claude Code · available</span><button class="inline-link" type="button" data-notice="Provider skills show user/project scope and effective precedence.">Inspect skills</button></div><footer class="content-actions"><button class="button quiet" type="button" data-notice="Settings remain saved but require review before use.">Discard</button><button class="button primary" type="button" data-notice="Sample configuration validated; activation requires an intentional save.">Validate changes</button></footer>`,
+    "Runtime Config": `<p>Review saved settings and the effective local runtime. Changes are project-scoped.</p><div class="config-columns"><div><h3>Repositories</h3><div class="config-row"><span><b>Development</b><small>Required · storefront-web · base branch main</small></span><span class="status-label ready"><i></i>Ready</span></div><div class="config-row"><span><b>Test QA</b><small>Optional · not configured</small></span><span class="status-label needs"><i></i>Optional</span></div><div class="config-row"><span><b>Security QA</b><small>Optional · not configured</small></span><span class="status-label needs"><i></i>Optional</span></div></div><div><h3>Environments</h3><div class="config-row"><span><b>Local</b><small>127.0.0.1:3000 · sample safe data</small></span><span class="status-label ready"><i></i>Ready</span></div><div class="config-row"><span><b>Development</b><small>dev.sample.invalid · authorization required</small></span><span class="status-label ready"><i></i>Ready</span></div><div class="config-row"><span><b>QA · UAT</b><small>Not configured</small></span><span class="status-label needs"><i></i>Setup</span></div></div></div><div class="provider-ready"><h3>Provider readiness</h3><span>Codex · available</span><span>Copilot · sign-in required</span><span>Claude Code · available</span><button class="inline-link" type="button" data-notice="Provider skills show user/project scope and effective precedence.">Inspect skills</button></div><div class="custom-agent-entry"><div><h3>Custom agents and hooks</h3><p>Manage user-defined definitions and workflow triggers. This registry and hook list are empty by default.</p></div><button class="button quiet" type="button" data-view="agents">Open configuration</button></div><footer class="content-actions"><button class="button quiet" type="button" data-notice="Settings remain saved but require review before use.">Discard</button><button class="button primary" type="button" data-notice="Sample configuration validated; activation requires an intentional save.">Validate changes</button></footer>`,
     "Helper Status": `<p>See local helper availability and recover without losing saved project data.</p><div class="status-dashboard"><div class="status-card"><span class="status-label ready"><i></i>Ready</span><h3>Desktop helper</h3><p>Version 0.8 sample · listening on the configured local endpoint.</p><button class="button quiet" type="button" data-notice="Helper diagnostics copied as synthetic sample text.">Copy diagnostics</button></div><div class="status-card"><span class="status-label waiting"><i></i>Unavailable</span><h3>Copilot sign-in</h3><p>Provider authentication is required before starting Copilot work.</p><button class="button primary" type="button" data-notice="Sign-in opens only after a user chooses the provider.">Sign in</button></div></div><div class="notice-box danger-box"><b>Connection error sample</b><p>Helper heartbeat missed. Retry connection or open diagnostics; running sessions keep their last known state.</p><button class="text-button" type="button" data-notice="Retry failed in this offline prototype. Existing project data stays unchanged.">Retry connection</button></div>`,
     Coordination: `<p>Review ownership leases and safe recovery for concurrent sessions.</p><div class="config-row"><span><b>Checkout reliability review</b><small>Owner · Dev session · heartbeat 8 seconds ago</small></span><span class="status-label ready"><i></i>Active</span></div><div class="config-row"><span><b>Payment flow verification</b><small>Test QA · awaiting plan approval</small></span><span class="status-label waiting"><i></i>Waiting</span></div><div class="notice-box warning"><b>Lease conflict sample</b><p>A stale owner can be recovered only after its lease expires and a user confirms takeover. Active work is never silently reassigned.</p><button class="button quiet" type="button" data-notice="Takeover is unavailable until the lease expires and ownership is confirmed.">Review takeover</button></div><h3>Execution review</h3><ol class="activity-list"><li><time>09:49</time><div><strong>Implementation active</strong><small>Parent Dev session · sample event</small></div></li><li><time>09:45</time><div><strong>Child review completed</strong><small>Change reviewer · evidence linked</small></div></li></ol>`,
     "Shared Instance": `<p>Connect to a named local or approved shared instance with visible scope and permission.</p><div class="field-row"><label>Instance<select><option>Local sample instance</option><option disabled>Team QA instance · access required</option></select></label><label>Connection state<input value="Disconnected" readonly></label></div><div class="permission-banner"><b>Access request required</b><p>The selected team instance is not available to this sample user. Request membership before connecting.</p><button class="button quiet" type="button" data-notice="Access was not requested from a real service by this design prototype.">Request access</button></div><div class="empty-state"><h3>No active shared connection</h3><p>Local projects remain usable. Shared work displays its instance name, role, and policy on every session.</p></div>`,

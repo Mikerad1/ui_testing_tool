@@ -17,9 +17,16 @@ The prototype uses synthetic sample content only. It does not connect to a provi
 
 ## Review exports
 
-Exports are generated at 1440×900 and 390×844 with Impeccable’s first-viewport capture. Every recorded action check passes. Read each folder’s `desktop.png` and `mobile.png` pair.
+The revised prototype has Impeccable captures at 1440×900 and 390×844. Read each first-viewport pair as `desktop.png` and `mobile.png`; full-page captures include every blank form field and the generic execution review.
 
-The editable OpenPencil file contains 28 desktop artboards and a separate narrow-layout page with three focused artboards. Review the editor exports in [desktop PDF](exports/open-pencil/desktop-review.pdf) and [narrow PDF](exports/open-pencil/narrow-review.pdf).
+| Revised custom-agent state | Desktop full-page capture | Narrow full-page capture |
+| --- | --- | --- |
+| Empty agent registry and hook list | [desktop first viewport](exports/agents-hooks/desktop.png) | [narrow first viewport](exports/agents-hooks/mobile.png) |
+| Blank agent definition | [desktop](exports/agent-builder-full/1440x900-full.png) | [narrow](exports/agent-builder-full/390x844-full.png) |
+| Unsaved hook draft | [desktop](exports/hook-draft-full/1440x900-full.png) | [narrow](exports/hook-draft-full/390x844-full.png) |
+| Generic child-run preview | [desktop](exports/agent-run-full/1440x900-full.png) | [narrow](exports/agent-run-full/390x844-full.png) |
+
+The editable OpenPencil file contains 28 desktop artboards and 7 narrow-layout artboards. The [desktop review PDF](exports/open-pencil/desktop-review.pdf) and [narrow review PDF](exports/open-pencil/narrow-review.pdf) are current and include the corrected agent and hook surfaces.
 
 | Screen | Export folder |
 | --- | --- |
@@ -45,7 +52,7 @@ The editable OpenPencil file contains 28 desktop artboards and a separate narrow
 | Project selection | [project selection](exports/project-selection/) |
 | Launcher | [launcher](exports/launcher/) |
 | Sign-in | [sign-in](exports/signin/) |
-| Specialists, hooks, execution review, and POPIA checkpoint | [specialists](exports/specialists/) |
+| Custom agents, workflow hooks, and execution review | [custom agents and hooks](exports/agents-hooks/) |
 
 ## Prototype entry points
 
@@ -62,9 +69,10 @@ Serve the repository directory over localhost and open `design/lekola-studio/pro
 - `prototype.html?setting=Import%20%2F%20export#settings`
 - `prototype.html?setting=QA%20Policy#settings`
 - `prototype.html?setting=Desktop%20Tools#settings`
+- `prototype.html?agent=builder#agents`, `?agent=hook#agents`, or `?agent=run#agents`
 - `prototype.html?role=Dev#workflow`, `?role=Test%20QA#workflow`, or `?role=Security%20QA#workflow`
 
-Connected paths cover launcher/sign-in/project selection/setup, role-aware session creation and grouping, session pause/interruption/resume, side-chat send/stop/failure/retry/handoff, all three workflows, consent versus transient results, browser recording, flow replay, screen-discovery permission, project knowledge migration, the seven Settings destinations, custom specialists/hooks, child execution review, and a human-reviewed POPIA checkpoint.
+Connected paths cover launcher/sign-in/project selection/setup, role-aware session creation and grouping, session pause/interruption/resume, side-chat send/stop/failure/retry/handoff, all three workflows, consent versus transient results, browser recording, flow replay, screen-discovery permission, project knowledge migration, the seven Settings destinations, custom-agent registry/editor, empty-by-default workflow hooks, and generic parent/child execution outcomes. See [blank agent builder](exports/agent-builder/), [unsaved hook draft](exports/hook-draft/), and [generic child-run preview](exports/agent-run/).
 
 ## Review limitations
 

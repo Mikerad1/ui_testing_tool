@@ -41,11 +41,12 @@ The signed-in shell has exactly four main sections in this order: Sessions, Hist
 | Test QA workflow | Existing approved QA lifecycle and browser/flow capabilities with requirements, clarification, scenario review, authorization, environment, execution, report/findings, and retry/resume. Keep standalone flow recording/replay. |
 | Security QA workflow | Optional authorized source-only or environment workflow: scope/authorization, plan review, active-test approval where required, bounded checks, redacted findings, remediation guidance, and blocked/not-run states. |
 | Artifact consent | When a role repository is unavailable, show role, destination repository, branch/path, artifact types, and exact permission before asking about a development-repository fallback. Decline or no response leaves results transient and clearly marked. Separate commit/push/publication permission. |
-| Custom agents and hooks (#248/#249) | Registry/editor within workflow or Runtime Config; scope, version, provider, skills, permitted tools/knowledge, context/input/output, limits, preview, lifecycle hook order, review level, failure/retry/override, and safe publishing. |
-| Parent/child execution review (#250) | Timeline for specialist runs, context/evidence citations, usage, failure, retry, and human gate/override. Pin the selected agent definition version. |
-| POPIA review example (#251) | Show intake/before-implementation/before-PR checkpoints, source citations, uncertain/not-applicable state, remediation drafts, and explicit qualified human review. Present findings as review guidance, not certification. |
+| Runtime Config → Custom agents and hooks (#248/#249) | Empty by default. Search by scope; create from blank or import user definitions; copy, edit, version, enable/disable, export, and delete saved definitions. Configure global/user/project scope, instructions, objective, context and output schemas, provider/model, skills/tools, read/write/network access, selected Knowledge collections/documents/revisions, budgets, and handoff. Existing child runs pin the immutable definition version. Preview is available only after definition values and permissions are explicitly selected. |
+| Workflow hook editor (#249) | Empty by default; current workflows behave unchanged. Configure supported lifecycle event, conditions, one or more agent definitions with pinned versions, transferred inputs, provider, sequential or bounded parallel execution, timeout/retry and budgets, advisory/required/blocking policy, failure/insufficient-evidence handling, and reasoned override. |
+| Parent/child execution review (#250) | Show isolated run timeline, queued/running/interrupted/cancelled/completed states, pinned definition/provider, selected context, structured status, findings, evidence citations/revisions, uncertainty, usage, failure, retry/cancel/resume, optional handoff, and human gate/override only when configured. Preview states use a clearly labelled user-created fixture outside the empty registry. |
 
-The #230 Knowledge handoff covers the six current destinations above. Document Library, Document Retrieval, Technical Notebook, and Research Sources remain detailed design scope for #235; #230 records the migration boundary and cross-links rather than duplicating those screens.
+
+The #230 Knowledge handoff covers the six current destinations above. #251 is withdrawn; no dedicated domain agent, page, template, or workflow is designed. Document Library, Document Retrieval, Technical Notebook, and Research Sources remain detailed design scope for #235; #230 records the migration boundary and cross-links rather than duplicating those screens.
 
 ## Connected prototype paths
 
@@ -55,7 +56,7 @@ The #230 Knowledge handoff covers the six current destinations above. Document L
 4. Enable or disable each optional workflow → submit ticket/task → review requirements/plan → answer clarification → approve permitted work → inspect execution/results → retry, resume, or cancel.
 5. Run Test QA or Security QA without a role repository → review precise fallback destination and scope → allow persistence or decline → inspect saved or transient result state.
 6. Record a browser flow → inspect/edit its draft → configure a safe test environment → preview and approve replay → inspect run outcome.
-7. Configure and preview a specialist agent → run it through an ordered hook → inspect child timeline/evidence and human review gate, including a source-grounded POPIA review checkpoint.
+7. Open Custom agents and hooks from Settings → create a blank agent definition and inspect its configured permissions → configure an unsaved hook draft → preview a clearly labelled user-created sample run → switch among pass, findings, request information or changes, insufficient evidence, not applicable, and fail/error outcomes; switch the child run through queued, running, interrupted, cancelled, and completed states. With no saved, enabled hooks, workflows continue unchanged.
 
 ## Shared state and accessibility coverage
 
@@ -65,6 +66,8 @@ Design and connect each relevant screen in these states:
 - Disabled workflow/provider/repository, missing configuration, invalid input, provider auth/quota failure, offline/local-service failure, and recoverable error.
 - Unsaved edits, stale review/revision, explicit permission/authorization, approval requested/declined, and unpersisted/transient result.
 - Running/streaming, waiting for user, interrupted, stopped/cancelled, resumable, failed, and long transcript/tree/report/evidence content.
+- Agent configuration: empty registry and hook list, unsaved blank definition, invalid or incomplete schema, disabled definition, pinned revision, unavailable provider, import validation failure, scope isolation, and denied permissions.
+- Hook execution: unmatched/skipped conditions, sequential and bounded parallel groups, timeout/retry, cancellation/resume, disabled hook, insufficient evidence, not applicable, invalid output, provider error, advisory result, blocking gate, and reasoned human override.
 - Keyboard-only navigation, visible focus, labelled controls and status announcements, contrast-safe states, and narrow-window layout with access to essential session progress and controls.
 
 All examples are synthetic and labelled “Sample”. Do not include credentials or private source/repository data.

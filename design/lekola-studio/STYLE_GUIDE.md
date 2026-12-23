@@ -55,7 +55,7 @@ Fonts are bundled for this review prototype. Barlow Condensed is credited to The
 - **Consent:** show the exact role, destination, branch/path, artifact types, and run-only scope. Declining leaves results transient. Commit, push, and publication require separate actions.
 - **Side chat:** identify the separate thread and provider. Show included context and default read-only scope. Stop affects only the side reply. Handoff previews one selected message and asks before sending it to the primary session. Show provider errors and retry without changing the primary run.
 - **Knowledge:** preserve Flows, Recording, Test flow, Screen discovery, Project knowledge, and Learnings. The #235 library, retrieval, notebook, and research-source screens remain outside this design; show a migration handoff and preserve existing data until a reversible path is approved.
-- **Specialists and hooks:** expose scope, version, provider, allowed/blocked capabilities, ordered lifecycle checks, child-run evidence, usage, failures, and human review. POPIA is shown as a source-grounded review checkpoint, not legal certification.
+- **Custom agents and hooks:** keep the entry inside the existing Runtime Config destination; do not add a Settings destination or main navigation section. Start with an empty registry and empty hook list. Expose user-defined scope, immutable version, provider, input/output contracts, knowledge revisions, skills, tool/read/write/network permissions, and run budgets. Hook event, conditions, agent selection, ordering, failure/retry, review policy, and override handling are configurable. Existing workflows run unchanged with no enabled hooks. Keep child-run evidence, citations, usage, uncertainty, failures, retry/cancel/resume, and configured human gates visible. Any sample agent is labelled user-created fixture data and is not installed.
 - **Empty, loading, error, permission, unsaved, running, interrupted, and long-content states:** label the state, explain the effect, and offer a safe next action. Disabled controls explain the condition that makes them unavailable.
 
 ## Accessibility and contrast
@@ -67,7 +67,8 @@ Fonts are bundled for this review prototype. Barlow Condensed is credited to The
 
 ## Review source
 
-- Editable design: `lekola-studio.fig` contains 28 desktop artboards and a separate page with three narrow-layout examples.
-- Review PDFs: `exports/open-pencil/desktop-review.pdf` and `exports/open-pencil/narrow-review.pdf`.
+- Editable design: `lekola-studio.fig`, with 28 desktop and 7 narrow-layout artboards. Current review exports are [desktop](exports/open-pencil/desktop-review.pdf) and [narrow](exports/open-pencil/narrow-review.pdf) PDFs.
+- Generic agent and hook review captures: first-viewport pairs are under `exports/agents-hooks/`, `exports/agent-builder/`, `exports/hook-draft/`, and `exports/agent-run/`. Full-page desktop and narrow captures are under the corresponding `*-full/` folders.
+- The registry starts empty. The Review agent shown in the child-run preview is a clearly labelled user-created fixture and is not installed.
 - Clickable source: `prototype.html`, `prototype.css`, `prototype.js`, `tokens.css`.
 - The current `studio/DESIGN.md` still describes Orienteering. Refresh its visual authority to Lekola after product-owner approval, preserving the existing route and compatibility notes that remain relevant.
