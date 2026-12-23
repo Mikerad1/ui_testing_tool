@@ -18,24 +18,34 @@ const makeRecorderWorld = () => `umb.studio.operator.${Math.random().toString(36
 const unsafeLocatorText = /(?:password|passcode|secret|token|credential|authorization|api.?key|private.?key|username|user.?name|email|login|phone|address|card|cvv|ssn|account.?number)/i;
 const unsafeLocatorValue = /(?:\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_-]{32,}\b|\b\d{5,}\b)/;
 const isCleanLocatorText = (value: string): boolean => value.length > 0 && value.length <= 120 && value === value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim() && !unsafeLocatorText.test(value) && !unsafeLocatorValue.test(value);
+// Only exact, named element IDs and same-document fragments and named disclosure targets may be emitted as CSS.
+export function isSafeRecordedCss(value: unknown): value is string {
+  return typeof value === 'string' && isCleanLocatorText(value) && /^(?:#[A-Za-z][A-Za-z0-9_-]{0,59}|a\[href="#[A-Za-z][A-Za-z0-9_-]{0,59}"\]|\[aria-controls="[A-Za-z][A-Za-z0-9_-]{0,59}"\])$/.test(value) && !/\d(?:[\x22\]]*)$/.test(value);
+}
+export function safeRecordedDirectPath(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.length > 0 && value.length <= 6 && value.every(part => typeof part === 'string' && /^[a-z][a-z0-9-]{0,49}$/.test(part) && isCleanLocatorText(part)) ? [...value] : undefined;
+}
 export type OperatorPickPreview={requestId:string;previewId:string;label:string;candidates:WorkflowLocatorCandidate[]};
 function safeOperatorLocatorTarget(raw:unknown):WorkflowLocatorTarget|undefined{
   if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
-  const value=raw as Record<string,unknown>,by=value.by;if(by!=='role'&&by!=='label'&&by!=='placeholder'&&by!=='test_id')return;
+  const value=raw as Record<string,unknown>,by=value.by;if(by!=='role'&&by!=='label'&&by!=='placeholder'&&by!=='test_id'&&by!=='text'&&by!=='css')return;
   if(value.scope!==undefined&&(!Array.isArray(value.scope)||value.scope.length>3))return;
   const scope:NonNullable<WorkflowLocatorTarget['scope']>=[];
   for(const item of Array.isArray(value.scope)?value.scope:[]){
     if(!item||typeof item!=='object'||Array.isArray(item))return;
     const entry=item as Record<string,unknown>,entryValue=typeof entry.value==='string'?entry.value:'';
     if(entry.by==='role'&&typeof entry.role==='string'&&/^[a-z][a-z0-9_-]{0,39}$/.test(entry.role)&&typeof entry.name==='string'&&entry.name.length<=60&&isCleanLocatorText(entry.name))scope.push({by:'role',role:entry.role,name:entry.name});
+    else if((entry.by==='heading_parent'||entry.by==='disclosure_parent')&&entryValue.length<=60&&isCleanLocatorText(entryValue))scope.push({by:entry.by,value:entryValue});
     else if((entry.by==='test_id'||entry.by==='id')&&/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(entryValue)&&isCleanLocatorText(entryValue))scope.push({by:entry.by,value:entryValue});
     else return;
   }
   let frame:WorkflowLocatorTarget['frame'];
   if(value.frame!==undefined){if(!value.frame||typeof value.frame!=='object'||Array.isArray(value.frame))return;const item=value.frame as Record<string,unknown>,route=typeof item.route==='string'?item.route:'',name=typeof item.name==='string'?item.name:'';if(!/^\/(?!\/)[A-Za-z0-9/._~:-]{1,180}$/.test(route)||item.name!==undefined&&(!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(name)||!isCleanLocatorText(name)))return;frame={route,...(name?{name}:{})};}
-  const common={...(scope.length?{scope}:{}),...(frame?{frame}:{})};
+  const direct_path=safeRecordedDirectPath(value.direct_path);
+  if(value.direct_path!==undefined&&(!direct_path||!scope.length||!['text','role'].includes(by)))return;
+  const common={...(scope.length?{scope}:{}),...(frame?{frame}:{}),...(direct_path?{direct_path}:{})};
   if(by==='role'){const role=typeof value.role==='string'?value.role:'',name=typeof value.name==='string'?value.name:'';if(!/^[a-z][a-z0-9_-]{0,39}$/.test(role)||!isCleanLocatorText(name))return;return{by,role,name,...common};}
-  const locatorValue=typeof value.value==='string'?value.value:'';if(!isCleanLocatorText(locatorValue)||by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(locatorValue))return;return{by,value:locatorValue,...common};
+  const locatorValue=typeof value.value==='string'?value.value:'';if(!isCleanLocatorText(locatorValue)||by==='css'&&!isSafeRecordedCss(locatorValue)||by==='test_id'&&!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(locatorValue))return;return{by,value:locatorValue,...common};
 }
 function safeOperatorPickCandidates(raw:unknown):WorkflowLocatorCandidate[]{
   if(!Array.isArray(raw))return[];
@@ -52,6 +62,21 @@ const INIT = `(() => {
   const clean = value => { const text = String(value ?? '').replace(/[\\u0000-\\u001f\\u007f]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 120); return !text || secret.test(text) || email.test(text) || entropy.test(text) ? '' : text; };
   const stable = value => { const text = String(value ?? ''); return /^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(text) && !secret.test(text) && !entropy.test(text) ? text : ''; };
   const visible = element => { const rect = element.getBoundingClientRect(), style = getComputedStyle(element); return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && !element.closest('[hidden],[aria-hidden="true"]'); };
+  const heading = element => /^h[1-6]$/i.test(element.tagName) || element.getAttribute('role') === 'heading';
+  const customControl = element => !element.matches('input,textarea,select,[contenteditable]') && !element.querySelector('input,textarea,select,[contenteditable]') && (element.matches('[aria-expanded],[aria-controls],[tabindex]:not([tabindex="-1"])') || getComputedStyle(element).cursor === 'pointer');
+  // Match semantic names without decorative arrows/icons marked aria-hidden.
+  const accessibleText = element => {
+    const parts=[]; let visited=0, length=0, overflow=false;
+    const walk=node=>{
+      if(++visited>600||length>500){overflow=true;return;}
+      if(node.nodeType===Node.TEXT_NODE){const value=node.nodeValue||'';parts.push(value);length+=value.length;return;}
+      if(!(node instanceof Element)||node.matches('script,style,noscript,template,[hidden],[aria-hidden="true"]'))return;
+      const style=getComputedStyle(node);if(style.display==='none'||style.visibility==='hidden')return;
+      for(const child of node.childNodes){walk(child);if(overflow)return;}
+    };
+    walk(element);
+    return overflow?'':clean(parts.join(' '));
+  };
   const nameOf = element => {
     const aria = element.getAttribute('aria-label'); if (aria) return clean(aria);
     const labelled = element.getAttribute('aria-labelledby');
@@ -60,12 +85,13 @@ const INIT = `(() => {
     if (labels) return clean(labels);
     const legend = element.closest('fieldset')?.querySelector(':scope > legend'); if (legend && visible(legend)) return clean(legend.innerText);
     const placeholder = element.getAttribute('placeholder'); if (placeholder) return clean(placeholder);
-    if (['button','a'].includes(element.tagName.toLowerCase()) || ['button','link','option','menuitem','tab'].includes(element.getAttribute('role') || '')) return clean(element.innerText);
+    if (heading(element) || customControl(element) || ['button','a'].includes(element.tagName.toLowerCase()) || ['button','link','option','menuitem','tab'].includes(element.getAttribute('role') || '')) return accessibleText(element);
     return clean(element.getAttribute('title'));
   };
   const roleOf = element => {
     const role = element.getAttribute('role'); if (role) return role.toLowerCase();
     const tag = element.tagName.toLowerCase(), type = tag === 'input' ? (element.getAttribute('type') || 'text').toLowerCase() : '';
+    if (heading(element)) return 'heading';
     if (tag === 'a') return 'link'; if (tag === 'button' || ['button','submit'].includes(type)) return 'button'; if (tag === 'select') return 'combobox'; if (tag === 'textarea') return 'textbox';
     if (tag === 'input') return ({ checkbox: 'checkbox', radio: 'radio', search: 'searchbox' }[type] || 'textbox');
     if (tag === 'nav') return 'navigation'; if (tag === 'main') return 'main'; if (tag === 'aside') return 'complementary'; if (tag === 'dialog') return 'dialog';
@@ -92,7 +118,13 @@ const INIT = `(() => {
   };
   const humanRole = role => ({button:'Button',link:'Link',navigation:'Navigation',dialog:'Dialog',row:'Row',menu:'Menu',listitem:'List item',region:'Section',form:'Form',group:'Group'}[role] || (role ? role[0].toUpperCase() + role.slice(1) : 'Control'));
   const allIn = (root, selector) => { try { const nodes = root.querySelectorAll(selector); return nodes.length <= 5000 ? Array.from(nodes) : []; } catch { return []; } };
+  const textOf = element => { const raw=String(element.textContent ?? '').replace(/\\s+/g,' ').trim(); return raw.length<=120?clean(raw):''; };
+  const disclosure = element => element.hasAttribute('aria-expanded') && roleOf(element) === 'button';
   const locatorMatches = (root, spec) => {
+    if (spec.by === 'disclosure_parent') return [...new Set(allIn(root,'[aria-expanded]').filter(item=>disclosure(item)&&visible(item)&&nameOf(item)===spec.value&&item.parentElement!==root).map(item=>item.parentElement))];
+    if (spec.by === 'heading_parent') return [...new Set(allIn(root, 'h1,h2,h3,h4,h5,h6,[role="heading"]').filter(item => visible(item) && nameOf(item) === spec.value && item.parentElement !== root).map(item => item.parentElement))];
+    if (spec.by === 'text') return allIn(root, '*').filter(item => !item.closest('script,style,noscript,template') && textOf(item) === spec.value && !Array.from(item.children).some(child => textOf(child) === spec.value));
+    if (spec.by === 'css') return allIn(root, spec.value);
     if (spec.by === 'test_id') return allIn(root, '[data-testid]').filter(item => item.getAttribute('data-testid') === spec.value);
     if (spec.by === 'id') return allIn(root, '[id]').filter(item => item.id === spec.value);
     if (spec.by === 'role') return allIn(root, 'a,button,input,textarea,select,summary,nav,main,aside,dialog,section,form,tr,li,ul,ol,table,[role]').filter(item => visible(item) && roleOf(item) === spec.role && nameOf(item) === spec.name);
@@ -103,7 +135,9 @@ const INIT = `(() => {
   const resolvesTo = (element, candidate) => {
     let root = document;
     for (const scope of candidate.scope || []) { const matches = locatorMatches(root, scope); if (matches.length !== 1) return false; root = matches[0]; }
-    const matches = locatorMatches(root, candidate); return matches.length === 1 && matches[0] === element;
+    let matches = locatorMatches(root, candidate);
+    if(candidate.direct_path){const structural=allIn(root,':scope > '+candidate.direct_path.join(' > '));matches=matches.filter(item=>structural.includes(item));}
+    return matches.length === 1 && matches[0] === element;
   };
   const targetOf = element => {
     if (!element || !visible(element)) return { ambiguous: true };
@@ -115,6 +149,16 @@ const INIT = `(() => {
       if (scopeRole && scopeName) scopeNodes.unshift({ node, spec: { by: 'role', role: scopeRole, name: scopeName }, label: scopeName });
       else if (testId) scopeNodes.unshift({ node, spec: { by: 'test_id', value: testId }, label: humanRole(scopeRole) + ' area' });
       else if (id) scopeNodes.unshift({ node, spec: { by: 'id', value: id }, label: scopeName || clean(node.getAttribute('title')) || id.replace(/[-_]+/g, ' ') });
+      else {
+        const headings = Array.from(node.children).filter(child => heading(child) && visible(child));
+        const title = headings.length === 1 ? nameOf(headings[0]) : '';
+        if (title && title.length <= 60) scopeNodes.unshift({node,spec:{by:'heading_parent',value:title},label:title});
+        else {
+          const disclosures=Array.from(node.children).filter(child=>child!==element && disclosure(child) && visible(child));
+          const title=disclosures.length===1?nameOf(disclosures[0]):'';
+          if(title&&title.length<=60)scopeNodes.unshift({node,spec:{by:'disclosure_parent',value:title},label:title});
+        }
+      }
       if (scopeNodes.length >= 4) break;
     }
     const ranked = [], frame = frameResult.frame;
@@ -127,6 +171,16 @@ const INIT = `(() => {
     const displayName = clean(name || '') || humanRole(role) + ' control';
     const testId = stable(element.getAttribute('data-testid'));
     if (testId) add({ by: 'test_id', value: testId }, 'Unique test ID: ' + displayName, 0);
+    // Named stable attributes distinguish repeated labels even without a semantic ancestor.
+    // Avoid numeric suffixes often used by generated component IDs.
+    const stableNamed = value => { const id=stable(value); return id && id.length<=60 && !/\\d$/.test(id) ? id : ''; };
+    const id = stableNamed(element.id);
+    if (id && name) add({by:'css',value:'#'+id},'Named element ID: '+displayName,5);
+    const controlled=stableNamed(element.getAttribute('aria-controls'));
+    if(controlled&&name)add({by:'css',value:'[aria-controls="'+controlled+'"]'},'Disclosure target: '+controlled.replace(/[-_]+/g,' '),5);
+    const href = element.tagName.toLowerCase() === 'a' ? element.getAttribute('href') || '' : '';
+    const fragment = href.startsWith('#') ? stableNamed(href.slice(1)) : '';
+    if (fragment && name) add({by:'css',value:'a[href="#'+fragment+'"]'},'Link destination: '+fragment.replace(/[-_]+/g,' '),5);
     const paths = [];
     for (let start = 0; start < scopeNodes.length; start++) {
       for (let end = start + 1; end <= Math.min(scopeNodes.length, start + 3); end++) paths.push(scopeNodes.slice(start, end));
@@ -141,17 +195,43 @@ const INIT = `(() => {
       add({ by: 'role', role, name }, humanRole(role) + ' named ' + name, 6);
     }
     if (testId) for (const path of paths) add({ by: 'test_id', value: testId, scope: path.map(item => item.spec) }, [...path.map(item => item.label), 'Test ID: ' + displayName].join(' → '), 1 + (3 - path.length));
+    // Only offer text if it resolves to the actual interacted element, not a similarly named child.
+    const text = textOf(element);
+    if (text && text === name && (role === 'button' || role === 'link' || customControl(element))) {
+      for (const path of paths) add({by:'text',value:text,scope:path.map(item=>item.spec)},[...path.map(item=>item.label),'Text: '+text].join(' → '),7);
+      add({by:'text',value:text},'Text: '+text,9);
+    }
     const placeholder = clean(element.getAttribute('placeholder'));
     if (placeholder) {
       for (const path of paths) { const parts = path.map(item => item.label); parts.push('Placeholder: ' + placeholder); add({ by: 'placeholder', value: placeholder, scope: path.map(item => item.spec) }, parts.join(' → '), 7); }
       add({ by: 'placeholder', value: placeholder }, 'Placeholder: ' + placeholder, 8);
+    }
+    // Relative tag paths are a last resort for controls directly under different
+    // levels of the same named drawer. Keep the exact semantic name as a guard.
+    if (ranked.length < 3 && name) for (const path of paths) {
+      const anchor=path[path.length-1].node, direct_path=[];
+      let node=element;
+      for (; node && node!==anchor && direct_path.length<6;node=node.parentElement) {
+        const tag=node.tagName.toLowerCase();
+        if(!/^[a-z][a-z0-9-]{0,49}$/.test(tag)||!clean(tag)){break;}
+        direct_path.unshift(tag);
+      }
+      if(node!==anchor||!direct_path.length)continue;
+      const spec=role?{by:'role',role,name}:text&&text===name?{by:'text',value:text}:null;
+      if(spec)add({...spec,scope:path.map(item=>item.spec),direct_path},[...path.map(item=>item.label),'Exact structural path to '+displayName].join(' → '),20+(3-path.length));
     }
     ranked.sort((left, right) => left.rank - right.rank);
     const candidates = ranked.slice(0, 3).map(({ target, description, verified }) => ({ target, description, verified }));
     return { ...(candidates[0] ? { target: candidates[0].target } : {}), ...(candidates.length ? { candidates } : {}), label: label || 'Unlabeled control', ambiguous: candidates.length === 0 };
   };
   const emit = data => { if (!state.active || state.suppressed || state.events.length >= 300) { if (state.active && !state.suppressed) state.overflow = true; return; } const event={ ...data, at: Date.now() }; state.events.push(event); try { __RECORDER_BINDING__(JSON.stringify(event)); } catch {} };
-  const interactive = element => element?.closest('button,a,input,select,textarea,[role="button"],[role="link"],[role="option"],[role="menuitem"],[role="tab"]');
+  const interactive = element => {
+    const explicit = element?.closest('button,a,input,select,textarea,summary,[role="button"],[role="link"],[role="option"],[role="menuitem"],[role="tab"],[aria-expanded],[aria-controls],[tabindex]:not([tabindex="-1"])');
+    if (explicit) return explicit;
+    // Pointer cursors inherit into icons and labels. Pick the boundary of the pointer region.
+    for (let node = element; node && node !== document.body && node !== document.documentElement; node = node.parentElement) if (getComputedStyle(node).cursor === 'pointer' && (!node.parentElement || getComputedStyle(node.parentElement).cursor !== 'pointer')) return node;
+    return null;
+  };
   const clearPickOverlay = () => { state.picker?.overlay?.remove(); state.picker.overlay = undefined; state.picker.element = undefined; state.picker.current = undefined; };
   const showPickOverlay = (element, description, verified) => {
     clearPickOverlay(); if (!element || !state.picker) return;
@@ -288,37 +368,7 @@ export class OperatorCapture {
       if (typeof value.key === 'string' && ['Enter','Tab','Escape','ArrowDown','ArrowUp','Home','End'].includes(value.key)) item.key = value.key as NonNullable<RecordedBrowserAction['key']>;
       item.ambiguous = value.ambiguous === true;
       const target = value.target as Record<string, unknown> | undefined;
-      const safeLocator = (raw: unknown): import('../workflow/contract.js').WorkflowLocatorTarget | undefined => {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-        const value = raw as Record<string, unknown>, by = value.by;
-        if (by !== 'role' && by !== 'label' && by !== 'placeholder' && by !== 'test_id') return;
-        if (value.scope !== undefined && (!Array.isArray(value.scope) || value.scope.length > 3)) return;
-        const scopeRaw = Array.isArray(value.scope) ? value.scope : [], scope: NonNullable<import('../workflow/contract.js').WorkflowLocatorTarget['scope']> = [];
-        for (const entry of scopeRaw) {
-          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
-          const item = entry as Record<string, unknown>, role = typeof item.role === 'string' ? item.role : '', name = typeof item.name === 'string' ? item.name : '', scopeValue = typeof item.value === 'string' ? item.value : '';
-          if (item.by === 'role' && /^[a-z][a-z0-9_-]{0,39}$/.test(role) && name.length > 0 && name.length <= 60 && isCleanLocatorText(name)) scope.push({ by: 'role', role, name });
-          else if (item.by === 'test_id' && /^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(scopeValue) && isCleanLocatorText(scopeValue)) scope.push({ by: 'test_id', value: scopeValue });
-          else if (item.by === 'id' && /^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(scopeValue) && isCleanLocatorText(scopeValue)) scope.push({ by: 'id', value: scopeValue });
-          else return;
-        }
-        let frame: import('../workflow/contract.js').WorkflowLocatorTarget['frame'];
-        if (value.frame !== undefined) {
-          if (!value.frame || typeof value.frame !== 'object' || Array.isArray(value.frame)) return;
-          const rawFrame = value.frame as Record<string, unknown>, route = typeof rawFrame.route === 'string' ? rawFrame.route : '', frameName = typeof rawFrame.name === 'string' ? rawFrame.name : '';
-          if (!/^\/(?!\/)[A-Za-z0-9/._~:-]{1,180}$/.test(route) || rawFrame.name !== undefined && (!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(frameName) || !isCleanLocatorText(frameName))) return;
-          frame = { route, ...(frameName ? { name: frameName } : {}) };
-        }
-        const common = { ...(scope.length ? { scope } : {}), ...(frame ? { frame } : {}) };
-        if (by === 'role') {
-          const role = typeof value.role === 'string' ? value.role : '', name = typeof value.name === 'string' ? value.name : '';
-          if (!/^[a-z][a-z0-9_-]{0,39}$/.test(role) || !isCleanLocatorText(name)) return;
-          return { by, role, name, ...common };
-        }
-        const locatorValue = typeof value.value === 'string' ? value.value : '';
-        if (!isCleanLocatorText(locatorValue) || by === 'test_id' && !/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(locatorValue)) return;
-        return { by, value: locatorValue, ...common };
-      };
+      const safeLocator = safeOperatorLocatorTarget;
       const safeDescription = (raw: unknown) => typeof raw === 'string' && raw.length <= 200 && !/(?:username|user.?name|email|password|passcode|secret|token|credential|authorization|api.?key|private.?key|phone|address|account.?number|card|cvv|ssn)/i.test(raw) && !/(?:\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_-]{32,}\b|\b\d{5,}\b)/.test(raw) ? raw : undefined;
       item.target = safeLocator(target);
       if (Array.isArray(value.candidates)) {

@@ -37,13 +37,37 @@ function locatorExpression(target:WorkflowTarget,store:Store):string {
  }
  if(!locator||typeof locator!=='object'||Array.isArray(locator))throw Error('Unsupported workflow locator');
  const value=(input:unknown)=>{if(typeof input!=='string'||input.length<1||input.length>1000)throw Error('Malformed workflow locator value');return literal(input);};
+ // Never flatten a verified hierarchy into a global label lookup. Frame-based
+ // locators need a separate frame export implementation rather than a silent fallback.
+ if(locator.frame)throw Error('Frame-scoped workflow locators are not supported by static export');
+ const declarations:string[]=[];let root='page';
+ for(const [index,scope] of (locator.scope??[]).entries()){
+   const next=`scope${index}`;let expression:string;
+   switch(scope.by){
+     case'role':expression=`${root}.getByRole(${value(scope.role)},{name:${value(scope.name)},exact:true})`;break;
+     case'test_id':expression=`${root}.getByTestId(${value(scope.value)})`;break;
+     case'id':if(!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(scope.value))throw Error('Malformed workflow scope ID');expression=`${root}.locator(${literal('#'+scope.value)})`;break;
+     case'heading_parent':expression=`${root}.getByRole('heading',{name:${value(scope.value)},exact:true}).locator('..')`;break;
+     case'disclosure_parent':expression=`${root}.getByRole('button',{name:${value(scope.value)},exact:true}).and(${root}.locator('[aria-expanded]')).locator('..')`;break;
+     default:throw Error('Unsupported workflow locator scope');
+   }
+   declarations.push(`const ${next} = ${expression}; assert.equal(await ${next}.count(), 1, 'Workflow scope must be unique'); assert.ok(await ${next}.isVisible(), 'Workflow scope must be visible');`);
+   root=next;
+ }
+ const finish=(expression:string)=>{
+   if(locator.direct_path){
+     if(!declarations.length||!['role','text'].includes(locator.by)||!(locator.by==='role'?locator.name:locator.value)||!Array.isArray(locator.direct_path)||!locator.direct_path.length||locator.direct_path.length>6||locator.direct_path.some((part:unknown)=>typeof part!=='string'||!/^[a-z][a-z0-9-]{0,49}$/.test(part)))throw Error('Malformed structural workflow locator');
+     expression+=`.and(${root}.locator(${literal(':scope > '+locator.direct_path.join(' > '))}))`;
+   }
+   return declarations.length?`(await (async () => { ${declarations.join(' ')} return ${expression}; })())`:expression;
+ };
  switch(locator.by){
-   case'role':if(typeof locator.role!=='string'||!locator.role||locator.role.length>100)break;if(locator.name!==undefined&&(typeof locator.name!=='string'||locator.name.length>500))break;return `page.getByRole(${literal(locator.role)}, {exact:true${locator.name!==undefined?`,name:${literal(locator.name)}`:''}})`;
-   case'label':return `page.getByLabel(${value(locator.value)},{exact:true})`;
-   case'placeholder':return `page.getByPlaceholder(${value(locator.value)},{exact:true})`;
-  case'test_id':return `page.getByTestId(${value(locator.value)})`;
-   case'text':return `page.getByText(${value(locator.value)},{exact:true})`;
-  case'css':return `page.locator(${value(locator.value)})`;
+   case'role':if(typeof locator.role!=='string'||!locator.role||locator.role.length>100)break;if(locator.name!==undefined&&(typeof locator.name!=='string'||locator.name.length>500))break;return finish(`${root}.getByRole(${literal(locator.role)}, {exact:true${locator.name!==undefined?`,name:${literal(locator.name)}`:''}})`);
+   case'label':return finish(`${root}.getByLabel(${value(locator.value)},{exact:true})`);
+   case'placeholder':return finish(`${root}.getByPlaceholder(${value(locator.value)},{exact:true})`);
+   case'test_id':return finish(`${root}.getByTestId(${value(locator.value)})`);
+   case'text':return finish(`${root}.getByText(${value(locator.value)},{exact:true})`);
+   case'css':return finish(`${root}.locator(${value(locator.value)})`);
  }
  throw Error('Unsupported or malformed workflow locator');
 }

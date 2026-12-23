@@ -181,3 +181,18 @@ test('workflow export verification refuses non-TTY confirmation',async()=>{
  const f=await setup();const config=path.join(f.root,'umb.config.yaml');await writeFile(config,`version: 1\nproject:\n  id: export-project\n  name: export-project\n  base_url: http://127.0.0.1:3000\nserver:\n  host: 127.0.0.1\n  port: 7317\n  auth:\n    mode: none\nbrowser:\n  headless: true\n  allowed_origins: [http://127.0.0.1:3000]\nmemory:\n  database: ./memory.sqlite\nknowledge:\n  path: ./knowledge\n`);
  try{const child=spawn(process.execPath,['--import','tsx/esm',path.join(repo,'src/cli/index.ts'),'workflow','verify','review-flow','--run-id','run-example','--config',config],{cwd:repo,stdio:['ignore','pipe','pipe']});let stderr='';child.stderr.on('data',chunk=>{stderr+=chunk.toString();});const exit=await new Promise<number|null>((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('workflow verify TTY check timed out')),15000);child.once('exit',code=>{clearTimeout(timer);resolve(code);});});assert.notEqual(exit,0);assert.match(stderr,/interactive local TTY/);}finally{f.store.close();await rm(f.root,{recursive:true,force:true});}
 });
+
+test('workflow export preserves recorded drawer hierarchy and exact structural locator guards',async()=>{
+ const f=await setup();
+ try {
+  const recorded=source().replace('target: {screen: home, element: submit}','target: {by: role, role: button, name: Reconciliation, scope: [{by: disclosure_parent, value: Finance drawer}], direct_path: [div, button]}');
+  await writeFile(path.join(f.knowledge,'workflow.yaml'),recorded);await reconcile(f.knowledge,f.store,testWriter(f.store));
+  const node=f.store.getByTypeKey('workflow','review-flow') as any;
+  assert.equal(f.store.verifyWorkflowExport('review-flow',addRun(f.store,node)),true);
+  const spec=generateWorkflowSpec(f.store,'review-flow','http://127.0.0.1:3000');
+  assert.match(spec,/getByRole\('button',\{name:"Finance drawer",exact:true\}\)/);
+  assert.match(spec,/assert.equal\(await scope0.count\(\), 1,/);
+  assert.match(spec,/scope0\.getByRole\("button", \{exact:true,name:"Reconciliation"\}\)\.and\(scope0\.locator\(":scope > div > button"\)\)/);
+  assert(!spec.includes('page.getByRole("button", {exact:true,name:"Reconciliation"})'),'the export never flattens the drawer into a global name lookup');
+ }finally{f.store.close();await rm(f.root,{recursive:true,force:true});}
+});
