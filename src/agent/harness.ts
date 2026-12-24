@@ -1,7 +1,16 @@
+import path from 'node:path';
 import { z } from 'zod';
 
 const stableId = z.string().trim().min(1).max(256);
 const providerIdSchema = z.string().trim().min(1).max(80).regex(/^[a-z][a-z0-9._-]*$/);
+const workspaceAccessModeSchema = z.enum(['read_only', 'read_write']);
+const workspacePathSchema = z.string().trim().min(1).max(4_096).refine(value => path.isAbsolute(value) || path.win32.isAbsolute(value), 'Workspace path must be absolute.');
+
+export const AgentWorkspaceBindingSchema = z.object({
+  workingDirectory: workspacePathSchema,
+  accessMode: workspaceAccessModeSchema,
+}).strict();
+export type AgentWorkspaceBinding = z.infer<typeof AgentWorkspaceBindingSchema>;
 
 export const AGENT_PROVIDER_IDS = ['codex', 'copilot', 'claude'] as const;
 export type PlannedAgentProviderId = (typeof AGENT_PROVIDER_IDS)[number];
@@ -31,6 +40,7 @@ export const AgentProviderCapabilitiesSchema = z.object({
   questions: z.boolean(),
   stop: z.boolean(),
   cancellation: z.boolean(),
+  workspaceAccessModes: z.array(workspaceAccessModeSchema).max(2).default(['read_write']),
 }).strict();
 export type AgentProviderCapabilities = z.infer<typeof AgentProviderCapabilitiesSchema>;
 
@@ -71,14 +81,18 @@ export const AgentSessionStartInputSchema = z.discriminatedUnion('kind', [
     projectId: stableId,
     role: z.enum(AGENT_ROLES),
     task: z.string().trim().min(1).max(20_000),
-    workingDirectory: z.string().trim().min(1).max(4_096).optional(),
+    workingDirectory: workspacePathSchema.optional(),
+    workspace: AgentWorkspaceBindingSchema.optional(),
+    workspaceAccessMode: workspaceAccessModeSchema.optional(),
     kind: z.literal('primary'),
   }).strict(),
   z.object({
     projectId: stableId,
     role: z.enum(AGENT_ROLES),
     task: z.string().trim().min(1).max(20_000),
-    workingDirectory: z.string().trim().min(1).max(4_096).optional(),
+    workingDirectory: workspacePathSchema.optional(),
+    workspace: AgentWorkspaceBindingSchema.optional(),
+    workspaceAccessMode: workspaceAccessModeSchema.optional(),
     kind: z.literal('contextual'),
     parent: AgentSessionReferenceSchema,
   }).strict(),
@@ -94,6 +108,12 @@ export const AgentSessionStartInputSchema = z.discriminatedUnion('kind', [
       context.addIssue({ code: z.ZodIssueCode.custom, path: ['parent', 'role'], message: 'Parent conversation must use the same session role.' });
     }
   }
+  if (value.workspace && value.workingDirectory && value.workspace.workingDirectory !== value.workingDirectory) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['workspace', 'workingDirectory'], message: 'The workspace path must match the requested working directory.' });
+  }
+  if (value.workspace && value.workspaceAccessMode && value.workspace.accessMode !== value.workspaceAccessMode) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['workspaceAccessMode'], message: 'The workspace access mode must match the workspace binding.' });
+  }
 });
 export type AgentSessionStartInput = z.infer<typeof AgentSessionStartInputSchema>;
 
@@ -101,6 +121,7 @@ export const AgentSessionResumeInputSchema = z.object({
   reference: AgentSessionReferenceSchema,
   projectId: stableId,
   role: z.enum(AGENT_ROLES),
+  workspace: AgentWorkspaceBindingSchema.optional(),
 }).strict();
 export type AgentSessionResumeInput = z.infer<typeof AgentSessionResumeInputSchema>;
 
@@ -163,7 +184,7 @@ export interface AgentProviderAdapter {
   health(): Promise<AgentProviderHealth>;
   capabilities(): Promise<AgentProviderCapabilities>;
   start(input: AgentSessionStartInput): Promise<AgentResult<AgentProviderSession>>;
-  resume(reference: AgentSessionReference): Promise<AgentResult<AgentProviderSession>>;
+  resume(reference: AgentSessionReference, workspace?: AgentWorkspaceBinding): Promise<AgentResult<AgentProviderSession>>;
 }
 
 export interface AgentProviderDiscovery {
@@ -180,6 +201,7 @@ const noCapabilities: AgentProviderCapabilities = {
   questions: false,
   stop: false,
   cancellation: false,
+  workspaceAccessModes: [],
 };
 
 function failure(code: AgentFailureCode, message: string, capability?: string): AgentFailure {
@@ -305,6 +327,10 @@ export class AgentHarness {
     if (parsed.data.kind === 'contextual' && parsed.data.parent.providerId !== providerId) {
       return { ok: false, error: failure('invalid_session_reference', 'A contextual conversation must use the primary session provider.') };
     }
+    const workspaceAccessMode = parsed.data.workspace?.accessMode ?? parsed.data.workspaceAccessMode ?? (parsed.data.role === 'dev' ? 'read_write' : 'read_only');
+    const workspace = parsed.data.workspace ?? (parsed.data.workingDirectory ? { workingDirectory: parsed.data.workingDirectory, accessMode: workspaceAccessMode } : undefined);
+    if (parsed.data.kind === 'primary' && !workspace) return { ok: false, error: failure('invalid_request', 'A primary agent session requires its allocated workspace path.') };
+    const requested = { ...parsed.data, workspaceAccessMode, ...(workspace ? { workspace } : {}) } as AgentSessionStartInput;
     const adapter = this.adapters.get(providerId);
     if (!adapter) return { ok: false, error: failure('provider_unavailable', 'The requested agent provider is not installed.') };
     const gate = await this.openGate(adapter);
@@ -313,8 +339,11 @@ export class AgentHarness {
     if (parsed.data.kind === 'contextual' && !gate.value.concurrentConversations) {
       return { ok: false, error: failure('unsupported_capability', 'This provider cannot run a contextual conversation beside the primary session.', 'concurrentConversations') };
     }
+    if (workspaceAccessMode && !gate.value.workspaceAccessModes.includes(workspaceAccessMode)) {
+      return { ok: false, error: failure('unsupported_capability', `This provider cannot honor ${workspaceAccessMode.replace('_', ' ')} workspace access.`, 'workspaceAccessModes') };
+    }
     let opened: AgentResult<AgentProviderSession>;
-    try { opened = await adapter.start(parsed.data); }
+    try { opened = await adapter.start(requested); }
     catch { return { ok: false, error: failure('start_failed', 'The provider failed to start the agent session.') }; }
     return this.validateOpenedSession(opened, providerId, parsed.data, gate.value, 'start_failed');
   }
@@ -326,14 +355,18 @@ export class AgentHarness {
     if (reference.projectId !== projectId || reference.role !== role) {
       return { ok: false, error: failure('invalid_session_reference', 'The saved provider session does not belong to the selected project and role.') };
     }
+    if (reference.kind === 'primary' && !parsed.data.workspace) return { ok: false, error: failure('invalid_request', 'Resuming a primary agent session requires its exact recorded workspace path.') };
     const adapter = this.adapters.get(reference.providerId);
     if (!adapter) return { ok: false, error: failure('provider_unavailable', 'The provider for this saved session is not installed.') };
     const gate = await this.openGate(adapter);
     if (!gate.ok) return gate;
     if (!gate.value.resume) return { ok: false, error: failure('unsupported_capability', 'This provider cannot resume saved sessions.', 'resume') };
     if (!gate.value.streaming) return { ok: false, error: failure('unsupported_capability', 'This provider cannot stream resumed session events.', 'streaming') };
+    if (parsed.data.workspace && !gate.value.workspaceAccessModes.includes(parsed.data.workspace.accessMode)) {
+      return { ok: false, error: failure('unsupported_capability', `This provider cannot honor ${parsed.data.workspace.accessMode.replace('_', ' ')} workspace access.`, 'workspaceAccessModes') };
+    }
     let opened: AgentResult<AgentProviderSession>;
-    try { opened = await adapter.resume(reference); }
+    try { opened = await adapter.resume(reference, parsed.data.workspace); }
     catch { return { ok: false, error: failure('resume_failed', 'The provider failed to resume the saved session.') }; }
     if (!opened.ok) return { ok: false, error: opened.error.code === 'provider_error' ? failure('resume_failed', 'The provider failed to resume the saved session.') : opened.error };
     const returned = AgentSessionReferenceSchema.safeParse(opened.value.reference);

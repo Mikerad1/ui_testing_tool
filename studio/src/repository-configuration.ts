@@ -8,6 +8,25 @@ export type RepositoryValues = Partial<Record<RepositoryRole, RepositoryValue>>;
 type Remote = { name: string; remote_url: string };
 type Inspection = { remotes: Remote[]; branches: string[]; loading: boolean; error: string };
 type ValidationIssue = { role: RepositoryRole; message: string };
+type ManagedWorktree = {
+  session_id: string;
+  role: 'dev' | 'test_qa' | 'security_qa';
+  repository_role: RepositoryRole;
+  repository_path: string;
+  repository_identity: string;
+  base_commit: string;
+  base_branch: string | null;
+  branch: string | null;
+  worktree_path: string;
+  access_mode: 'read_only' | 'read_write';
+  state: string;
+  health: 'ready' | 'missing' | 'changed' | 'locked' | 'cleanup_pending' | 'removed' | 'failed';
+  head_commit: string | null;
+  dirty: boolean;
+  dirty_count: number;
+  dirty_fingerprint: string | null;
+  notice: string | null;
+};
 
 const roleLabels: Record<RepositoryRole, string> = {
   development: 'Development',
@@ -92,6 +111,55 @@ const emptyInspection = (): Inspection => ({ remotes: [], branches: [], loading:
           }
         </section>
       }
+      <section class="managed-worktrees" aria-labelledby="managed-worktrees-title">
+        <header class="managed-worktrees-head">
+          <div><h3 id="managed-worktrees-title">Managed session worktrees</h3><p>Each session keeps its recorded repository, revision, and workspace. Recovery never replaces a changed worktree.</p></div>
+          <div class="worktree-actions">
+            <button uiButton type="button" (click)="reconcileWorktrees()" [disabled]="worktreesBusy() || busy()">Reconcile records</button>
+            <button uiButton type="button" (click)="refreshWorktrees()" [disabled]="worktreesBusy() || busy()">{{worktreesBusy() ? 'Checking…' : 'Refresh worktrees'}}</button>
+          </div>
+        </header>
+        @if (worktreeError()) { <p class="repository-alert" role="alert">{{worktreeError()}}</p> }
+        @if (worktreeNotice()) { <p class="repository-notice" role="status">{{worktreeNotice()}}</p> }
+        @if (!worktreesBusy() && !worktreeError() && worktrees().length === 0) {
+          <p class="worktree-empty">No session worktrees have been created for this project.</p>
+        }
+        @for (worktree of worktrees(); track worktree.session_id) {
+          <article class="worktree-row" [attr.aria-labelledby]="'worktree-' + worktree.session_id">
+            <div class="worktree-summary">
+              <div><h4 [id]="'worktree-' + worktree.session_id">{{worktreeRoleLabel(worktree.role)}} session</h4><p>Session {{worktree.session_id}}</p></div>
+              <span class="worktree-state" [attr.data-state]="worktree.health">{{worktreeStateLabel(worktree.health)}}</span>
+            </div>
+            <dl class="worktree-details">
+              <div><dt>Repository</dt><dd>{{worktree.repository_role.replace('_', ' ')}} · {{worktree.repository_path}}</dd></div>
+              <div><dt>Base revision</dt><dd><code>{{worktree.base_commit}}</code></dd></div>
+              <div><dt>Branch</dt><dd><code>{{worktree.branch ?? worktree.base_branch ?? 'Detached'}}</code></dd></div>
+              <div><dt>Workspace</dt><dd>{{worktree.worktree_path}}</dd></div>
+              <div><dt>Access</dt><dd>{{worktree.access_mode === 'read_only' ? 'Read only' : 'Read and write'}}</dd></div>
+            </dl>
+            @if (worktree.dirty) { <p class="worktree-dirty" role="status">{{worktree.dirty_count}} uncommitted change{{worktree.dirty_count === 1 ? '' : 's'}} in this worktree.</p> }
+            @if (worktree.notice) { <p class="repository-alert" role="alert">{{worktree.notice}}</p> }
+            <div class="worktree-actions">
+              @if (worktree.health === 'ready') {
+                <button uiButton type="button" (click)="reopenWorktree(worktree)" [disabled]="worktreesBusy()">Recheck original worktree</button>
+              }
+              @if (worktree.health === 'ready' || worktree.health === 'cleanup_pending') {
+                <button uiButton class="worktree-remove" type="button" (click)="beginCleanup(worktree)" [disabled]="worktreesBusy()">Review cleanup</button>
+              }
+            </div>
+            @if (cleanupSessionId() === worktree.session_id) {
+              <section class="worktree-confirm" role="group" [attr.aria-label]="'Confirm cleanup for session ' + worktree.session_id">
+                <p><strong>Remove this worktree?</strong> Session history and its recorded revision will remain available.</p>
+                @if (worktree.dirty) { <p class="worktree-dirty">This will permanently remove {{worktree.dirty_count}} uncommitted change{{worktree.dirty_count === 1 ? '' : 's'}} from <code>{{worktree.worktree_path}}</code>.</p> }
+                <div class="worktree-actions">
+                  <button uiButton type="button" (click)="cancelCleanup()" [disabled]="worktreesBusy()">Keep worktree</button>
+                  <button uiButton class="worktree-remove-confirm" type="button" (click)="confirmCleanup(worktree)" [disabled]="worktreesBusy()">{{worktreesBusy() ? 'Removing…' : 'Remove worktree'}}</button>
+                </div>
+              </section>
+            }
+          </article>
+        }
+      </section>
       @if (standalone) {
         <footer class="repository-footer">
           <p>Credentials stay in Git’s credential helper. Studio stores the checkout path and credential-free remote identity.</p>
@@ -120,9 +188,16 @@ export class RepositoryConfigurationComponent implements OnChanges {
   readonly draftBlocking = signal(false);
   readonly loadedRevision = signal('');
   readonly inspections = signal<Partial<Record<RepositoryRole, Inspection>>>({});
+  readonly worktrees = signal<ManagedWorktree[]>([]);
+  readonly worktreesBusy = signal(false);
+  readonly worktreeError = signal('');
+  readonly worktreeNotice = signal('');
+  readonly cleanupSessionId = signal('');
   private loadedProjectId = '';
+  private loadedWorktreesProjectId = '';
 
   ngOnChanges(): void {
+    if (this.projectId && this.loadedWorktreesProjectId !== this.projectId) void this.refreshWorktrees();
     if (this.standalone) {
       if (this.projectId && this.loadedProjectId !== this.projectId) void this.load();
       return;
@@ -195,7 +270,93 @@ export class RepositoryConfigurationComponent implements OnChanges {
 
   async reload(): Promise<void> {
     this.loadedProjectId = '';
-    await this.load();
+    await Promise.all([this.load(), this.refreshWorktrees()]);
+  }
+
+  worktreeStateLabel(state: ManagedWorktree['health']): string {
+    return ({ ready: 'Ready', missing: 'Missing', changed: 'Needs review', locked: 'Locked', cleanup_pending: 'Cleanup pending', removed: 'Removed', failed: 'Failed' })[state];
+  }
+
+  worktreeRoleLabel(role: ManagedWorktree['role']): string {
+    return role === 'dev' ? 'Development' : role === 'test_qa' ? 'Test QA' : 'Security QA';
+  }
+
+  async refreshWorktrees(): Promise<void> {
+    if (!this.projectId || this.worktreesBusy()) return;
+    this.worktreesBusy.set(true); this.worktreeError.set(''); this.worktreeNotice.set('');
+    try {
+      const response = await fetch(`/studio/api/worktrees?project_id=${encodeURIComponent(this.projectId)}`, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      const result = await response.json() as { project_id?: string; worktrees?: ManagedWorktree[]; message?: string };
+      if (!response.ok || result.project_id !== this.projectId || !Array.isArray(result.worktrees)) throw new Error(result.message ?? 'Could not load managed worktrees for this project.');
+      this.worktrees.set(result.worktrees);
+      this.loadedWorktreesProjectId = this.projectId;
+      this.cleanupSessionId.set('');
+    } catch (error) { this.worktreeError.set(error instanceof Error ? error.message : 'Could not load managed worktrees.'); }
+    finally { this.worktreesBusy.set(false); }
+  }
+
+  async reconcileWorktrees(): Promise<void> {
+    if (this.worktreesBusy()) return;
+    this.worktreesBusy.set(true); this.worktreeError.set(''); this.worktreeNotice.set('');
+    try {
+      const response = await fetch('/studio/api/worktrees/reconcile', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ project_id: this.projectId }),
+      });
+      const result = await response.json() as { project_id?: string; worktrees?: ManagedWorktree[]; message?: string };
+      if (!response.ok || result.project_id !== this.projectId || !Array.isArray(result.worktrees)) throw new Error(result.message ?? 'Worktrees could not be reconciled.');
+      this.cleanupSessionId.set('');
+      this.worktrees.set(result.worktrees);
+      this.worktreeNotice.set('Worktree records were checked. Changed paths were left untouched.');
+    } catch (error) { this.worktreeError.set(error instanceof Error ? error.message : 'Worktrees could not be reconciled.'); }
+    finally { this.worktreesBusy.set(false); }
+  }
+
+  async reopenWorktree(worktree: ManagedWorktree): Promise<void> {
+    if (this.worktreesBusy()) return;
+    this.worktreesBusy.set(true); this.worktreeError.set(''); this.worktreeNotice.set('');
+    try {
+      const response = await fetch('/studio/api/worktrees/reopen', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ project_id: this.projectId, session_id: worktree.session_id }),
+      });
+      const result = await response.json() as { worktree?: ManagedWorktree; message?: string };
+      if (!response.ok || result.worktree?.worktree_path !== worktree.worktree_path) {
+        if (result.worktree) this.worktrees.update(items => items.map(item => item.session_id === worktree.session_id ? result.worktree! : item));
+        throw new Error(result.message ?? 'The original worktree could not be reopened.');
+      }
+      this.worktreesBusy.set(false);
+      await this.refreshWorktrees();
+      this.worktreeNotice.set('The original session worktree is ready at its recorded revision.');
+    } catch (error) { this.worktreeError.set(error instanceof Error ? error.message : 'The original worktree could not be reopened.'); }
+    finally { this.worktreesBusy.set(false); }
+  }
+
+  beginCleanup(worktree: ManagedWorktree): void { this.cleanupSessionId.set(worktree.session_id); this.worktreeError.set(''); this.worktreeNotice.set(''); }
+  cancelCleanup(): void { this.cleanupSessionId.set(''); }
+
+  async confirmCleanup(worktree: ManagedWorktree): Promise<void> {
+    if (this.worktreesBusy()) return;
+    this.worktreesBusy.set(true); this.worktreeError.set(''); this.worktreeNotice.set('');
+    try {
+      const response = await fetch('/studio/api/worktrees/cleanup', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ project_id: this.projectId, session_id: worktree.session_id, confirmed: true, ...(worktree.dirty_fingerprint ? { dirty_fingerprint: worktree.dirty_fingerprint } : {}) }),
+      });
+      const result = await response.json() as { worktree?: ManagedWorktree; message?: string };
+      if (!response.ok || !result.worktree) {
+        if (result.worktree) {
+          this.worktrees.update(items => items.map(item => item.session_id === worktree.session_id ? result.worktree! : item));
+          this.cleanupSessionId.set('');
+        }
+        throw new Error(result.message ?? 'The worktree was not removed. Review its latest state before trying again.');
+      }
+      this.cleanupSessionId.set('');
+      this.worktreesBusy.set(false);
+      await this.refreshWorktrees();
+      this.worktreeNotice.set('The worktree was removed. Session metadata and revision history were kept.');
+    } catch (error) { this.worktreeError.set(error instanceof Error ? error.message : 'The worktree was not removed.'); }
+    finally { this.worktreesBusy.set(false); }
   }
 
   private async load(): Promise<void> {

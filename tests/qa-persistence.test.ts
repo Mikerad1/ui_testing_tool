@@ -51,6 +51,7 @@ function assertQaError(operation: () => unknown, code: string): void {
 }
 
 function dropQaTables(database: Database.Database): void {
+  database.exec('DROP TABLE IF EXISTS session_worktrees');
   database.exec('DROP TABLE IF EXISTS workflow_run_state');
   const tables = [
     'qa_execution_reconciliations',
@@ -73,7 +74,7 @@ function dropQaTables(database: Database.Database): void {
   ];
   for (const table of tables) database.exec('DROP TABLE IF EXISTS ' + table);
   database.exec('DROP TABLE IF EXISTS dev_history');
-  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25,26,27)').run();
+  database.prepare('DELETE FROM schema_migrations WHERE version IN (19,20,21,22,23,24,25,26,27,28)').run();
 }
 
 function decisionFor(runId: string, scenarios: readonly Scenario[], suffix: string): Decision {
@@ -161,7 +162,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
   let store: Store | undefined;
   try {
     store = new Store(f.filename, 'storefront');
-    assert.equal(CURRENT_SCHEMA_VERSION, 27);
+    assert.equal(CURRENT_SCHEMA_VERSION, 28);
     store.createRun('memory-run');
     const nodeCount = (store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count;
     store.close();
@@ -179,7 +180,7 @@ test('schema v19 upgrades atomically and rolls back a failed QA migration', asyn
     native.close();
 
     store = await Store.open(f.filename, 'storefront');
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 27);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 28);
     assert.equal((store.db.prepare('SELECT count(*) count FROM nodes WHERE project_id=?').get('storefront') as { count: number }).count, nodeCount);
     assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_runs'").get());
   } finally {
@@ -208,7 +209,7 @@ test('schema v20 host-generation and Xray migration is atomic and restart-safe',
     store = await Store.open(f.filename, 'storefront');
     assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_xray_imports'").get() !== undefined, true);
     assert.equal((store.db.prepare("SELECT count(*) count FROM pragma_table_info('qa_runs') WHERE name='host_generation_pending'").get() as { count: number }).count, 1);
-    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 27);
+    assert.equal((store.db.prepare('SELECT max(version) version FROM schema_migrations').get() as { version: number }).version, 28);
   } finally {
     store?.close();
     await rm(f.directory, { recursive: true, force: true });
@@ -222,7 +223,7 @@ test('schema v24 adds Playwright history to an existing v23 database', async () 
     const { runId } = await prepareApprovedRun(store, 'playwright-v23');
     store.close();
     const old = new Database(filename);
-    old.exec('ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DROP TABLE dev_history; DROP TABLE qa_jira_test_issues; DROP TABLE qa_forge_context; DELETE FROM schema_migrations WHERE version IN (24,25,26,27)');
+    old.exec('DROP TABLE session_worktrees; ALTER TABLE qa_execution_attempts DROP COLUMN playwright_followup_json; DROP TABLE dev_history; DROP TABLE qa_jira_test_issues; DROP TABLE qa_forge_context; DELETE FROM schema_migrations WHERE version IN (24,25,26,27,28)');
     old.close();
     const upgraded = await Store.open(filename, project.project_id, project.environment_id);
     try {
@@ -617,7 +618,7 @@ test('Studio QA History preserves partial attempts, multiple stories and recorde
   } finally { store.close(); }
 });
 
-test('v27 migrates without losing QA runs and Jira creation claims survive restart', async () => {
+test('v28 migrates without losing QA runs or Jira creation claims', async () => {
   const { filename, directory } = await fixture();
   let store: Store | undefined;
   try {
@@ -626,10 +627,11 @@ test('v27 migrates without losing QA runs and Jira creation claims survive resta
     store.close();
     store = undefined;
     const old = new Database(filename);
-    try { old.exec('DROP TABLE qa_jira_test_issues; DELETE FROM schema_migrations WHERE version=27'); }
+    try { old.exec('DROP TABLE session_worktrees; DELETE FROM schema_migrations WHERE version=28'); }
     finally { old.close(); }
     store = await Store.open(filename, project.project_id, project.environment_id);
     const destination = 'https://fixture.atlassian.net/SHOP';
+    assert(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_worktrees'").get(), 'the v28 worktree table is installed');
     assert(store.qa.claimJiraTestIssue(project, runId, destination, 'first', '10001'));
     assert(store.qa.claimJiraTestIssue(project, runId, destination, 'rejected', '10002'));
     store.qa.settleJiraTestIssue(project, runId, destination, 'rejected', '10002', null);

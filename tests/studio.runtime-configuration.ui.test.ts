@@ -46,7 +46,7 @@ test('runtime configuration workbench previews changes before applying through t
     await field.fill('0');
     await page.getByRole('button', { name: 'Review diff & impact' }).click();
     await page.getByRole('button', { name: 'Apply reviewed changes' }).click();
-    await page.locator('.runtime-panel [role=alert]').waitFor();
+    await page.locator('.runtime-panel .runtime-alert[role=alert]').waitFor();
     assert.equal(await field.inputValue(), '0', 'validation leaves the edit available for correction');
     assert.equal((await loadConfig(configPath, { loadEnv: false })).config.server.port, port);
     const newPort = port === 7318 ? 7319 : 7318;

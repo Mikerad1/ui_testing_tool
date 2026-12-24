@@ -38,6 +38,42 @@ test('provider discovery reports availability and capabilities without hiding au
   assert.equal(providers[3]?.capabilities.streaming, false);
 });
 
+test('workspace paths and access modes reach providers, and unsupported read-only workspaces fail before start', async () => {
+  const missingWorkspaceProvider = new FakeAgentProviderAdapter({ id: 'missing-workspace' });
+  const missingWorkspace = await new AgentHarness([missingWorkspaceProvider]).start('missing-workspace', {
+    projectId: 'project-a', role: 'dev', kind: 'primary', task: 'Start without an allocated workspace.',
+  });
+  assert.equal(missingWorkspace.ok, false);
+  if (!missingWorkspace.ok) assert.equal(missingWorkspace.error.code, 'invalid_request');
+  assert.equal(missingWorkspaceProvider.started.length, 0);
+
+  const unsupported = new FakeAgentProviderAdapter({ id: 'unsupported', capabilities: { workspaceAccessModes: ['read_write'] } });
+  const rejected = await new AgentHarness([unsupported]).start('unsupported', {
+    projectId: 'project-a', role: 'test_qa', kind: 'primary', task: 'Inspect the isolated snapshot.',
+    workspace: { workingDirectory: '/managed/project-a/qa-1', accessMode: 'read_only' },
+  });
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) assert.equal(rejected.error.code, 'unsupported_capability');
+  assert.equal(unsupported.started.length, 0);
+
+  const adapter = new FakeAgentProviderAdapter({ id: 'codex' });
+  const harness = new AgentHarness([adapter]);
+  const opened = await harness.start('codex', {
+    projectId: 'project-a', role: 'test_qa', kind: 'primary', task: 'Inspect the isolated snapshot.',
+    workspace: { workingDirectory: '/managed/project-a/qa-1', accessMode: 'read_only' },
+  });
+  assert.equal(opened.ok, true);
+  assert.deepEqual(adapter.started[0]?.workspace, { workingDirectory: '/managed/project-a/qa-1', accessMode: 'read_only' });
+  if (!opened.ok) return;
+  const missingResume = await harness.resume({ reference: opened.value.reference, projectId: 'project-a', role: 'test_qa' });
+  assert.equal(missingResume.ok, false);
+  if (!missingResume.ok) assert.equal(missingResume.error.code, 'invalid_request');
+  assert.equal(adapter.resumed.length, 0);
+  const resumed = await harness.resume({ reference: opened.value.reference, projectId: 'project-a', role: 'test_qa', workspace: { workingDirectory: '/managed/project-a/qa-1', accessMode: 'read_only' } });
+  assert.equal(resumed.ok, true);
+  assert.deepEqual(adapter.resumedWorkspaces[0], { workingDirectory: '/managed/project-a/qa-1', accessMode: 'read_only' });
+});
+
 test('a primary session starts, streams, stops as resumable, and resumes from a serialized reference', async () => {
   const adapter = new FakeAgentProviderAdapter({
     id: 'codex',
@@ -72,7 +108,7 @@ test('a primary session starts, streams, stops as resumable, and resumes from a 
 
   const serialized = JSON.parse(JSON.stringify(opened.value.reference));
   assert.deepEqual(AgentSessionReferenceSchema.parse(serialized), opened.value.reference);
-  const resumed = await harness.resume({ reference: serialized, projectId: 'project-a', role: 'dev' });
+  const resumed = await harness.resume({ reference: serialized, projectId: 'project-a', role: 'dev', workspace: { workingDirectory: '/work/project-a', accessMode: 'read_write' } });
   assert.equal(resumed.ok, true);
   assert.equal(adapter.resumed.length, 1);
   assert.deepEqual(adapter.resumed[0], serialized);
@@ -168,7 +204,7 @@ test('resume and interaction methods report unsupported capabilities explicitly'
   assert.equal(!stop.ok && stop.error.capability, 'stop');
   assert.equal(!cancel.ok && cancel.error.capability, 'cancellation');
 
-  const resume = await harness.resume({ reference: opened.value.reference, projectId: 'project-a', role: 'dev' });
+  const resume = await harness.resume({ reference: opened.value.reference, projectId: 'project-a', role: 'dev', workspace: { workingDirectory: '/work/project-a', accessMode: 'read_write' } });
   assert.equal(resume.ok, false);
   if (!resume.ok) {
     assert.equal(resume.error.code, 'unsupported_capability');
@@ -206,7 +242,7 @@ test('duplicate provider registrations and invalid contextual scope are rejected
   assert.equal(invalidSide.ok, false);
   if (!invalidSide.ok) assert.equal(invalidSide.error.code, 'invalid_request');
   assert.equal(adapter.started.length, 1);
-  const invalidResume = await harness.resume({ reference: primary.value.reference, projectId: 'project-b', role: 'dev' });
+  const invalidResume = await harness.resume({ reference: primary.value.reference, projectId: 'project-b', role: 'dev', workspace: { workingDirectory: '/work/project-a', accessMode: 'read_write' } });
   assert.equal(invalidResume.ok, false);
   if (!invalidResume.ok) assert.equal(invalidResume.error.code, 'invalid_session_reference');
   assert.equal(adapter.resumed.length, 0);

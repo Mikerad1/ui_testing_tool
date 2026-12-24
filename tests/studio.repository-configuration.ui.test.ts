@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { loadConfig } from '../src/config/config.js';
 import { normalizeRepositoryRemoteIdentity } from '../src/config/repositories.js';
+import { Store } from '../src/memory/store.js';
 import { serve, type ServeProject } from '../src/mcp/server.js';
 
 const freePort = async () => {
@@ -32,20 +33,22 @@ test('repository setup, replacement, clearing and validation errors work in Stud
   execFileSync('git', ['clone', remoteUrl, replacement], { stdio: 'ignore' });
 
   const projects: ServeProject[] = [];
+  const stores: Store[] = [];
   for (const [id, name] of [['demo', 'Demo'], ['other', 'Other']] as const) {
     const projectRoot = path.join(root, id), knowledgeRoot = path.join(projectRoot, 'knowledge'), configPath = path.join(projectRoot, 'umb.config.yaml');
     await mkdir(knowledgeRoot, { recursive: true });
     await writeFile(path.join(knowledgeRoot, 'app.yaml'), `schema_version: 1\nkind: application\nid: ${id}-app\nname: ${name} app\n`);
     await writeFile(configPath, `version: 1\nproject: {id: ${id}, name: ${name}, base_url: http://127.0.0.1:3000}\nserver: {auth: {mode: none}}\nknowledge: {path: ./knowledge}\n`);
     const config = (await loadConfig(configPath, { loadEnv: false })).config;
-    projects.push({ config, store: {} as any, projectRoot, configPath, knowledgeRoot, createBrowser: () => ({} as any) });
+    const store = new Store(path.join(projectRoot, 'memory.sqlite'), id); stores.push(store);
+    projects.push({ config, store, projectRoot, configPath, knowledgeRoot, createBrowser: () => ({} as any) });
   }
   const port = await freePort(), origin = `http://127.0.0.1:${port}`, operatorCode = 'repository-ui-code';
   projects[0]!.config.server.port = port;
   const studioRoot = path.resolve('dist/studio/browser');
   let stop: (() => Promise<void>) | undefined, browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   try {
-    stop = await serve(projects[0]!.config, {} as any, {} as any, { projects, studioRoot, studioOperatorCode: operatorCode });
+    stop = await serve(projects[0]!.config, stores[0]!, {} as any, { projects, studioRoot, studioOperatorCode: operatorCode, sessionWorktreeRoot: path.join(root, 'managed-worktrees') });
     browser = await chromium.launch({ headless: true, ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     page.setDefaultTimeout(6000);
@@ -57,6 +60,8 @@ test('repository setup, replacement, clearing and validation errors work in Stud
     await page.getByRole('button', { name: 'Configure repositories' }).click();
     const setup = page.locator('umb-repository-configuration');
     await setup.getByLabel('Local checkout path').waitFor({ state: 'visible' });
+    await setup.getByRole('heading', { name: 'Managed session worktrees' }).waitFor();
+    await setup.getByText('No session worktrees have been created for this project.').waitFor();
 
     const developmentPath = setup.getByLabel('Local checkout path');
     await developmentPath.fill(badCheckout);
@@ -92,6 +97,34 @@ test('repository setup, replacement, clearing and validation errors work in Stud
     assert.equal(savedSetup?.development?.path, checkout);
     assert.equal(savedSetup?.test_qa?.remote_url, remoteUrl);
     assert.equal((await loadConfig(projects[0]!.configPath!, { loadEnv: false })).config.repositories, undefined, 'repository setup stays isolated to the chosen project');
+
+    const sessionId = '98cc21df-42e2-4f3b-b462-038b08bf3e5d';
+    const created = await page.evaluate(async id => {
+      const response = await fetch('/studio/api/worktrees/allocate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: 'other', session_id: id, role: 'dev' }) });
+      return { status: response.status, body: await response.json() as any };
+    }, sessionId);
+    assert.equal(created.status, 201);
+    const worktreePath = created.body.worktree.worktree_path as string;
+    await writeFile(path.join(worktreePath, 'uncommitted-review.txt'), 'must be disclosed before cleanup\n');
+    await setup.getByRole('button', { name: 'Refresh worktrees' }).click();
+    const worktreeRow = setup.locator('.worktree-row').filter({ hasText: sessionId });
+    await worktreeRow.getByRole('heading', { name: 'Development session' }).waitFor();
+    await worktreeRow.getByText(worktreePath, { exact: true }).waitFor();
+    await worktreeRow.getByRole('button', { name: 'Review cleanup' }).click();
+    await worktreeRow.getByText(/permanently remove 1 uncommitted change/).waitFor();
+    await writeFile(path.join(worktreePath, 'uncommitted-review.txt'), 'changed after the first cleanup review\n');
+    await worktreeRow.getByRole('button', { name: 'Remove worktree' }).click();
+    await setup.getByRole('alert').filter({ hasText: 'changed after the cleanup review' }).waitFor();
+    await worktreeRow.getByRole('group').waitFor({ state: 'hidden' });
+    await worktreeRow.getByRole('button', { name: 'Review cleanup' }).click();
+    await worktreeRow.getByText(/permanently remove 1 uncommitted change/).waitFor();
+    await worktreeRow.getByRole('button', { name: 'Remove worktree' }).click();
+    await setup.getByRole('status').filter({ hasText: 'The worktree was removed' }).waitFor();
+    await worktreeRow.getByText('Removed', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'managed worktree details have no horizontal overflow on mobile');
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    if (process.env.UMB_STUDIO_SCREENSHOT_DIR) await setup.screenshot({ path: path.join(process.env.UMB_STUDIO_SCREENSHOT_DIR, 'repository-worktrees.png'), fullPage: true });
 
     await page.getByRole('button', { name: 'Open project' }).click();
     await page.getByRole('link', { name: 'Runtime config' }).click();
@@ -135,5 +168,5 @@ test('repository setup, replacement, clearing and validation errors work in Stud
     assert.deepEqual(clearBody.clear_paths, ['repositories'], 'clearing the last repository sends the repository clear path');
     assert.equal((await loadConfig(projects[1]!.configPath!, { loadEnv: false })).config.repositories, undefined, 'clearing the last repository removes the optional map');
     await page.close();
-  } finally { await browser?.close(); await stop?.(); await rm(root, { recursive: true, force: true }); }
+  } finally { await browser?.close(); await stop?.(); for (const store of stores) store.close(); await rm(root, { recursive: true, force: true }); }
 });

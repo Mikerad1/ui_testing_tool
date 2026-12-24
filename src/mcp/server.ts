@@ -40,6 +40,7 @@ import { applyCompatibleRuntimeConfig, applyRuntimeEditsToYaml, broadensQaAccess
 import { applyCoordinationRulesToYaml, DEFAULT_COORDINATION_PATH, readCoordinationConfig } from '../studio/coordination-config.js';
 import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstanceManifest } from '../studio/instance-config.js';
 import { inspectRepository, snapshotProjectRepositories, validateProjectRepositories } from '../studio/repositories.js';
+import { SessionWorktreeError, SessionWorktreeManager } from '../studio/session-worktrees.js';
 import { buildFlowBundle, buildFlowGroupBundle, importFlowBundle, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
 import { MAX_GROUP_BUNDLE_BYTES } from '../knowledge/flow-groups.js';
 import { buildDiscoveredScreen, type DiscoveredScreen, type RawChoiceGroup } from '../studio/discovery.js';
@@ -115,7 +116,7 @@ async function readJsonBody(req: IncomingMessage,limit=MAX_BODY): Promise<unknow
 function stableJson(value:unknown):string{if(Array.isArray(value))return`[${value.map(stableJson).join(',')}]`;if(value&&typeof value==='object')return`{${Object.keys(value as Record<string,unknown>).sort().map(key=>`${JSON.stringify(key)}:${stableJson((value as Record<string,unknown>)[key])}`).join(',')}}`;return JSON.stringify(value);}
 function reply(res: ServerResponse, status: number, message: string) { if (!res.headersSent) { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(message); } }
 
-export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;studioBrowserDataDir?:string;quietStudio?:boolean;onSessionCountChange?:(count:number)=>void;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean;/** Test harness only: pause preparation after an exclusive flow-test reservation is acquired. Never configured from Studio or project YAML. */studioFlowTestPreparationGate?:()=>Promise<void>};
+export type ServeOptions={stdio?:boolean;idleTimeoutMs?:number;applicationReady?:boolean;approver?:(prompt:string)=>Promise<boolean>;knowledgeRoot?:string;projectRoot?:string;configPath?:string;instanceManifestPath?:string;instanceProjectPaths?:string[];learningWriter?:LearningWriter;watchKnowledge?:boolean;deferredKnowledge?:ReadonlySet<string>;watcherFactory?:(root:string,listener:KnowledgeWatchEvent)=>KnowledgeWatchHandle;watchDebounceMs?:number;jiraFetch?:typeof fetch;projects?:ServeProject[];maxBrowserContexts?:number;qaWorkflowProvider?:(project:ServeProject)=>QaMcpWorkflowPort|undefined;qaHostAuthorization?:(input:QaMcpHostAuthorizationRequest)=>Promise<import('../qa/mcp.js').QaMcpHostAuthorization|undefined>;qaRuntimeOverrides?:QaRuntimeOverrides|((project:ServeProject)=>QaRuntimeOverrides);qaProfile?:'workflow'|'legacy';studioRoot?:string;studioOperatorCode?:string;studioBrowserDataDir?:string;sessionWorktreeRoot?:string;quietStudio?:boolean;onSessionCountChange?:(count:number)=>void;/** Test harness only: permit headless Chromium for controlled local fixture tests. Never configured from the Studio API or project YAML. */studioAllowHeadlessRecordingTests?:boolean;/** Test harness only: pause preparation after an exclusive flow-test reservation is acquired. Never configured from Studio or project YAML. */studioFlowTestPreparationGate?:()=>Promise<void>};
 
 type StudioRecordingBrowser={id:string;sessionBrowser:BrowserController;selectedProject:ServeProject;closed:boolean;browserOperations:0;operatorOwned:true;profileLease?:StudioBrowserProfileLease;sessionNotice?:string};
 type StudioPendingBrowserCleanup={sessionBrowser:BrowserController;selectedProject:ServeProject;profileLease?:StudioBrowserProfileLease;sessionNotice:string};
@@ -212,6 +213,14 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   }
   const coordinationEntries=await Promise.all(projects.map(async project=>({projectId:project.config.project.id,rules:await CoordinationRules.load(project)})));
   const coordination=new CoordinationManager(coordinationEntries,multiProject);
+  const sessionWorktreeManagers=new Map<string,SessionWorktreeManager>();
+  const sessionWorktreeManager=(project:ServeProject):SessionWorktreeManager|undefined=>{
+    const existing=sessionWorktreeManagers.get(project.config.project.id);if(existing)return existing;
+    const worktreeStore=(project.store as Store&{sessionWorktrees?:Store['sessionWorktrees']}).sessionWorktrees;
+    if(!worktreeStore)return;
+    const manager=new SessionWorktreeManager(worktreeStore,project.config.project.id,coordination,options.sessionWorktreeRoot);
+    sessionWorktreeManagers.set(project.config.project.id,manager);return manager;
+  };
   const maxBrowserContexts=options.maxBrowserContexts??8;
   if(!Number.isInteger(maxBrowserContexts)||maxBrowserContexts<1||maxBrowserContexts>64)throw Error('maxBrowserContexts must be an integer from 1 to 64');
   let activeBrowserContexts=0;
@@ -1793,6 +1802,68 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
             }catch(error){
               const safe=error as {code?:string;message?:string};
               studioJson(res,422,{error:safe.code??'repository_invalid',message:safe.message??'Git could not inspect this repository.'});return;
+            }
+          }
+          if(requestPath==='/studio/api/worktrees'&&req.method==='GET'){
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const url=new URL(req.url??'/studio/api/worktrees','http://localhost'),projectId=url.searchParams.get('project_id')??auth.selectedProjectId;
+            const project=projectId?projectById.get(projectId):undefined;
+            if(!project){studioJson(res,409,{error:'project_selection_required',message:'Select or choose the project whose worktrees you want to inspect.'});return;}
+            const manager=sessionWorktreeManager(project);
+            if(!manager){studioJson(res,503,{error:'worktree_store_unavailable',message:'Session worktree storage is unavailable for this project.'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
+            try{
+              const worktrees=await manager.list();
+              if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while worktrees were being inspected. Refresh the project.'});return;}
+              studioJson(res,200,{project_id:projectId,worktrees});return;
+            }catch(error){studioJson(res,error instanceof SessionWorktreeError?error.status:500,{error:error instanceof SessionWorktreeError?error.code:'worktree_inspection_failed',message:error instanceof SessionWorktreeError?error.message:'Session worktrees could not be inspected.'});return;}
+          }
+          if(req.method==='POST'&&['/studio/api/worktrees/allocate','/studio/api/worktrees/reopen','/studio/api/worktrees/reconcile','/studio/api/worktrees/cleanup'].includes(requestPath)){
+            if(!requireSameOriginWrite())return;
+            const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            let raw:unknown;try{raw=await readJsonBody(req,16*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'The worktree request is invalid or too large.'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
+            const projectIdSchema=z.string().trim().min(1).max(120);
+            const common=z.object({project_id:projectIdSchema}).strict();
+            const projectId=(raw&&typeof raw==='object'&&!Array.isArray(raw)?(raw as Record<string,unknown>).project_id:undefined);
+            if(typeof projectId!=='string'||!projectIdSchema.safeParse(projectId).success){studioJson(res,400,{error:'invalid_request',message:'Choose a valid project before managing its worktrees.'});return;}
+            const project=projectById.get(projectId);
+            if(!project){studioJson(res,404,{error:'project_not_found',message:'That project is not available in this local instance.'});return;}
+            const manager=sessionWorktreeManager(project);
+            if(!manager){studioJson(res,503,{error:'worktree_store_unavailable',message:'Session worktree storage is unavailable for this project.'});return;}
+            const stillAuthorized=()=>studioAuthCurrent(auth,authId,selectionRevision);
+            try{
+              if(requestPath==='/studio/api/worktrees/allocate'){
+                const request=z.object({project_id:projectIdSchema,session_id:z.string().uuid(),role:z.enum(['dev','test_qa','security_qa']),source_session_id:z.string().uuid().optional(),approved_target_worktree:z.boolean().optional()}).strict().safeParse(raw);
+                if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Choose a valid session and role for the worktree.'});return;}
+                if(!stillAuthorized()){studioJson(res,401,{error:'unauthorized'});return;}
+                const {project_id:_,...input}=request.data;
+                const worktree=await manager.allocate(project.config,input);
+                if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'Studio changed while the worktree was being prepared. Its recorded state is available for recovery.'});return;}
+                studioJson(res,201,{project_id:projectId,worktree,workspace:{working_directory:worktree.worktree_path,access_mode:worktree.access_mode}});return;
+              }
+              if(requestPath==='/studio/api/worktrees/reopen'){
+                const request=common.extend({session_id:z.string().uuid()}).strict().safeParse(raw);
+                if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Choose a valid session worktree to reopen.'});return;}
+                const worktree=await manager.reopen(request.data.session_id);
+                if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'Studio changed while the worktree was being checked. Refresh the project.'});return;}
+                studioJson(res,200,{project_id:projectId,worktree,workspace:{working_directory:worktree.worktree_path,access_mode:worktree.access_mode}});return;
+              }
+              if(requestPath==='/studio/api/worktrees/reconcile'){
+                const request=common.safeParse(raw);
+                if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Choose a valid project to reconcile.'});return;}
+                const worktrees=await manager.reconcile();
+                if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'Studio changed while worktrees were being reconciled. Refresh the project.'});return;}
+                studioJson(res,200,{project_id:projectId,worktrees});return;
+              }
+              const request=common.extend({session_id:z.string().uuid(),confirmed:z.boolean(),dirty_fingerprint:z.string().regex(/^[a-f0-9]{64}$/i).optional()}).strict().safeParse(raw);
+              if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Review the exact worktree and confirm its cleanup.'});return;}
+              const worktree=await manager.cleanup(request.data.session_id,request.data.confirmed,request.data.dirty_fingerprint);
+              if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'Studio changed while cleanup was running. Refresh to inspect the recorded state.'});return;}
+              studioJson(res,200,{project_id:projectId,worktree});return;
+            }catch(error){
+              const safe=error instanceof SessionWorktreeError?error:undefined;
+              studioJson(res,safe?.status??500,{error:safe?.code??'worktree_operation_failed',message:safe?.message??'The worktree operation did not complete. Its files were preserved for review.',...(safe?.snapshot?{worktree:safe.snapshot}:{})});return;
             }
           }
           if(req.method==='GET'&&requestPath==='/studio/api/runtime-config'){
