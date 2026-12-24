@@ -14,10 +14,12 @@ The PR advanced the QA database through migrations 26 and 27. Migration 26 adds 
 
 Provider-owned session and conversation IDs are opaque, serializable references. A contextual conversation records its primary parent and has its own conversation ID. Callers supply the currently selected project and role when resuming; the harness rejects mismatched references. It also requires streaming for sessions and resume support to resume a saved reference, and rejects contextual sessions unless the provider reports concurrent conversation support. Provider health distinguishes available, unavailable, and authentication-required states. Provider-facing inputs and references contain no credential fields.
 
+The optional workspace binding carries the exact working directory and `read_only` or `read_write` access mode into provider start and resume calls. The harness checks `workspaceAccessModes` before invoking an adapter; a provider that cannot honor the requested mode is rejected before it starts. Dev defaults to read/write, and Test QA and Security QA default to read-only. Resume callers pass the binding returned when reopening the durable session worktree.
+
 Stopping reports an interrupted session and whether its reference can be resumed. Cancelling reports a cancelled session and separately reports resumability. Approval and question responses are explicit typed operations; unsupported provider capabilities return a structured failure.
 
 `FakeAgentProviderAdapter` supplies deterministic lifecycle, event, interaction, capability, and failure behavior for contract tests. It does not call a model or external service.
 
 ## Compatibility boundary
 
-The harness is not wired into the existing standalone Test QA tools, CLI skill installation, or `dev_run_record`. Provider adapters and session/worktree persistence belong to their follow-up implementation work. Session UI and side-chat presentation remain outside this ticket.
+This contract does not change the existing standalone Test QA tools, CLI skill installation, or `dev_run_record`. Real Codex, Copilot, and Claude Code adapters remain in their provider tickets. The focused worktree recovery panel does not provide session grouping or side-chat presentation; those remain in the Sessions workbench ticket.

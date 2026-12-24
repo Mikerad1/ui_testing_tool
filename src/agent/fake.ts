@@ -16,6 +16,7 @@ import {
   AgentSessionStartInput,
   AgentSessionStartInputSchema,
   AgentSessionTermination,
+  AgentWorkspaceBinding,
 } from './harness.js';
 
 export interface FakeAgentProviderOptions {
@@ -35,6 +36,7 @@ export class FakeAgentProviderAdapter implements AgentProviderAdapter {
   readonly capabilityResult: AgentProviderCapabilities;
   readonly started: AgentSessionStartInput[] = [];
   readonly resumed: AgentSessionReference[] = [];
+  readonly resumedWorkspaces: Array<AgentWorkspaceBinding | undefined> = [];
   readonly messages: string[] = [];
   readonly responses: Array<{ reference: AgentSessionReference; response: AgentInteractionResponse }> = [];
   private sessionSequence = 0;
@@ -50,6 +52,7 @@ export class FakeAgentProviderAdapter implements AgentProviderAdapter {
       questions: true,
       stop: true,
       cancellation: true,
+      workspaceAccessModes: ['read_only', 'read_write'],
       ...options.capabilities,
     });
     if (options.startFailure) AgentFailureSchema.parse(options.startFailure);
@@ -83,9 +86,10 @@ export class FakeAgentProviderAdapter implements AgentProviderAdapter {
     return { ok: true, value: this.makeSession(reference, this.options.events ?? []) };
   }
 
-  async resume(reference: AgentSessionReference): Promise<AgentResult<AgentProviderSession>> {
+  async resume(reference: AgentSessionReference, workspace?: AgentWorkspaceBinding): Promise<AgentResult<AgentProviderSession>> {
     if (this.options.resumeFailure) return { ok: false, error: this.options.resumeFailure };
     this.resumed.push(reference);
+    this.resumedWorkspaces.push(workspace);
     return { ok: true, value: this.makeSession(reference, this.options.resumeEvents ?? []) };
   }
 

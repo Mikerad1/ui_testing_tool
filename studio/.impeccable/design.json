@@ -1,0 +1,427 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-23T13:40:02Z",
+  "title": "Design System: UMB Studio",
+  "extensions": {
+    "colorMeta": {
+      "field-paper": {
+        "role": "neutral",
+        "displayName": "Field Paper",
+        "canonical": "#f6f7f3",
+        "tonalRamp": [
+          "#0b0b0b",
+          "#212221",
+          "#3a3a3a",
+          "#555555",
+          "#717171",
+          "#8f8f8e",
+          "#bdbebd",
+          "#eeeeee"
+        ]
+      },
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Working Canvas",
+        "canonical": "#f8f9f5",
+        "tonalRamp": [
+          "#0b0b0b",
+          "#212221",
+          "#3a3a3a",
+          "#555555",
+          "#717171",
+          "#8f8f8e",
+          "#bdbebd",
+          "#eeeeee"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "White Surface",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#0b0b0b",
+          "#222222",
+          "#3a3a3a",
+          "#555555",
+          "#717171",
+          "#8f8f8f",
+          "#bebebe",
+          "#eeeeee"
+        ]
+      },
+      "subtle": {
+        "role": "neutral",
+        "displayName": "Soft Neutral",
+        "canonical": "#edf0e8",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#212221",
+          "#3a3b39",
+          "#555554",
+          "#717270",
+          "#8f8f8e",
+          "#bdbebc",
+          "#eeefed"
+        ]
+      },
+      "trail-ink": {
+        "role": "neutral",
+        "displayName": "Trail Ink",
+        "canonical": "#17211b",
+        "tonalRamp": [
+          "#0a0c0b",
+          "#202221",
+          "#393b3a",
+          "#545654",
+          "#707271",
+          "#8d908e",
+          "#bcbebd",
+          "#edefed"
+        ]
+      },
+      "muted-ink": {
+        "role": "neutral",
+        "displayName": "Quiet Ink",
+        "canonical": "#5e6961",
+        "tonalRamp": [
+          "#0a0c0a",
+          "#202221",
+          "#393b3a",
+          "#545654",
+          "#707271",
+          "#8e908e",
+          "#bcbebd",
+          "#edefed"
+        ]
+      },
+      "divider": {
+        "role": "neutral",
+        "displayName": "Map Line",
+        "canonical": "#d8ddd5",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#212221",
+          "#3a3b3a",
+          "#555554",
+          "#717270",
+          "#8e8f8e",
+          "#bdbebc",
+          "#eeefed"
+        ]
+      },
+      "control-border": {
+        "role": "neutral",
+        "displayName": "Control Border",
+        "canonical": "#898e85",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#212221",
+          "#3a3b39",
+          "#555554",
+          "#717270",
+          "#8e8f8e",
+          "#bdbebc",
+          "#eeefed"
+        ]
+      },
+      "route-violet": {
+        "role": "primary",
+        "displayName": "Route Violet",
+        "canonical": "#6429b5",
+        "tonalRamp": [
+          "#100028",
+          "#2b0059",
+          "#49008f",
+          "#6429b5",
+          "#804cd7",
+          "#9d6cfa",
+          "#c4aeff",
+          "#f0ebff"
+        ]
+      },
+      "route-violet-hover": {
+        "role": "primary",
+        "displayName": "Route Violet Deep",
+        "canonical": "#502091",
+        "tonalRamp": [
+          "#100028",
+          "#2b0059",
+          "#471783",
+          "#6236a7",
+          "#7e55c8",
+          "#9b74e9",
+          "#c5aeff",
+          "#f0ebff"
+        ]
+      },
+      "route-violet-pale": {
+        "role": "primary",
+        "displayName": "Route Violet Wash",
+        "canonical": "#f0eaf8",
+        "tonalRamp": [
+          "#0c0a10",
+          "#232028",
+          "#3d3843",
+          "#58535e",
+          "#746f7b",
+          "#928c99",
+          "#c0bbc6",
+          "#f0edf5"
+        ]
+      },
+      "info-blue": {
+        "role": "info",
+        "displayName": "Information Blue",
+        "canonical": "#1f5b75",
+        "tonalRamp": [
+          "#000d15",
+          "#002635",
+          "#004158",
+          "#215c77",
+          "#407a95",
+          "#5e98b4",
+          "#96c6de",
+          "#dbf3ff"
+        ]
+      },
+      "info-pale": {
+        "role": "info",
+        "displayName": "Information Wash",
+        "canonical": "#e7f2f6",
+        "tonalRamp": [
+          "#070c0e",
+          "#1c2325",
+          "#343c3f",
+          "#4e575a",
+          "#6a7377",
+          "#879195",
+          "#b7bfc3",
+          "#e9f0f2"
+        ]
+      },
+      "positive-green": {
+        "role": "positive",
+        "displayName": "Waypoint Green",
+        "canonical": "#176637",
+        "tonalRamp": [
+          "#001004",
+          "#002a11",
+          "#004721",
+          "#166637",
+          "#398352",
+          "#58a26f",
+          "#93cea3",
+          "#d0fbda"
+        ]
+      },
+      "positive-pale": {
+        "role": "positive",
+        "displayName": "Positive Wash",
+        "canonical": "#e8f4eb",
+        "tonalRamp": [
+          "#080d09",
+          "#1d241f",
+          "#343d37",
+          "#4e5851",
+          "#6a756d",
+          "#87928a",
+          "#b7c1b9",
+          "#e9f1eb"
+        ]
+      },
+      "warning-amber": {
+        "role": "warning",
+        "displayName": "Caution Amber",
+        "canonical": "#874723",
+        "tonalRamp": [
+          "#180500",
+          "#3b1500",
+          "#602700",
+          "#81411d",
+          "#a05e3a",
+          "#c17c58",
+          "#eaae90",
+          "#ffeadf"
+        ]
+      },
+      "warning-pale": {
+        "role": "warning",
+        "displayName": "Caution Wash",
+        "canonical": "#fbefe5",
+        "tonalRamp": [
+          "#0f0a06",
+          "#27201a",
+          "#413931",
+          "#5d534b",
+          "#7a6f67",
+          "#988d84",
+          "#c5bcb4",
+          "#f4ede7"
+        ]
+      },
+      "danger-red": {
+        "role": "danger",
+        "displayName": "Alert Red",
+        "canonical": "#992e28",
+        "tonalRamp": [
+          "#1f0000",
+          "#470002",
+          "#71070a",
+          "#952a24",
+          "#b64940",
+          "#d9685d",
+          "#ffa195",
+          "#ffe9e5"
+        ]
+      },
+      "danger-pale": {
+        "role": "danger",
+        "displayName": "Alert Wash",
+        "canonical": "#fbeae7",
+        "tonalRamp": [
+          "#100908",
+          "#291f1d",
+          "#443735",
+          "#5f524f",
+          "#7c6e6b",
+          "#9a8b88",
+          "#c8bab8",
+          "#f6ecea"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Sign-in promise and branded statements."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Authenticated page headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Operational copy, forms, and records."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Field and state labels."
+      }
+    },
+    "shadows": [
+      {
+        "name": "menu-soft",
+        "value": "0 6px 18px rgba(23, 33, 27, .16)",
+        "purpose": "Floating menus and lightly lifted decision dialogs."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "repository-stack",
+        "value": "620px"
+      },
+      {
+        "name": "studio-rail",
+        "value": "1160px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The filled action used to save or continue.",
+      "html": "<button class=\"ds-button ds-button-primary\">Save changes</button>",
+      "css": ".ds-button-primary{min-height:36px;padding:6px 9px;border:1px solid var(--studio-course);border-radius:6px;background:var(--studio-course);color:#fff;font:650 12px \"IBM Plex Sans\",sans-serif;cursor:pointer}.ds-button-primary:hover{background:var(--studio-course-hover)}.ds-button-primary:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}.ds-button-primary:active{transform:translateY(1px)}.ds-button-primary:disabled{background:var(--studio-subtle);border-color:var(--studio-line);color:var(--studio-muted);cursor:not-allowed}"
+    },
+    {
+      "name": "Quiet Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "A bordered, lower emphasis action beside the primary route.",
+      "html": "<button class=\"ds-button ds-button-secondary\">Inspect</button>",
+      "css": ".ds-button-secondary{min-height:36px;padding:6px 9px;border:1px solid var(--studio-line);border-radius:6px;background:var(--studio-surface);color:var(--studio-course);font:650 12px \"IBM Plex Sans\",sans-serif;cursor:pointer}.ds-button-secondary:hover{background:var(--studio-subtle)}.ds-button-secondary:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}.ds-button-secondary:active{background:var(--studio-route-violet-pale)}.ds-button-secondary:disabled{background:var(--studio-subtle);color:var(--studio-muted);cursor:not-allowed}"
+    },
+    {
+      "name": "Text Input",
+      "kind": "input",
+      "refersTo": "text-input",
+      "description": "A compact working field with a clear keyboard focus state.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Repository path</span><input class=\"ds-input\" value=\"/work/project\"></label>",
+      "css": ".ds-field{display:grid;gap:5px;color:var(--studio-ink);font:650 12px \"IBM Plex Sans\",sans-serif}.ds-input{min-height:36px;padding:6px 8px;border:1px solid var(--studio-control-line);border-radius:5px;background:var(--studio-canvas);color:var(--studio-ink);font:400 13px \"IBM Plex Sans\",sans-serif}.ds-input:hover{border-color:var(--studio-ink)}.ds-input:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}.ds-input:active{border-color:var(--studio-course)}.ds-input:disabled{background:var(--studio-subtle);color:var(--studio-muted)}"
+    },
+    {
+      "name": "Surface Card",
+      "kind": "card",
+      "refersTo": "surface-card",
+      "description": "A bounded white work area for a project role or record.",
+      "html": "<article class=\"ds-card\"><h3 class=\"ds-card-title\">Development repository</h3><p class=\"ds-card-copy\">Configured for the active project.</p></article>",
+      "css": ".ds-card{padding:12px;border:1px solid var(--studio-line);border-radius:8px;background:var(--studio-surface);color:var(--studio-ink);font:400 13px/1.5 \"IBM Plex Sans\",sans-serif}.ds-card-title{margin:0;font-size:14px;font-weight:700}.ds-card-copy{margin:5px 0 0;color:var(--studio-muted);font-size:12px}.ds-card:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}"
+    },
+    {
+      "name": "Current Navigation Item",
+      "kind": "nav",
+      "refersTo": "navigation-current",
+      "description": "A compact destination label with an unmistakable current route.",
+      "html": "<a class=\"ds-nav-current\" href=\"#\" aria-current=\"page\"><span class=\"ds-nav-mark\" aria-hidden=\"true\"></span>Repositories</a>",
+      "css": ".ds-nav-current{display:flex;align-items:center;gap:8px;min-height:36px;padding:0 8px;border-radius:6px;background:var(--studio-course-pale);color:var(--studio-course);font:700 12px \"IBM Plex Sans\",sans-serif;text-decoration:none}.ds-nav-current:hover{background:var(--studio-course-pale)}.ds-nav-current:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}.ds-nav-current:active{background:var(--studio-course-pale)}.ds-nav-mark{width:7px;height:7px;border-radius:50%;background:currentColor}"
+    },
+    {
+      "name": "Positive Status Chip",
+      "kind": "chip",
+      "refersTo": "status-positive",
+      "description": "A text-led ready state with a supporting positive color.",
+      "html": "<span class=\"ds-status-positive\">Ready</span>",
+      "css": ".ds-status-positive{display:inline-flex;align-items:center;min-height:24px;padding:4px 8px;border-radius:999px;background:var(--studio-positive-pale);color:var(--studio-positive);font:650 11px \"IBM Plex Sans\",sans-serif}.ds-status-positive:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}"
+    },
+    {
+      "name": "Floating Menu",
+      "kind": "custom",
+      "refersTo": "surface-card",
+      "description": "A compact menu that floats above its anchor without losing its border.",
+      "html": "<div class=\"ds-menu\"><button class=\"ds-menu-item\">Open worktree</button><button class=\"ds-menu-item\">Reconcile state</button></div>",
+      "css": ".ds-menu{display:grid;gap:2px;min-width:180px;padding:6px;border:1px solid var(--studio-line);border-radius:8px;background:var(--studio-surface);box-shadow:0 6px 18px rgba(23,33,27,.16)}.ds-menu-item{min-height:34px;padding:5px 7px;border:0;border-radius:4px;background:transparent;color:var(--studio-ink);font:400 12px \"IBM Plex Sans\",sans-serif;text-align:left}.ds-menu-item:hover{background:var(--studio-subtle)}.ds-menu-item:focus-visible{outline:2px solid var(--studio-course);outline-offset:1px}.ds-menu-item:active{background:var(--studio-course-pale)}"
+    },
+    {
+      "name": "Decision Dialog",
+      "kind": "custom",
+      "refersTo": "surface-card",
+      "description": "A bounded confirmation surface for an irreversible cleanup decision.",
+      "html": "<section class=\"ds-dialog\" role=\"dialog\" aria-labelledby=\"ds-dialog-title\"><h2 class=\"ds-dialog-title\" id=\"ds-dialog-title\">Remove worktree?</h2><p class=\"ds-dialog-copy\">Uncommitted work will be removed.</p><div class=\"ds-dialog-actions\"><button class=\"ds-button-secondary\">Cancel</button><button class=\"ds-button-primary\">Remove worktree</button></div></section>",
+      "css": ".ds-dialog{max-width:32rem;padding:16px;border:1px solid var(--studio-line);border-radius:8px;background:var(--studio-surface);color:var(--studio-ink);box-shadow:0 6px 18px rgba(23,33,27,.16);font-family:\"IBM Plex Sans\",sans-serif}.ds-dialog-title{margin:0;font-size:18px}.ds-dialog-copy{color:var(--studio-muted);font-size:13px;line-height:1.5}.ds-dialog-actions{display:flex;justify-content:flex-end;gap:8px}.ds-dialog-actions button{min-height:36px;padding:6px 9px;border:1px solid var(--studio-line);border-radius:6px;background:var(--studio-surface);color:var(--studio-course);font:650 12px \"IBM Plex Sans\",sans-serif;cursor:pointer}.ds-dialog-actions button:hover{background:var(--studio-subtle)}.ds-dialog-actions button:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}.ds-dialog-actions button:active{background:var(--studio-course-pale)}.ds-dialog-actions .ds-button-primary{border-color:var(--studio-course);background:var(--studio-course);color:#fff}.ds-dialog-actions .ds-button-primary:hover{background:var(--studio-course-hover)}.ds-dialog-actions .ds-button-primary:active{transform:translateY(1px)}.ds-dialog:focus-visible{outline:2px solid var(--studio-course);outline-offset:2px}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Orienteering",
+    "overview": "Treat Studio as a field guide to a complex workspace: make the next action, current location, and project context easy to read at a glance. Clear labels, compact controls, and consistent navigation help operators move with confidence while keeping each action close to the object it affects. The committed `UMB-Orienteering-Design-System.fig` remains the visual authority; Page 1 defines the visual system, while Product flows describes journeys rather than a separate destination.",
+    "keyCharacteristics": [
+      "Calm, purposeful hierarchy with field-guide clarity.",
+      "Project and workflow context stays visible as people move between tasks.",
+      "Status labels and keyboard focus carry meaning before color does."
+    ],
+    "rules": [
+      {
+        "name": "The Status Leads Rule",
+        "body": "Status color supports a visible label and focus treatment; it never carries the only meaning.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "use the shared Studio tokens for color and theme decisions.",
+      "keep action controls on the screen they affect and preserve deep links and browser history.",
+      "pair status color with readable labels and visible keyboard focus.",
+      "keep project data scoped locally and use demo data only in fixtures."
+    ],
+    "donts": [
+      "make color carry status meaning on its own.",
+      "make the workflow canvas the only editing surface on narrow screens.",
+      "blur the draft and publish boundary."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "0fda4a89d9c49aa6dc0bc4ee8c2707d556baa9c8fd74cedc14956796425462f5"
+  }
+}
