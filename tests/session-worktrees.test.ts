@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -13,6 +13,7 @@ import { SessionWorktreeError, SessionWorktreeManager } from '../src/studio/sess
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const session = () => randomUUID();
+const readNormalizedText = async (file: string) => (await readFile(file, 'utf8')).replace(/\r\n/g, '\n');
 
 async function fixture(testQa = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-worktrees-'));
@@ -60,7 +61,7 @@ test('concurrent Dev sessions get unique branches and paths, and project worktre
     assert.equal(first.base_commit, second.base_commit);
     assert.equal(first.access_mode, 'read_write');
     assert.equal(first.source_dirty, true);
-    assert.equal(await readFile(path.join(first.worktree_path, 'README.md'), 'utf8'), 'base\n');
+    assert.equal(await readNormalizedText(path.join(first.worktree_path, 'README.md')), 'base\n');
     await assert.rejects(readFile(path.join(first.worktree_path, 'source-only.txt'), 'utf8'), { code: 'ENOENT' });
     assert(git(f.development, 'branch', '--list', first.branch!).includes(first.branch!));
 
@@ -80,14 +81,14 @@ test('QA snapshots the configured role repository HEAD as detached read-only and
   try {
     await writeFile(path.join(f.qa, 'local-not-committed.txt'), 'excluded\n');
     const snapshot = await f.manager.allocate(f.config(), { session_id: session(), role: 'test_qa' });
-    assert.equal(snapshot.repository_path, f.qa);
+    assert.equal(snapshot.repository_path, await realpath(f.qa));
     assert.equal(snapshot.access_mode, 'read_only');
     assert.equal(snapshot.branch, null);
     assert.equal(snapshot.base_commit, git(f.qa, 'rev-parse', 'HEAD'));
     assert.equal(snapshot.source_dirty, true);
     assert.equal(snapshot.dirty, false);
     assert.match(snapshot.notice ?? '', /uncommitted changes/);
-    assert.equal(await readFile(path.join(snapshot.worktree_path, 'README.md'), 'utf8'), 'base\n');
+    assert.equal(await readNormalizedText(path.join(snapshot.worktree_path, 'README.md')), 'base\n');
     await assert.rejects(readFile(path.join(snapshot.worktree_path, 'local-not-committed.txt'), 'utf8'), { code: 'ENOENT' });
 
     const qaOnlyConfig = parseConfigYaml(`version: 1\nproject: { id: project-a, name: QA only, base_url: http://127.0.0.1:3000 }\nrepositories:\n  test_qa: { path: ${f.qa}, remote_name: origin, remote_url: ${f.remoteUrl} }\n`);
@@ -145,7 +146,7 @@ test('resume after manager restart uses the exact recorded path and revision wit
 
     git(f.development, 'remote', 'set-url', 'origin', pathToFileURL(f.remote + '-different').href);
     await assert.rejects(restarted.reopen(original.session_id), (error: unknown) => error instanceof SessionWorktreeError && error.code === 'repository_identity_changed');
-    assert.equal(await readFile(path.join(original.worktree_path, 'README.md'), 'utf8'), 'base\n');
+    assert.equal(await readNormalizedText(path.join(original.worktree_path, 'README.md')), 'base\n');
   } finally { f.store.close(); await rm(f.root, { recursive: true, force: true }); }
 });
 
