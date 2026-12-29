@@ -22,7 +22,7 @@ type StudioSession = {
   worktree: { path: string; base_commit: string; head_commit: string | null; access_mode: 'read_only' | 'read_write'; environment_id: string | null } | null;
   provider_reference: unknown | null; capabilities: SessionCapabilities | null;
   status: 'preparing' | 'running' | 'paused' | 'completed' | 'cancelled' | 'failed';
-  error: { code: string; message: string } | null; events: StudioSessionEvent[];
+  error: { code: string; message: string } | null; events: StudioSessionEvent[]; resolved_requests: string[];
   created_at: string; updated_at: string; started_at: string | null; finished_at: string | null;
 };
 type StudioProviderStatus = {
@@ -257,7 +257,7 @@ type ApiResponse<T> = T & { error?: string; message?: string };
                     @if (event.type === 'error') { <div class="event-error"><strong>Provider error</strong><p>{{event.error.message}}</p></div> }
                     @if (event.type === 'approval_requested') {
                       <div class="interaction-copy"><span class="event-kind">Approval requested</span><p>{{event.action}}</p>@if (event.rationale) { <small>{{event.rationale}}</small> }</div>
-                      <div class="interaction-actions"><button uiButton type="button" class="quiet-action" (click)="respond({kind: 'approval', requestId: event.requestId, approved: false})" [disabled]="saving() || !selected()!.capabilities?.approvals">Decline</button><button uiButton type="button" class="start-action" (click)="respond({kind: 'approval', requestId: event.requestId, approved: true})" [disabled]="saving() || !selected()!.capabilities?.approvals">Approve once</button></div>
+                      <div class="interaction-actions"><button uiButton type="button" class="quiet-action" (click)="respond({kind: 'approval', requestId: event.requestId, approved: false})" [disabled]="saving() || !selected()!.capabilities?.approvals || selected()!.resolved_requests.includes(event.requestId)">{{selected()!.resolved_requests.includes(event.requestId) ? 'Resolved' : 'Decline'}}</button><button uiButton type="button" class="start-action" (click)="respond({kind: 'approval', requestId: event.requestId, approved: true})" [disabled]="saving() || !selected()!.capabilities?.approvals || selected()!.resolved_requests.includes(event.requestId)">{{selected()!.resolved_requests.includes(event.requestId) ? 'Resolved' : 'Approve once'}}</button></div>
                     }
                     @if (event.type === 'question_requested') {
                       <div class="interaction-copy"><span class="event-kind">Question from provider</span><p>{{event.question}}</p></div>
@@ -270,7 +270,7 @@ type ApiResponse<T> = T & { error?: string; message?: string };
                       } @else {
                         <label class="answer-field"><span>Your answer</span><input [value]="questionAnswer(event.requestId, 'answer')" (input)="setQuestionAnswer(event.requestId, 'answer', $any($event.target).value)"></label>
                       }
-                      <button uiButton type="button" class="start-action" (click)="submitQuestion(event)" [disabled]="saving() || !selected()!.capabilities?.questions">Send answer</button>
+                      <button uiButton type="button" class="start-action" (click)="submitQuestion(event)" [disabled]="saving() || !selected()!.capabilities?.questions || selected()!.resolved_requests.includes(event.requestId)">{{selected()!.resolved_requests.includes(event.requestId) ? 'Answer sent' : 'Send answer'}}</button>
                     }
                   </article>
                 }
@@ -332,11 +332,22 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   readonly selectedDescription = signal('');
   readonly messageDraft = signal('');
   readonly answerDrafts = signal<Record<string, string>>({});
+  private projectGeneration = 0;
+  private sessionsRequest = 0;
   private pollTimer?: ReturnType<typeof setInterval>;
   private searchTimer?: ReturnType<typeof setTimeout>;
 
   ngOnChanges(): void {
-    void this.loadAll();
+    const generation = ++this.projectGeneration;
+    this.groups.set([]); this.sessions.set([]); this.providers.set([]);
+    this.loading.set(false); this.saving.set(false);
+    this.selectedId.set(''); this.selected.set(null); this.selectedTitle.set(''); this.selectedDescription.set('');
+    this.newTitle.set(''); this.newDescription.set(''); this.newGroupName.set(''); this.newGroupParent.set(''); this.newGroupId.set('');
+    this.messageDraft.set(''); this.answerDrafts.set({}); this.groupFilter.set(''); this.error.set(''); this.notice.set('');
+    void this.loadAll(generation, this.projectId);
+  }
+  private isCurrentProject(projectId: string, generation: number): boolean {
+    return this.projectId === projectId && this.projectGeneration === generation;
   }
   ngOnDestroy(): void {
     if (this.pollTimer) clearInterval(this.pollTimer);
@@ -412,35 +423,43 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   questionAnswer(requestId: string, questionId: string): string { return this.answerDrafts()[requestId + ':' + questionId] ?? ''; }
   setQuestionAnswer(requestId: string, questionId: string, value: string): void { this.answerDrafts.set({ ...this.answerDrafts(), [requestId + ':' + questionId]: value }); }
 
-  async loadAll(): Promise<void> {
-    if (!this.projectId) { this.groups.set([]); this.sessions.set([]); this.providers.set([]); this.selected.set(null); return; }
+  async loadAll(generation = this.projectGeneration, projectId = this.projectId): Promise<void> {
+    if (!projectId) { this.groups.set([]); this.sessions.set([]); this.providers.set([]); this.selected.set(null); return; }
     this.loading.set(true); this.error.set('');
     try {
-      const [providerResponse] = await Promise.all([this.api<ProviderResponse>('/studio/api/agent-providers?project_id=' + encodeURIComponent(this.projectId))]);
+      const providerResponse = await this.api<ProviderResponse>('/studio/api/agent-providers?project_id=' + encodeURIComponent(projectId));
+      if (!this.isCurrentProject(projectId, generation)) return;
       this.providers.set(providerResponse.providers);
       if (!this.providers().some(item => item.provider.id === this.newProvider() && item.available)) {
         const firstAvailable = this.providers().find(item => item.available);
         if (firstAvailable) this.newProvider.set(firstAvailable.provider.id);
       }
-      await this.loadSessions();
-    } catch (error) { this.error.set(this.message(error)); }
-    finally { this.loading.set(false); this.schedulePoll(); }
+      await this.loadSessions(generation, projectId);
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation)) this.error.set(this.message(error));
+    } finally {
+      if (this.isCurrentProject(projectId, generation)) { this.loading.set(false); this.schedulePoll(); }
+    }
   }
-  async loadSessions(): Promise<void> {
-    if (!this.projectId) return;
-    const query = new URLSearchParams({ project_id: this.projectId });
+  async loadSessions(generation = this.projectGeneration, projectId = this.projectId): Promise<void> {
+    if (!projectId || !this.isCurrentProject(projectId, generation)) return;
+    const request = ++this.sessionsRequest;
+    const query = new URLSearchParams({ project_id: projectId });
     if (this.search().trim()) query.set('search', this.search().trim());
     if (this.roleFilter()) query.set('role', this.roleFilter());
     if (this.statusFilter()) query.set('status', this.statusFilter());
     if (this.providerFilter()) query.set('provider', this.providerFilter());
     try {
       const snapshot = await this.api<StudioSnapshot>('/studio/api/sessions?' + query.toString());
+      if (!this.isCurrentProject(projectId, generation) || request !== this.sessionsRequest) return;
       this.groups.set(snapshot.groups);
       this.sessions.set(snapshot.sessions);
       if (this.selectedId() && !snapshot.sessions.some(item => item.id === this.selectedId())) this.selectedId.set('');
-      if (this.selectedId()) await this.loadDetail(this.selectedId());
+      if (this.selectedId()) await this.loadDetail(this.selectedId(), generation, projectId);
       else this.selected.set(null);
-    } catch (error) { this.error.set(this.message(error)); }
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation) && request === this.sessionsRequest) this.error.set(this.message(error));
+    }
   }
   scheduleLoad(): void {
     if (this.searchTimer) clearTimeout(this.searchTimer);
@@ -454,54 +473,74 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   }
   async reload(): Promise<void> { await this.loadAll(); }
   async openSession(id: string): Promise<void> {
+    const generation = this.projectGeneration, projectId = this.projectId;
     this.selectedId.set(id);
-    await this.loadDetail(id);
+    await this.loadDetail(id, generation, projectId);
   }
-  async loadDetail(id: string): Promise<void> {
-    if (!this.projectId || !id) return;
+  async loadDetail(id: string, generation = this.projectGeneration, projectId = this.projectId): Promise<void> {
+    if (!projectId || !id || !this.isCurrentProject(projectId, generation)) return;
     try {
-      const response = await this.api<{project_id: string; session: SessionView}>('/studio/api/sessions/' + encodeURIComponent(id) + '?project_id=' + encodeURIComponent(this.projectId));
+      const response = await this.api<{project_id: string; session: SessionView}>('/studio/api/sessions/' + encodeURIComponent(id) + '?project_id=' + encodeURIComponent(projectId));
+      if (!this.isCurrentProject(projectId, generation) || this.selectedId() !== id) return;
+      const prior = this.selected();
+      const preserveMetadataDraft = prior?.id === id && (this.selectedTitle() !== prior.title || this.selectedDescription() !== prior.description);
       this.selected.set(response.session);
-      this.selectedTitle.set(response.session.title);
-      this.selectedDescription.set(response.session.description);
-    } catch (error) { this.error.set(this.message(error)); }
+      if (!preserveMetadataDraft) {
+        this.selectedTitle.set(response.session.title);
+        this.selectedDescription.set(response.session.description);
+      }
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation)) this.error.set(this.message(error));
+    }
   }
   async createSession(event: Event): Promise<void> {
     event.preventDefault();
-    if (!this.canStart() || !this.newTitle().trim()) return;
+    const generation = this.projectGeneration, projectId = this.projectId;
+    if (!this.canStart() || !this.newTitle().trim() || !projectId) return;
     this.saving.set(true); this.error.set(''); this.notice.set('');
     try {
       const response = await this.api<{project_id: string; session: StudioSession}>('/studio/api/sessions', 'POST', {
-        project_id: this.projectId, title: this.newTitle().trim(), description: this.newDescription().trim(), provider_id: this.newProvider(), role: this.newRole(), group_id: this.newGroupId() || null,
+        project_id: projectId, title: this.newTitle().trim(), description: this.newDescription().trim(), provider_id: this.newProvider(), role: this.newRole(), group_id: this.newGroupId() || null,
       });
+      if (!this.isCurrentProject(projectId, generation)) return;
       this.newTitle.set(''); this.newDescription.set('');
       this.notice.set(response.session.status === 'running' ? 'Session started in its allocated worktree.' : 'Session record saved. Review its status and recovery details.');
-      await this.loadSessions();
-      await this.openSession(response.session.id);
-    } catch (error) { this.error.set(this.message(error)); }
-    finally { this.saving.set(false); }
+      await this.loadSessions(generation, projectId);
+      if (this.isCurrentProject(projectId, generation)) await this.openSession(response.session.id);
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation)) this.error.set(this.message(error));
+    } finally {
+      if (this.isCurrentProject(projectId, generation)) this.saving.set(false);
+    }
   }
   async createGroup(event: Event): Promise<void> {
     event.preventDefault();
     if (!this.newGroupName().trim()) return;
+    const generation = this.projectGeneration, projectId = this.projectId;
     await this.groupAction({ action: 'create', name: this.newGroupName().trim(), parent_id: this.newGroupParent() || null });
-    this.newGroupName.set('');
+    if (this.isCurrentProject(projectId, generation)) this.newGroupName.set('');
   }
   focusNewGroup(): void { setTimeout(() => document.getElementById('new-session-group')?.focus(), 0); }
   editGroup(group: StudioSessionGroup): void {
     this.editingGroupId.set(group.id); this.editGroupName.set(group.name); this.editGroupParent.set(group.parent_id ?? '');
   }
   async saveGroup(id: string): Promise<void> {
-    if (!this.editGroupName().trim()) return;
+    const generation = this.projectGeneration, projectId = this.projectId;
+    if (!this.editGroupName().trim() || !projectId) return;
     if (this.editGroupParent() === id || this.isDescendant(id, this.editGroupParent())) { this.error.set('A group cannot be moved inside itself or one of its subgroups.'); return; }
     this.saving.set(true); this.error.set('');
     try {
-      if (this.editGroupName().trim() !== this.groups().find(item => item.id === id)?.name) await this.api('/studio/api/session-groups', 'POST', { project_id: this.projectId, action: 'rename', id, name: this.editGroupName().trim() });
-      if ((this.editGroupParent() || null) !== (this.groups().find(item => item.id === id)?.parent_id ?? null)) await this.api('/studio/api/session-groups', 'POST', { project_id: this.projectId, action: 'move', id, parent_id: this.editGroupParent() || null });
+      if (this.editGroupName().trim() !== this.groups().find(item => item.id === id)?.name) await this.api('/studio/api/session-groups', 'POST', { project_id: projectId, action: 'rename', id, name: this.editGroupName().trim() });
+      if (!this.isCurrentProject(projectId, generation)) return;
+      if ((this.editGroupParent() || null) !== (this.groups().find(item => item.id === id)?.parent_id ?? null)) await this.api('/studio/api/session-groups', 'POST', { project_id: projectId, action: 'move', id, parent_id: this.editGroupParent() || null });
+      if (!this.isCurrentProject(projectId, generation)) return;
       this.editingGroupId.set('');
-      await this.loadSessions();
-    } catch (error) { this.error.set(this.message(error)); }
-    finally { this.saving.set(false); }
+      await this.loadSessions(generation, projectId);
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation)) this.error.set(this.message(error));
+    } finally {
+      if (this.isCurrentProject(projectId, generation)) this.saving.set(false);
+    }
   }
   async reorderGroup(group: StudioSessionGroup, delta: number): Promise<void> {
     const siblings = this.groups().filter(item => item.parent_id === group.parent_id).sort((a,b) => a.sort_order-b.sort_order);
@@ -512,14 +551,22 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   async deleteGroup(group: StudioSessionGroup): Promise<void> {
     const count = this.countForGroup(group.id);
     if (!window.confirm('Delete “' + group.name + '”? ' + count + ' session(s) and any child groups will move to its parent.')) return;
+    const generation = this.projectGeneration, projectId = this.projectId;
     await this.groupAction({ action: 'delete', id: group.id });
-    if (this.groupFilter() === group.id) this.groupFilter.set('');
+    if (this.isCurrentProject(projectId, generation) && this.groupFilter() === group.id) this.groupFilter.set('');
   }
   async groupAction(body: Record<string, unknown>): Promise<void> {
+    const generation = this.projectGeneration, projectId = this.projectId;
+    if (!projectId) return;
     this.saving.set(true); this.error.set('');
-    try { await this.api('/studio/api/session-groups', 'POST', { project_id: this.projectId, ...body }); await this.loadSessions(); }
-    catch (error) { this.error.set(this.message(error)); }
-    finally { this.saving.set(false); }
+    try {
+      await this.api('/studio/api/session-groups', 'POST', { project_id: projectId, ...body });
+      if (this.isCurrentProject(projectId, generation)) await this.loadSessions(generation, projectId);
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation)) this.error.set(this.message(error));
+    } finally {
+      if (this.isCurrentProject(projectId, generation)) this.saving.set(false);
+    }
   }
   async setGroupFilter(id: string): Promise<void> { this.groupFilter.set(id); }
   async moveSession(id: string, rawGroupId: string): Promise<void> { await this.sessionAction(id, 'move', { group_id: rawGroupId || null }); }
@@ -537,9 +584,11 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   async act(action: string): Promise<void> { const id = this.selectedId(); if (id) await this.sessionAction(id, action); }
   async sendMessage(event: Event): Promise<void> {
     event.preventDefault();
-    const text = this.messageDraft().trim(); if (!text || !this.selectedId()) return;
-    await this.sessionAction(this.selectedId(), 'send', { message: text });
-    if (!this.error()) this.messageDraft.set('');
+    const draft = this.messageDraft(), text = draft.trim(), id = this.selectedId();
+    const generation = this.projectGeneration, projectId = this.projectId;
+    if (!text || !id) return;
+    await this.sessionAction(id, 'send', { message: text });
+    if (this.isCurrentProject(projectId, generation) && this.messageDraft() === draft && !this.error()) this.messageDraft.set('');
   }
   async respond(response: AgentInteractionResponse): Promise<void> { if (this.selectedId()) await this.sessionAction(this.selectedId(), 'respond', { response }); }
   async submitQuestion(event: Extract<StudioSessionEvent, {type:'question_requested'}>): Promise<void> {
@@ -554,15 +603,27 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
     }
   }
   async sessionAction(id: string, action: string, fields: Record<string, unknown> = {}): Promise<void> {
+    const generation = this.projectGeneration, projectId = this.projectId;
+    if (!projectId) return;
     this.saving.set(true); this.error.set(''); this.notice.set('');
     try {
-      const response = await this.api<{project_id: string; session: SessionView}>('/studio/api/sessions/' + encodeURIComponent(id) + '/action', 'POST', { project_id: this.projectId, action, ...fields });
-      this.selected.set(response.session);
-      this.selectedTitle.set(response.session.title);
-      this.selectedDescription.set(response.session.description);
-      await this.loadSessions();
-    } catch (error) { this.error.set(this.message(error)); }
-    finally { this.saving.set(false); }
+      const response = await this.api<{project_id: string; session: SessionView}>('/studio/api/sessions/' + encodeURIComponent(id) + '/action', 'POST', { project_id: projectId, action, ...fields });
+      if (!this.isCurrentProject(projectId, generation)) return;
+      if (this.selectedId() === id) {
+        const prior = this.selected();
+        const preserveMetadataDraft = prior?.id === id && (this.selectedTitle() !== prior.title || this.selectedDescription() !== prior.description);
+        this.selected.set(response.session);
+        if (!preserveMetadataDraft) {
+          this.selectedTitle.set(response.session.title);
+          this.selectedDescription.set(response.session.description);
+        }
+      }
+      await this.loadSessions(generation, projectId);
+    } catch (error) {
+      if (this.isCurrentProject(projectId, generation)) this.error.set(this.message(error));
+    } finally {
+      if (this.isCurrentProject(projectId, generation)) this.saving.set(false);
+    }
   }
   private async api<T>(url: string, method = 'GET', body?: unknown): Promise<ApiResponse<T>> {
     const response = await fetch(url, { method, credentials: 'same-origin', headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });

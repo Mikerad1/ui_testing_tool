@@ -12,7 +12,7 @@ function session(projectId: string, groupId: string | null, title: string): Stud
   return {
     id: randomUUID(), project_id: projectId, title, description: 'Scoped project run',
     provider_id: 'codex', role: 'dev', group_id: groupId, sort_order: 0,
-    worktree: null, provider_reference: null, capabilities: null, status: 'preparing', error: null, events: [],
+    worktree: null, provider_reference: null, capabilities: null, status: 'preparing', error: null, events: [], resolved_requests: [],
     created_at: now, updated_at: now, started_at: null, finished_at: null,
   };
 }
@@ -98,6 +98,77 @@ test('an orphaned resumable session becomes paused recovery state after Studio r
     const snapshot = await workbench.snapshot();
     assert.equal(snapshot.sessions[0]?.status, 'paused');
     assert.equal(snapshot.sessions[0]?.error?.code, 'session_process_restarted');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test('concurrent session saves receive unique sibling order and group deletion never leaves an orphan', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-concurrency-'));
+  try {
+    const store = new StudioSessionStore(root, 'project-concurrency');
+    const group = await store.createGroup('Parallel starts', null);
+    const records = Array.from({ length: 12 }, (_, index) => {
+      const item = session('project-concurrency', group.id, 'Concurrent ' + index);
+      return item;
+    });
+    await Promise.all(records.map(item => store.saveSession(item)));
+    const state = await store.snapshot();
+    assert.deepEqual(
+      state.sessions.map(item => item.sort_order).sort((a,b) => a-b),
+      records.map((_, index) => index),
+    );
+
+    const removable = await store.createGroup('Removed while creating', null);
+    const pending = session('project-concurrency', removable.id, 'Concurrent create and delete');
+    const outcomes = await Promise.allSettled([
+      store.saveSession(pending),
+      store.deleteGroup(removable.id),
+    ]);
+    assert.equal(outcomes[1]?.status, 'fulfilled');
+    const after = await store.snapshot();
+    assert.equal(after.groups.some(item => item.id === removable.id), false);
+    const saved = after.sessions.find(item => item.id === pending.id);
+    if (outcomes[0]?.status === 'fulfilled') assert.equal(saved?.group_id, null);
+    else {
+      assert.equal((outcomes[0]?.reason as StudioSessionError).code, 'group_not_found');
+      assert.equal(saved, undefined);
+    }
+    assert.equal(after.sessions.every(item => !item.group_id || after.groups.some(groupItem => groupItem.id === item.group_id)), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a session-store size rejection preserves the previous readable state', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-size-'));
+  try {
+    const store = new StudioSessionStore(root, 'project-size');
+    const largeEvents = Array.from({ length: 100 }, (_, index) => ({
+      type: 'user_message' as const,
+      messageId: randomUUID(),
+      text: 'x'.repeat(20_000) + String(index),
+    }));
+    let saved = 0;
+    let rejected: unknown;
+    for (let index = 0; index < 5; index += 1) {
+      const item = session('project-size', null, 'Large ' + index);
+      item.events = largeEvents;
+      try {
+        await store.saveSession(item);
+        saved += 1;
+      } catch (error) {
+        rejected = error;
+        break;
+      }
+    }
+    assert.ok(rejected instanceof StudioSessionError);
+    assert.equal((rejected as StudioSessionError).code, 'session_store_too_large');
+    assert.ok(saved > 0);
+    const persisted = await store.snapshot();
+    assert.equal(persisted.sessions.length, saved);
+    assert.equal(persisted.sessions.every(item => item.events.length === 100), true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

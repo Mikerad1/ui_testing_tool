@@ -1817,34 +1817,42 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
           }
           if(req.method==='GET'&&requestPath==='/studio/api/agent-providers'){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
             const url=new URL(req.url??'/studio/api/agent-providers','http://localhost'),projectId=url.searchParams.get('project_id')??auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
-            if(!project){studioJson(res,409,{error:'project_selection_required',message:'Select the project whose providers you want to inspect.'});return;}
-            try{const providers=await sessionWorkbench(project).providers();if(!studioAuthCurrent(auth,studioCookie(req),auth.projectRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while providers were checked.'});return;}studioJson(res,200,{project_id:projectId,providers});return;}
+            if(!project||projectId!==auth.selectedProjectId){studioJson(res,409,{error:'project_selection_required',message:'Select the project whose providers you want to inspect.'});return;}
+            try{const providers=await sessionWorkbench(project).providers();if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while providers were checked.'});return;}studioJson(res,200,{project_id:projectId,providers});return;}
             catch{studioJson(res,503,{error:'provider_discovery_failed',message:'Provider availability could not be checked.'});return;}
           }
           if(req.method==='GET'&&requestPath==='/studio/api/sessions'){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
             const url=new URL(req.url??'/studio/api/sessions','http://localhost'),projectId=url.searchParams.get('project_id')??auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
-            if(!project){studioJson(res,409,{error:'project_selection_required',message:'Select the project whose sessions you want to inspect.'});return;}
-            try{const result=await sessionWorkbench(project).snapshot({search:url.searchParams.get('search')??undefined,role:url.searchParams.get('role')??undefined,provider:url.searchParams.get('provider')??undefined,status:url.searchParams.get('status')??undefined,group_id:url.searchParams.get('group_id')??undefined});if(!studioAuthCurrent(auth,studioCookie(req),auth.projectRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while sessions were loading.'});return;}studioJson(res,200,result);return;}
+            if(!project||projectId!==auth.selectedProjectId){studioJson(res,409,{error:'project_selection_required',message:'Select the project whose sessions you want to inspect.'});return;}
+            try{const result=await sessionWorkbench(project).snapshot({search:url.searchParams.get('search')??undefined,role:url.searchParams.get('role')??undefined,provider:url.searchParams.get('provider')??undefined,status:url.searchParams.get('status')??undefined,group_id:url.searchParams.get('group_id')??undefined});if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while sessions were loading.'});return;}studioJson(res,200,result);return;}
             catch(error){const safe=error instanceof StudioSessionError?error:undefined;studioJson(res,safe?.status??500,{error:safe?.code??'session_load_failed',message:safe?.message??'Sessions could not be loaded.'});return;}
           }
           if(req.method==='POST'&&requestPath==='/studio/api/sessions'){
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
             let raw:unknown;try{raw=await readJsonBody(req,32*1024);}catch{studioJson(res,400,{error:'invalid_request',message:'The session request is invalid or too large.'});return;}
             const request=z.object({project_id:z.string().min(1).max(120),title:z.string().trim().min(1).max(80),description:z.string().trim().max(12000).default(''),provider_id:z.string().trim().min(1).max(80),role:z.enum(['dev','test_qa','security_qa']),group_id:z.string().uuid().nullable()}).strict().safeParse(raw);
             if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Enter a title, description, provider, role, and group.'});return;}
+            if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session request was being prepared.'});return;}
+            if(request.data.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'Select this project in Studio before starting a session.'});return;}
             const project=projectById.get(request.data.project_id);if(!project){studioJson(res,404,{error:'project_not_found',message:'That project is not available in this local instance.'});return;}
-            try{const {project_id:_,...input}=request.data;const session=await sessionWorkbench(project).create(input);if(!studioAuthCurrent(auth,studioCookie(req),auth.projectRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session was starting. Its saved state is available for recovery.'});return;}studioJson(res,201,{project_id:project.config.project.id,session});return;}
+            try{const {project_id:_,...input}=request.data;const session=await sessionWorkbench(project).create(input);if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session was starting. Its saved state is available for recovery.'});return;}studioJson(res,201,{project_id:project.config.project.id,session});return;}
             catch(error){const safe=error instanceof StudioSessionError?error:undefined;studioJson(res,safe?.status??500,{error:safe?.code??'session_start_failed',message:safe?.message??'The session could not be started.'});return;}
           }
           if(req.method==='POST'&&requestPath==='/studio/api/session-groups'){
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
             let raw:unknown;try{raw=await readJsonBody(req,8192);}catch{studioJson(res,400,{error:'invalid_request',message:'The group request is invalid.'});return;}
             const request=z.object({project_id:z.string().min(1).max(120),action:z.enum(['create','rename','move','reorder','delete']),id:z.string().uuid().optional(),name:z.string().trim().min(1).max(80).optional(),parent_id:z.string().uuid().nullable().optional(),sort_order:z.number().int().min(0).optional()}).strict().safeParse(raw);
             if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Choose a valid group action and fields.'});return;}
+            if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the group request was being prepared.'});return;}
+            if(request.data.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'Select this project in Studio before changing its groups.'});return;}
             const project=projectById.get(request.data.project_id);if(!project){studioJson(res,404,{error:'project_not_found',message:'That project is not available in this local instance.'});return;}
             try{
               const manager=sessionWorkbench(project);let result:unknown;
@@ -1854,23 +1862,27 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               else if(request.data.action==='rename')result=await manager.updateGroup(request.data.id,{name:request.data.name});
               else if(request.data.action==='move')result=await manager.updateGroup(request.data.id,{parent_id:request.data.parent_id??null,sort_order:request.data.sort_order});
               else result=await manager.updateGroup(request.data.id,{sort_order:request.data.sort_order??0});
-              if(!studioAuthCurrent(auth,studioCookie(req),auth.projectRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the group was being updated.'});return;}studioJson(res,200,{project_id:project.config.project.id,result});return;
+              if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the group was being updated.'});return;}studioJson(res,200,{project_id:project.config.project.id,result});return;
             }catch(error){const safe=error instanceof StudioSessionError?error:undefined;studioJson(res,safe?.status??500,{error:safe?.code??'session_group_update_failed',message:safe?.message??'The group could not be updated.'});return;}
           }
           const sessionRoute=requestPath.match(/^\/studio\/api\/sessions\/([0-9a-f-]{36})(?:\/action)?$/);
           if(sessionRoute&&req.method==='GET'&&!requestPath.endsWith('/action')){
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
             const url=new URL(req.url??requestPath,'http://localhost'),projectId=url.searchParams.get('project_id')??auth.selectedProjectId,project=projectId?projectById.get(projectId):undefined;
-            if(!project){studioJson(res,409,{error:'project_selection_required',message:'Select the project whose session you want to open.'});return;}
-            try{const session=await sessionWorkbench(project).session(sessionRoute[1]!);if(!studioAuthCurrent(auth,studioCookie(req),auth.projectRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session was opening.'});return;}studioJson(res,200,{project_id:projectId,session});return;}
+            if(!project||projectId!==auth.selectedProjectId){studioJson(res,409,{error:'project_selection_required',message:'Select the project whose session you want to open.'});return;}
+            try{const session=await sessionWorkbench(project).session(sessionRoute[1]!);if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session was opening.'});return;}studioJson(res,200,{project_id:projectId,session});return;}
             catch(error){const safe=error instanceof StudioSessionError?error:undefined;studioJson(res,safe?.status??500,{error:safe?.code??'session_open_failed',message:safe?.message??'The session could not be opened.'});return;}
           }
           if(sessionRoute&&req.method==='POST'&&requestPath.endsWith('/action')){
             if(!requireSameOriginWrite())return;
             const auth=studioSession();if(!auth){studioJson(res,401,{error:'unauthorized'});return;}
+            const authId=studioCookie(req),selectionRevision=auth.projectRevision;
             let raw:unknown;try{raw=await readJsonBody(req,32*1024);}catch{studioJson(res,400,{error:'invalid_request',message:'The session action is invalid.'});return;}
             const request=z.object({project_id:z.string().min(1).max(120),action:z.enum(['pause','resume','stop','cancel','send','respond','move','reorder','metadata']),message:z.string().max(20000).optional(),response:z.unknown().optional(),title:z.string().trim().min(1).max(80).optional(),description:z.string().trim().max(12000).optional(),group_id:z.string().uuid().nullable().optional(),sort_order:z.number().int().min(0).optional()}).strict().safeParse(raw);
             if(!request.success){studioJson(res,400,{error:'invalid_request',message:'Choose a valid session action.'});return;}
+            if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session action was being prepared.'});return;}
+            if(request.data.project_id!==auth.selectedProjectId){studioJson(res,409,{error:'project_changed',message:'Select this project in Studio before changing its session.'});return;}
             const project=projectById.get(request.data.project_id);if(!project){studioJson(res,404,{error:'project_not_found',message:'That project is not available in this local instance.'});return;}
             try{
               const manager=sessionWorkbench(project),id=sessionRoute[1]!;let result:unknown;
@@ -1882,7 +1894,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               else if(request.data.action==='metadata')result=await manager.updateMetadata(id,{title:request.data.title,description:request.data.description});
               else if(request.data.action==='move')result=await manager.moveSession(id,request.data.group_id??null);
               else result=await manager.reorderSession(id,request.data.sort_order??0);
-              if(!studioAuthCurrent(auth,studioCookie(req),auth.projectRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session action was running.'});return;}studioJson(res,200,{project_id:project.config.project.id,session:result});return;
+              if(!studioAuthCurrent(auth,authId,selectionRevision)){studioJson(res,409,{error:'project_changed',message:'Studio changed while the session action was running.'});return;}studioJson(res,200,{project_id:project.config.project.id,session:result});return;
             }catch(error){const safe=error instanceof StudioSessionError?error:undefined;studioJson(res,safe?.status??500,{error:safe?.code??'session_action_failed',message:safe?.message??'The session action did not complete.'});return;}
           }
           if(requestPath==='/studio/api/worktrees'&&req.method==='GET'){

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -12,6 +12,7 @@ import {
   type AgentProviderDiscovery,
   type AgentProviderSession,
   type AgentRole,
+  type AgentSessionTermination,
 } from '../agent/harness.js';
 import type { SessionWorktreeManager } from './session-worktrees.js';
 
@@ -57,6 +58,7 @@ export const StudioSessionSchema = z.object({
   status: statusSchema,
   error: failureSchema.nullable(),
   events: z.array(StudioSessionEventSchema).max(100),
+  resolved_requests: z.array(z.string().min(1).max(256)).max(200),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
   started_at: z.string().datetime().nullable(),
@@ -78,6 +80,7 @@ export class StudioSessionError extends Error {
 
 const emptyState = (projectId: string): StudioSessionState => ({ schema_version: 1, project_id: projectId, groups: [], sessions: [] });
 const timestamp = () => new Date().toISOString();
+const MAX_SESSION_STORE_BYTES = 8 * 1024 * 1024;
 
 export class StudioSessionStore {
   private queue: Promise<void> = Promise.resolve();
@@ -93,7 +96,7 @@ export class StudioSessionStore {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyState(this.projectId);
       throw new StudioSessionError('session_store_unavailable', 'Session storage could not be read.', 503);
     }
-    if (Buffer.byteLength(text, 'utf8') > 8 * 1024 * 1024) throw new StudioSessionError('session_store_too_large', 'Session storage is too large to open safely.', 503);
+    if (Buffer.byteLength(text, 'utf8') > MAX_SESSION_STORE_BYTES) throw new StudioSessionError('session_store_too_large', 'Session storage is too large to open safely.', 503);
     let raw: unknown;
     try { raw = JSON.parse(text); } catch { throw new StudioSessionError('session_store_corrupt', 'Session storage is invalid. It was left unchanged for recovery.', 503); }
     const parsed = stateSchema.safeParse(raw);
@@ -101,13 +104,22 @@ export class StudioSessionStore {
     return parsed.data;
   }
   private async write(state: StudioSessionState): Promise<void> {
+    const parsed = stateSchema.safeParse(state);
+    if (!parsed.success || parsed.data.project_id !== this.projectId || !validStateReferences(parsed.data)) {
+      throw new StudioSessionError('session_store_invalid', 'Session changes would leave invalid project state. No changes were written.', 409);
+    }
+    const serialized = JSON.stringify(parsed.data);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_SESSION_STORE_BYTES) {
+      throw new StudioSessionError('session_store_too_large', 'Session history reached the project storage limit. No changes were written.', 413);
+    }
     const folder = this.stateRoot;
-    await mkdir(folder, { recursive: true });
+    await mkdir(folder, { recursive: true, mode: 0o700 });
     const temp = this.filePath + '.' + randomUUID() + '.tmp';
     try {
-      await writeFile(temp, JSON.stringify(state), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      await writeFile(temp, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       await rename(temp, this.filePath);
-    } catch (error) {
+    } catch {
+      await unlink(temp).catch(() => undefined);
       throw new StudioSessionError('session_store_unavailable', 'Session changes could not be saved.', 503);
     }
   }
@@ -127,8 +139,12 @@ export class StudioSessionStore {
     const value = StudioSessionSchema.parse(session);
     if (value.project_id !== this.projectId) throw new StudioSessionError('project_mismatch', 'Session belongs to a different project.', 409);
     await this.mutate(state => {
+      if (value.group_id && !state.groups.some(group => group.id === value.group_id)) throw new StudioSessionError('group_not_found', 'Choose an existing session group.', 404);
       const index = state.sessions.findIndex(item => item.id === value.id);
-      if (index < 0) state.sessions.push(value); else state.sessions[index] = value;
+      if (index < 0) {
+        value.sort_order = state.sessions.filter(item => item.group_id === value.group_id).length;
+        state.sessions.push(value);
+      } else state.sessions[index] = value;
     });
   }
   async updateSession(id: string, patch: Partial<StudioSession>): Promise<StudioSession> {
@@ -245,6 +261,11 @@ function normalizeSessionOrder(sessions: StudioSession[]): void {
   const groups = new Set(sessions.map(session => session.group_id));
   for (const groupId of groups) sessions.filter(session => session.group_id === groupId).sort((a,b) => a.sort_order-b.sort_order).forEach((session,index) => { session.sort_order = index; });
 }
+function terminationStatus(termination: AgentSessionTermination): StudioSession['status'] {
+  if (termination.state === 'cancelled') return 'cancelled';
+  if (termination.state === 'completed') return 'completed';
+  return termination.resumable ? 'paused' : 'failed';
+}
 
 export type SessionCreateInput = { title: string; description: string; provider_id: string; role: AgentRole; group_id: string | null };
 export type StudioProviderStatus = AgentProviderDiscovery & { available: boolean };
@@ -253,7 +274,17 @@ export class StudioSessionWorkbench {
   private readonly store: StudioSessionStore;
   private readonly active = new Map<string, AgentProviderSession>();
   private readonly starting = new Set<string>();
+  private readonly sessionQueues = new Map<string, Promise<void>>();
   private readonly eventBuffer = new Map<string, StudioSessionEvent[]>();
+  private async serialize<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.sessionQueues.get(id) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const current = new Promise<void>(resolve => { release = resolve; });
+    this.sessionQueues.set(id, current);
+    await previous;
+    try { return await action(); }
+    finally { release(); if (this.sessionQueues.get(id) === current) this.sessionQueues.delete(id); }
+  }
   constructor(
     readonly projectId: string,
     stateRoot: string,
@@ -314,39 +345,41 @@ export class StudioSessionWorkbench {
   async create(input: SessionCreateInput): Promise<StudioSession> {
     const parsed = z.object({ title:nameSchema,description:z.string().trim().max(12000).default(''),provider_id:z.string().trim().min(1).max(80),role:roleSchema,group_id:idSchema.nullable() }).strict().safeParse(input);
     if (!parsed.success) throw new StudioSessionError('invalid_request', 'Enter a title, role, provider, and valid session group.');
-    const state = await this.store.snapshot();
-    if (parsed.data.group_id && !state.groups.some(group => group.id === parsed.data.group_id)) throw new StudioSessionError('group_not_found', 'Choose an existing session group.', 404);
     const provider = (await this.providers()).find(item => item.provider.id === parsed.data.provider_id);
     if (!provider || !provider.available) throw new StudioSessionError('provider_unavailable', provider?.health.status === 'unavailable' ? provider.health.reason : 'The selected provider is unavailable.', 503);
     const now = timestamp(), id = randomUUID();
+    const state = await this.store.snapshot();
     const record: StudioSession = {
       id, project_id:this.projectId, title:parsed.data.title, description:parsed.data.description, provider_id:parsed.data.provider_id,
       role:parsed.data.role, group_id:parsed.data.group_id, sort_order:state.sessions.filter(item=>item.group_id===parsed.data.group_id).length,
-      worktree:null, provider_reference:null, capabilities:provider.capabilities, status:'preparing', error:null, events:[], created_at:now, updated_at:now, started_at:null, finished_at:null,
+      worktree:null, provider_reference:null, capabilities:provider.capabilities, status:'preparing', error:null, events:[], resolved_requests:[],
+      created_at:now, updated_at:now, started_at:null, finished_at:null,
     };
-    await this.store.saveSession(record);
-    this.starting.add(id);
-    try {
-      if (!this.worktrees) throw new StudioSessionError('worktree_store_unavailable', 'Session worktree storage is unavailable for this project.', 503);
-      const worktree = await this.worktrees.allocate(this.config, { session_id:id, role:parsed.data.role });
-      const binding = { workingDirectory:worktree.worktree_path, accessMode:worktree.access_mode };
-      const workspace = { path:worktree.worktree_path, base_commit:worktree.base_commit, head_commit:worktree.head_commit, access_mode:worktree.access_mode, environment_id:null };
-      await this.update(id, { worktree:workspace });
-      const task = parsed.data.description || parsed.data.title;
-      const started = await this.harness.start(parsed.data.provider_id, { projectId:this.projectId, role:parsed.data.role, task, workspace:binding, kind:'primary' });
-      if (!started.ok) {
+    return this.serialize(id, async () => {
+      this.starting.add(id);
+      let saved = false;
+      try {
+        await this.store.saveSession(record);
+        saved = true;
+        if (!this.worktrees) throw new StudioSessionError('worktree_store_unavailable', 'Session worktree storage is unavailable for this project.', 503);
+        const worktree = await this.worktrees.allocate(this.config, { session_id:id, role:parsed.data.role });
+        const binding = { workingDirectory:worktree.worktree_path, accessMode:worktree.access_mode };
+        const workspace = { path:worktree.worktree_path, base_commit:worktree.base_commit, head_commit:worktree.head_commit, access_mode:worktree.access_mode, environment_id:null };
+        await this.update(id, { worktree:workspace });
+        const task = parsed.data.description || parsed.data.title;
+        const started = await this.harness.start(parsed.data.provider_id, { projectId:this.projectId, role:parsed.data.role, task, workspace:binding, kind:'primary' });
+        if (!started.ok) return this.update(id, { status:'failed', error:{ code:started.error.code, message:started.error.message }, finished_at:timestamp() });
+        const running = await this.update(id, { provider_reference:started.value.reference, status:'running', started_at:timestamp(), error:null });
+        this.attach(id, started.value);
+        return running;
+      } catch (error) {
+        if (!saved) throw error;
+        const failure = error instanceof StudioSessionError ? error : new StudioSessionError('start_failed', 'The session could not be started. Its allocated worktree was preserved for recovery.', 500);
+        return this.update(id, { status:'failed', error:{ code:failure.code, message:failure.message }, finished_at:timestamp() });
+      } finally {
         this.starting.delete(id);
-        return this.update(id, { status:'failed', error:{ code:started.error.code, message:started.error.message }, finished_at:timestamp() });
       }
-      const running = await this.update(id, { provider_reference:started.value.reference, status:'running', started_at:timestamp(), error:null });
-      this.attach(id, started.value);
-      this.starting.delete(id);
-      return running;
-    } catch (error) {
-      this.starting.delete(id);
-      const failure = error instanceof StudioSessionError ? error : new StudioSessionError('start_failed', 'The session could not be started. Its allocated worktree was preserved for recovery.', 500);
-      return this.update(id, { status:'failed', error:{ code:failure.code, message:failure.message }, finished_at:timestamp() });
-    }
+    });
   }
   private attach(id: string, session: AgentProviderSession): void {
     this.active.set(id, session);
@@ -355,21 +388,48 @@ export class StudioSessionWorkbench {
     void (async () => {
       try {
         for await (const event of session.events) {
+          if (this.active.get(id) !== session) break;
           events.push(event); if (events.length > 100) events.splice(0, events.length - 100);
-          await this.update(id, { events: [...events] }).catch(() => undefined);
+          await this.update(id, { events:[...events] }).catch(() => undefined);
           if (event.type === 'state_changed') {
-            const status = event.state === 'interrupted' ? 'paused' : event.state === 'cancelled' ? 'cancelled' : event.state === 'completed' ? 'completed' : 'failed';
-            await this.update(id, { status, finished_at:status==='paused'?null:timestamp() }).catch(() => undefined);
+            const status = event.state === 'interrupted' && event.resumable ? 'paused' : event.state === 'cancelled' ? 'cancelled' : event.state === 'completed' ? 'completed' : 'failed';
+            if (this.active.get(id) === session) {
+              this.active.delete(id);
+              await this.update(id, {
+                status,
+                error:status === 'failed' ? { code:'provider_terminated', message:'The provider session ended without a resumable state.' } : null,
+                finished_at:status === 'paused' ? null : timestamp(),
+              }).catch(() => undefined);
+            }
+          } else if (event.type === 'turn_completed' && this.active.get(id) === session) {
+            const current = await this.store.getSession(id);
+            if (current && this.active.get(id) === session) {
+              const ids = current.events.filter(item => item.type === 'approval_requested' || item.type === 'question_requested').map(item => item.requestId);
+              await this.update(id, { resolved_requests:[...new Set([...current.resolved_requests, ...ids])].slice(-200) }).catch(() => undefined);
+            }
           }
         }
-      } catch { await this.update(id, { status:'failed', error:{ code:'provider_error',message:'The provider event stream ended unexpectedly.' }, finished_at:timestamp() }).catch(() => undefined); }
+        if (this.active.get(id) === session) {
+          this.active.delete(id);
+          await this.update(id, { status:'failed', error:{ code:'provider_stream_closed',message:'The provider event stream closed without a terminal session state.' }, finished_at:timestamp() }).catch(() => undefined);
+        }
+      } catch {
+        if (this.active.get(id) === session) {
+          this.active.delete(id);
+          await this.update(id, { status:'failed', error:{ code:'provider_error',message:'The provider event stream ended unexpectedly.' }, finished_at:timestamp() }).catch(() => undefined);
+        }
+      }
       finally { if (this.active.get(id) === session) this.active.delete(id); }
     })();
   }
   async resume(id: string): Promise<StudioSession> {
+    return this.serialize(id, () => this.resumeInternal(id));
+  }
+  private async resumeInternal(id: string): Promise<StudioSession> {
     const item = await this.store.getSession(id);
     if (!item || item.project_id !== this.projectId) throw new StudioSessionError('session_not_found', 'That session does not exist in this project.', 404);
     if (this.active.has(id)) return item;
+    if (item.status !== 'paused' && item.status !== 'failed') throw new StudioSessionError('session_not_resumable', 'Only a paused or recoverable failed session can be resumed.', 409);
     if (!item.provider_reference || !item.worktree) throw new StudioSessionError('session_not_recoverable', 'The session has no saved provider or worktree reference to resume.', 409);
     if (!this.worktrees) throw new StudioSessionError('worktree_store_unavailable', 'Session worktree storage is unavailable.', 503);
     const worktree = await this.worktrees.reopen(id);
@@ -381,19 +441,27 @@ export class StudioSessionWorkbench {
     this.attach(id, opened.value); return updated;
   }
   async pause(id: string): Promise<StudioSession> {
-    const session = this.active.get(id);
-    if (!session) throw new StudioSessionError('session_not_active', 'This session is not active. Resume it before pausing.', 409);
-    const result = await session.stop();
-    if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 409);
-    return this.update(id, { status:result.value.resumable?'paused':'completed', finished_at:result.value.resumable?null:timestamp() });
+    return this.serialize(id, async () => {
+      const session = this.active.get(id);
+      if (!session) throw new StudioSessionError('session_not_active', 'This session is not active. Resume it before pausing.', 409);
+      const result = await session.stop();
+      if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 409);
+      if (this.active.get(id) === session) this.active.delete(id);
+      const status = terminationStatus(result.value);
+      return this.update(id, { status, error:status === 'failed' ? { code:'provider_terminated', message:'The provider did not leave a resumable paused session.' } : null, finished_at:status === 'paused' ? null : timestamp() });
+    });
   }
   async cancel(id: string): Promise<StudioSession> {
-    let session = this.active.get(id);
-    if (!session) { await this.resume(id); session = this.active.get(id); }
-    if (!session) throw new StudioSessionError('session_not_active', 'The provider session could not be resumed to cancel.', 409);
-    const result = await session.cancel();
-    if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 409);
-    return this.update(id, { status:'cancelled', finished_at:timestamp() });
+    return this.serialize(id, async () => {
+      let session = this.active.get(id);
+      if (!session) { await this.resumeInternal(id); session = this.active.get(id); }
+      if (!session) throw new StudioSessionError('session_not_active', 'The provider session could not be resumed to cancel.', 409);
+      const result = await session.cancel();
+      if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 409);
+      if (this.active.get(id) === session) this.active.delete(id);
+      const status = terminationStatus(result.value);
+      return this.update(id, { status, error:status === 'failed' ? { code:'provider_terminated', message:'The provider did not confirm a terminal session state.' } : null, finished_at:status === 'paused' ? null : timestamp() });
+    });
   }
   async updateMetadata(id: string, changes: { title?: string; description?: string }): Promise<StudioSession> {
     const item = await this.store.getSession(id);
@@ -412,21 +480,32 @@ export class StudioSessionWorkbench {
     return this.update(id, patch);
   }
   async send(id: string, message: string): Promise<void> {
-    const session=this.active.get(id); if(!session)throw new StudioSessionError('session_not_active','Resume this session before sending a message.',409);
-    const parsed = z.string().trim().min(1).max(20_000).safeParse(message);
-    if (!parsed.success) throw new StudioSessionError('invalid_message', 'Enter a message up to 20,000 characters.');
-    const events = this.eventBuffer.get(id) ?? [];
-    events.push({ type:'user_message', messageId:randomUUID(), text:parsed.data });
-    if (events.length > 100) events.splice(0, events.length - 100);
-    this.eventBuffer.set(id, events);
-    await this.update(id, { events:[...events] });
-    const result=await session.send(parsed.data); if(!result.ok)throw new StudioSessionError(result.error.code,result.error.message,409);
+    return this.serialize(id, async () => {
+      const session=this.active.get(id); if(!session)throw new StudioSessionError('session_not_active','Resume this session before sending a message.',409);
+      const parsed = z.string().trim().min(1).max(20_000).safeParse(message);
+      if (!parsed.success) throw new StudioSessionError('invalid_message', 'Enter a message up to 20,000 characters.');
+      const events = this.eventBuffer.get(id) ?? [];
+      events.push({ type:'user_message', messageId:randomUUID(), text:parsed.data });
+      if (events.length > 100) events.splice(0, events.length - 100);
+      this.eventBuffer.set(id, events);
+      await this.update(id, { events:[...events] });
+      if (this.active.get(id) !== session) throw new StudioSessionError('session_not_active','The provider session ended before the message could be sent.',409);
+      const result=await session.send(parsed.data); if(!result.ok)throw new StudioSessionError(result.error.code,result.error.message,409);
+    });
   }
   async respond(id: string, response: unknown): Promise<void> {
-    const session=this.active.get(id); if(!session)throw new StudioSessionError('session_not_active','Resume this session before responding to a provider request.',409);
-    const parsed = AgentInteractionResponseSchema.safeParse(response);
-    if (!parsed.success) throw new StudioSessionError('invalid_interaction_response', 'The approval or question response is invalid.');
-    const result=await session.respond(parsed.data); if(!result.ok)throw new StudioSessionError(result.error.code,result.error.message,409);
+    return this.serialize(id, async () => {
+      const parsed = AgentInteractionResponseSchema.safeParse(response);
+      if (!parsed.success) throw new StudioSessionError('invalid_interaction_response', 'The approval or question response is invalid.');
+      const session=this.active.get(id); if(!session)throw new StudioSessionError('session_not_active','Resume this session before responding to a provider request.',409);
+      const record = await this.store.getSession(id);
+      if (!record || record.project_id !== this.projectId) throw new StudioSessionError('session_not_found', 'That session does not exist in this project.', 404);
+      if (record.resolved_requests.includes(parsed.data.requestId)) throw new StudioSessionError('interaction_already_resolved', 'That provider request was already resolved.', 409);
+      if (this.active.get(id) !== session) throw new StudioSessionError('session_not_active','The provider session ended before the response could be sent.',409);
+      const result=await session.respond(parsed.data); if(!result.ok)throw new StudioSessionError(result.error.code,result.error.message,409);
+      const current = await this.store.getSession(id);
+      if (current) await this.update(id, { resolved_requests:[...new Set([...current.resolved_requests, parsed.data.requestId])].slice(-200) });
+    });
   }
   async moveSession(id: string, groupId: string | null): Promise<StudioSession> { return this.store.moveSession(id,groupId); }
   async reorderSession(id: string, order: number): Promise<StudioSession> { return this.store.reorderSession(id,order); }
