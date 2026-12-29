@@ -178,7 +178,7 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     await page.getByLabel('Task and notes').fill('Inspect the synthetic temporary repository.');
     await page.locator('form.start-session').getByLabel('Role').selectOption('dev');
     await page.locator('form.start-session').getByLabel('Provider').selectOption('codex');
-    await page.getByLabel('Group').selectOption({ label: 'Dev handoff' });
+    await page.locator('form.start-session').getByLabel('Group', { exact: true }).selectOption({ label: 'Dev handoff' });
     await page.getByRole('button', { name: 'Start session', exact: true }).click();
     await page.getByRole('heading', { name: 'Manual Dev through Studio', level: 3 }).waitFor();
     await page.getByText('Session started in its allocated worktree.', { exact: true }).waitFor();
