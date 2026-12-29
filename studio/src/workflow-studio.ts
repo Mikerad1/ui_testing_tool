@@ -443,12 +443,12 @@ const pageGroups = [
         </section>
       }
       @defer (when page() === 'dev-history') {
-        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
+        <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'dev-history'" aria-labelledby="studio-page-title">
           <umb-dev-history [projectId]="projectId"></umb-dev-history>
         </section>
       }
       @defer (when page() === 'qa-history') {
-        <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
+        <section class="studio-page feature-page orienteering-feature" [hidden]="page() !== 'qa-history'" aria-labelledby="studio-page-title">
           <umb-qa-history [projectId]="projectId"></umb-qa-history>
         </section>
       }
