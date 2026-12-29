@@ -1,10 +1,37 @@
 import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
-import type { AgentInteractionResponse, AgentSessionEvent, AgentRole } from '../../src/agent/harness.js';
-import type { StudioProviderStatus, StudioSession, StudioSessionEvent, StudioSessionGroup } from '../../src/studio/sessions.js';
-
-type SessionView = StudioSession & { events: StudioSessionEvent[] };
+type AgentRole = 'dev' | 'test_qa' | 'security_qa';
+type AgentInteractionResponse =
+  | { kind: 'approval'; requestId: string; approved: boolean; reason?: string }
+  | { kind: 'question'; requestId: string; answer?: string; answers?: Array<{ questionId: string; answers: string[] }> };
+type ProviderQuestion = { id: string; header?: string; question: string; options?: Array<{ label: string; description?: string }>; allowOther?: boolean; secret?: boolean };
+type StudioSessionEvent =
+  | { type: 'user_message'; messageId: string; text: string }
+  | { type: 'message_delta'; messageId: string; text: string }
+  | { type: 'approval_requested'; requestId: string; action: string; rationale?: string }
+  | { type: 'question_requested'; requestId: string; question: string; questions?: ProviderQuestion[] }
+  | { type: 'turn_completed'; messageId: string }
+  | { type: 'state_changed'; state: 'interrupted' | 'cancelled' | 'completed' | 'failed'; resumable: boolean }
+  | { type: 'error'; error: { code: string; message: string } };
+type SessionCapabilities = { streaming: boolean; resume: boolean; concurrentConversations: boolean; approvals: boolean; questions: boolean; stop: boolean; cancellation: boolean; workspaceAccessModes: Array<'read_only' | 'read_write'> };
+type StudioSessionGroup = { id: string; name: string; parent_id: string | null; sort_order: number };
+type StudioSession = {
+  id: string; project_id: string; title: string; description: string; provider_id: string; role: AgentRole;
+  group_id: string | null; sort_order: number;
+  worktree: { path: string; base_commit: string; head_commit: string | null; access_mode: 'read_only' | 'read_write'; environment_id: string | null } | null;
+  provider_reference: unknown | null; capabilities: SessionCapabilities | null;
+  status: 'preparing' | 'running' | 'paused' | 'completed' | 'cancelled' | 'failed';
+  error: { code: string; message: string } | null; events: StudioSessionEvent[];
+  created_at: string; updated_at: string; started_at: string | null; finished_at: string | null;
+};
+type StudioProviderStatus = {
+  provider: { id: string; name: string };
+  health: { status: 'available' } | { status: 'unavailable' | 'auth_required'; reason: string };
+  capabilities: SessionCapabilities;
+  available: boolean;
+};
+type SessionView = StudioSession;
 type GroupRow = { group: StudioSessionGroup; depth: number };
 type StudioSnapshot = { project_id: string; groups: StudioSessionGroup[]; sessions: SessionView[] };
 type ProviderResponse = { project_id: string; providers: StudioProviderStatus[] };
@@ -515,7 +542,7 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
     if (!this.error()) this.messageDraft.set('');
   }
   async respond(response: AgentInteractionResponse): Promise<void> { if (this.selectedId()) await this.sessionAction(this.selectedId(), 'respond', { response }); }
-  async submitQuestion(event: Extract<AgentSessionEvent, {type:'question_requested'}>): Promise<void> {
+  async submitQuestion(event: Extract<StudioSessionEvent, {type:'question_requested'}>): Promise<void> {
     if (event.questions?.length) {
       const answers = event.questions.map(question => ({ questionId: question.id, answers: [this.questionAnswer(event.requestId, question.id).trim()] })).filter(answer => answer.answers[0]);
       if (answers.length !== event.questions.length) { this.error.set('Answer each provider question before sending.'); return; }
