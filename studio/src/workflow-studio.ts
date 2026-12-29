@@ -28,7 +28,7 @@ type NodeCategory = 'action' | 'decision' | 'choice' | 'run_flow' | 'verify';
 type CanvasNode = { id: string; action: string; label?: string; kind: string; title: string; x: number; y: number; selected: boolean };
 
 const pages = [
-  { id: 'sessions', label: 'Sessions', description: 'Start and recover project sessions by role' },
+  { id: 'sessions', label: 'Sessions', description: 'Run and recover sessions' },
   { id: 'flows', label: 'Flows', description: 'Design, validate and publish workflows' },
   { id: 'recording', label: 'Recording', description: 'Turn a browser demonstration into an editable draft' },
   { id: 'test-flow', label: 'Test flow', description: 'Preview and run a saved draft in the dedicated test browser' },
@@ -114,8 +114,6 @@ const pageGroups = [
       <section class="studio-page feature-page sessions-page" [hidden]="page() !== 'sessions'" aria-labelledby="studio-page-title">
         @defer (when page() === 'sessions') {
           <umb-session-workbench [projectId]="projectId"></umb-session-workbench>
-        } @placeholder {
-          <p class="quiet-help" role="status">Opening the Sessions workbench…</p>
         }
       </section>
       <section class="studio-page flows-page" [hidden]="page() !== 'flows'" aria-label="Flows">
