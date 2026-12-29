@@ -176,7 +176,7 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     await page.getByRole('button', { name: 'Dev handoff 0', exact: true }).waitFor();
     await page.getByLabel('Session title').fill('Manual Dev through Studio');
     await page.getByLabel('Task and notes').fill('Inspect the synthetic temporary repository.');
-    await page.getByLabel('Role').selectOption('dev');
+    await page.locator('form.start-session').getByLabel('Role').selectOption('dev');
     await page.getByLabel('Provider').selectOption('codex');
     await page.getByLabel('Group').selectOption({ label: 'Dev handoff' });
     await page.getByRole('button', { name: 'Start session', exact: true }).click();
