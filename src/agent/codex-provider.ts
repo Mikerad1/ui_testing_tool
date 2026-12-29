@@ -438,11 +438,12 @@ class CodexAppServerHost {
   private readonly offNotification: () => void;
   private readonly offRequest: () => void;
   private readonly offExit: () => void;
+  private closePromise: Promise<void> | undefined;
 
   constructor(
     readonly rootSessionId: string,
     readonly client: CodexAppServerClient,
-    private readonly onEmpty: (host: CodexAppServerHost) => void,
+    private readonly onEmpty: (host: CodexAppServerHost) => Promise<void>,
   ) {
     this.offNotification = client.onNotification(message => {
       const params = object(message.params);
@@ -459,18 +460,23 @@ class CodexAppServerHost {
     this.offExit = client.onExit(error => {
       for (const session of this.sessions.values()) session.onHostExit(error);
       this.sessions.clear();
-      onEmpty(this);
+      void onEmpty(this).catch(() => undefined);
     });
   }
 
   add(session: CodexProviderSession): void { this.sessions.set(session.reference.conversationId, session); }
 
-  remove(session: CodexProviderSession): void {
+  async remove(session: CodexProviderSession): Promise<void> {
     this.sessions.delete(session.reference.conversationId);
-    if (!this.sessions.size) this.onEmpty(this);
+    if (!this.sessions.size) await this.onEmpty(this);
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.closePromise ??= this.closeInternal();
+    return this.closePromise;
+  }
+
+  private async closeInternal(): Promise<void> {
     for (const session of this.sessions.values()) session.onHostExit(new Error('The Codex app-server session was closed.'));
     this.sessions.clear();
     this.offNotification();
@@ -573,7 +579,7 @@ class CodexProviderSession implements AgentProviderSession {
       const termination = { state, resumable: true } as AgentSessionTermination;
       this.events.push({ type: 'state_changed', ...termination });
       this.events.close();
-      this.host.remove(this);
+      await this.host.remove(this);
       return { ok: true, value: termination };
     } catch (error) {
       this.terminatingState = undefined;
@@ -704,6 +710,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   private probePromise?: Promise<Probe>;
   private probeAt = 0;
   private readonly hosts = new Map<string, CodexAppServerHost>();
+  private readonly closingHosts = new Set<Promise<void>>();
   private readonly executable: string;
   private readonly commandPrefix: readonly string[];
   private readonly timeoutMs: number;
@@ -771,7 +778,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
       host.add(session);
       const sent = await session.send(input.task);
       if (!sent.ok) {
-        host.remove(session);
+        await host.remove(session);
         await this.removeHostIfEmpty(host);
         return { ok: false, error: failure('start_failed', sent.error.message, { providerCode: sent.error.providerCode }) };
       }
@@ -826,7 +833,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   async close(): Promise<void> {
     const hosts = [...this.hosts.values()];
     this.hosts.clear();
-    await Promise.all(hosts.map(host => host.close()));
+    await Promise.all([...hosts.map(host => host.close()), ...this.closingHosts]);
   }
 
   private async startContextual(input: Extract<AgentSessionStartInput, { kind: 'contextual' }>, workspace: AgentWorkspaceBinding): Promise<AgentResult<AgentProviderSession>> {
@@ -863,7 +870,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
       host.add(session);
       const sent = await session.send(input.task);
       if (!sent.ok) {
-        host.remove(session);
+        await host.remove(session);
         return { ok: false, error: failure('start_failed', sent.error.message, { providerCode: sent.error.providerCode }) };
       }
       return { ok: true, value: session };
@@ -947,7 +954,10 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   private createHost(rootSessionId: string, client: CodexAppServerClient): CodexAppServerHost {
     const host = new CodexAppServerHost(rootSessionId, client, empty => {
       if (this.hosts.get(rootSessionId) === empty) this.hosts.delete(rootSessionId);
-      void empty.close();
+      const closing = empty.close();
+      this.closingHosts.add(closing);
+      void closing.then(() => this.closingHosts.delete(closing), () => this.closingHosts.delete(closing));
+      return closing;
     });
     this.hosts.set(rootSessionId, host);
     return host;
