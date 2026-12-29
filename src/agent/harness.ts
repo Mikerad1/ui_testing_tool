@@ -142,21 +142,58 @@ export const AgentFailureSchema = z.object({
   code: AgentFailureCodeSchema,
   message: z.string().trim().min(1).max(500),
   capability: z.string().trim().min(1).max(80).optional(),
+  providerCode: z.string().trim().min(1).max(80).optional(),
 }).strict();
 export type AgentFailure = z.infer<typeof AgentFailureSchema>;
 
 export type AgentResult<T> = { ok: true; value: T } | { ok: false; error: AgentFailure };
 
-export const AgentInteractionResponseSchema = z.discriminatedUnion('kind', [
+export const AgentQuestionOptionSchema = z.object({
+  label: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(500).optional(),
+}).strict();
+export type AgentQuestionOption = z.infer<typeof AgentQuestionOptionSchema>;
+
+export const AgentQuestionSchema = z.object({
+  id: stableId,
+  header: z.string().trim().max(120).optional(),
+  question: z.string().trim().min(1).max(2_000),
+  options: z.array(AgentQuestionOptionSchema).max(20).optional(),
+  allowOther: z.boolean().default(false),
+  secret: z.boolean().default(false),
+}).strict();
+export type AgentQuestion = z.infer<typeof AgentQuestionSchema>;
+
+const AgentQuestionAnswerSchema = z.object({
+  questionId: stableId,
+  answers: z.array(z.string().trim().min(1).max(4_000)).min(1).max(20),
+}).strict();
+export type AgentQuestionAnswer = z.infer<typeof AgentQuestionAnswerSchema>;
+
+export const AgentInteractionResponseSchema = z.union([
   z.object({ kind: z.literal('approval'), requestId: stableId, approved: z.boolean(), reason: z.string().trim().max(500).optional() }).strict(),
-  z.object({ kind: z.literal('question'), requestId: stableId, answer: z.string().trim().min(1).max(4_000) }).strict(),
+  z.object({
+    kind: z.literal('question'),
+    requestId: stableId,
+    answer: z.string().trim().min(1).max(4_000).optional(),
+    answers: z.array(AgentQuestionAnswerSchema).min(1).max(10).optional(),
+  }).strict().superRefine((value, context) => {
+    if ((value.answer === undefined) === (value.answers === undefined)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['answers'], message: 'Provide either one text answer or structured answers.' });
+    }
+  }),
 ]);
 export type AgentInteractionResponse = z.infer<typeof AgentInteractionResponseSchema>;
 
 export const AgentSessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('message_delta'), messageId: stableId, text: z.string().max(20_000) }).strict(),
   z.object({ type: z.literal('approval_requested'), requestId: stableId, action: z.string().trim().min(1).max(500), rationale: z.string().trim().max(2_000).optional() }).strict(),
-  z.object({ type: z.literal('question_requested'), requestId: stableId, question: z.string().trim().min(1).max(2_000) }).strict(),
+  z.object({
+    type: z.literal('question_requested'),
+    requestId: stableId,
+    question: z.string().trim().min(1).max(2_000),
+    questions: z.array(AgentQuestionSchema).min(1).max(10).optional(),
+  }).strict(),
   z.object({ type: z.literal('turn_completed'), messageId: stableId }).strict(),
   z.object({ type: z.literal('state_changed'), state: z.enum(['interrupted', 'cancelled', 'completed', 'failed']), resumable: z.boolean() }).strict(),
   z.object({ type: z.literal('error'), error: AgentFailureSchema }).strict(),
