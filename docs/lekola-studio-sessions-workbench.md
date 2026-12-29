@@ -1,6 +1,6 @@
 # Lekola Studio sessions workbench
 
-The Sessions page starts and recovers project runs in the existing session worktree manager. Every run records its project, role, group, provider reference, capability set, lifecycle state, allocated workspace path, base commit, and current worktree metadata. Session metadata is stored in the user's Studio state directory at `~/.umb/studio/sessions`, with a project-keyed filename and owner-only file permissions. It does not write session metadata into the repository.
+The Sessions page starts and recovers project runs in the existing session worktree manager. Every run records its project, role, group, provider reference, capability set, lifecycle state, allocated workspace path, base commit, and current worktree metadata. Session metadata is stored in the user's Studio state directory at `~/.umb/studio/sessions`, with a hashed project-keyed filename and restrictive local file mode where supported. It does not write session metadata into the repository.
 
 ## Workbench behavior
 

@@ -9,11 +9,8 @@ import {
   AgentInteractionResponseSchema,
   AgentSessionEventSchema,
   AgentSessionReferenceSchema,
-  type AgentProviderCapabilities,
   type AgentProviderDiscovery,
   type AgentProviderSession,
-  type AgentSessionEvent,
-  type AgentSessionReference,
   type AgentRole,
 } from '../agent/harness.js';
 import type { SessionWorktreeManager } from './session-worktrees.js';
@@ -259,12 +256,12 @@ export class StudioSessionWorkbench {
   private readonly eventBuffer = new Map<string, StudioSessionEvent[]>();
   constructor(
     readonly projectId: string,
-    projectRoot: string,
+    stateRoot: string,
     private readonly config: Config,
     private readonly harness: AgentHarness,
     private readonly worktrees: SessionWorktreeManager | undefined,
   ) {
-    this.store = new StudioSessionStore(projectRoot, projectId);
+    this.store = new StudioSessionStore(stateRoot, projectId);
   }
   async providers(): Promise<StudioProviderStatus[]> {
     const found = await this.harness.discover();
