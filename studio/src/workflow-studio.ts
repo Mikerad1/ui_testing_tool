@@ -112,7 +112,11 @@ const pageGroups = [
       </div>
 
       <section class="studio-page feature-page sessions-page" [hidden]="page() !== 'sessions'" aria-labelledby="studio-page-title">
-        <umb-session-workbench [projectId]="projectId"></umb-session-workbench>
+        @defer (when page() === 'sessions') {
+          <umb-session-workbench [projectId]="projectId"></umb-session-workbench>
+        } @placeholder {
+          <p class="quiet-help" role="status">Opening the Sessions workbench…</p>
+        }
       </section>
       <section class="studio-page flows-page" [hidden]="page() !== 'flows'" aria-label="Flows">
       @if (validation()?.diagnostics; as issues) {
