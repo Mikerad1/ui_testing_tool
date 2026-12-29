@@ -21,7 +21,7 @@ Studio's authenticated same-origin API exposes provider discovery, project-scope
 Run the focused store and Studio API lifecycle checks with:
 
 ```sh
-node --import tsx --test tests/studio.sessions.store.test.ts tests/studio.sessions.api.test.ts
+node --import tsx --test tests/studio.sessions.store.test.ts tests/studio.sessions.api.test.ts tests/studio.sessions.ui.test.ts
 ```
 
 Studio build and typecheck are available through `npm run studio:build` and `npm run studio:typecheck`. A live provider smoke check requires an existing authorized Codex CLI login and a separately created synthetic temporary repository; no credentials are copied or stored by Studio.

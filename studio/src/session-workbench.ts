@@ -416,7 +416,7 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   canCancel(): boolean { return !!this.selected()?.capabilities?.cancellation && ['running','preparing'].includes(this.selected()?.status ?? ''); }
   canResume(): boolean {
     const session = this.selected();
-    return !!session?.capabilities?.resume && !!session.provider_reference && !!session.worktree && session.status !== 'running' && session.status !== 'preparing';
+    return !!session?.capabilities?.resume && !!session.provider_reference && !!session.worktree && (session.status === 'paused' || session.status === 'failed');
   }
   canSend(): boolean { return !!this.selected()?.capabilities?.streaming && this.selected()?.status === 'running'; }
   optionLabels(options: Array<{label: string; description?: string}> | undefined): string { return (options ?? []).map(item => item.label).join(', '); }

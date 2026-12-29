@@ -153,7 +153,7 @@ test('a session-store size rejection preserves the previous readable state', asy
     const largeEvents = Array.from({ length: 100 }, (_, index) => ({
       type: 'user_message' as const,
       messageId: randomUUID(),
-      text: 'x'.repeat(20_000) + String(index),
+      text: 'x'.repeat(20_000 - String(index).length) + String(index),
     }));
     let saved = 0;
     let rejected: unknown;
