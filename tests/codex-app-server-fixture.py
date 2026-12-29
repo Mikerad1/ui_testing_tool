@@ -1,0 +1,108 @@
+import json
+import os
+import pathlib
+import sys
+
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+
+args = sys.argv[1:]
+if args[0] == '--version':
+    print('codex-cli ' + os.environ.get('UMB_CODEX_FIXTURE_VERSION', '0.146.0'))
+    raise SystemExit(0)
+
+if args[:2] == ['app-server', 'generate-ts']:
+    output = pathlib.Path(args[args.index('--out') + 1])
+    (output / 'v2').mkdir(parents=True)
+    methods = ['thread/start', 'thread/resume', 'thread/fork', 'turn/start', 'turn/interrupt']
+    if os.environ.get('UMB_CODEX_FIXTURE_MISSING') == 'resume':
+        methods.remove('thread/resume')
+    requests = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval', 'item/tool/requestUserInput']
+    (output / 'ClientRequest.ts').write_text('\n'.join('"method": "%s"' % method for method in methods))
+    (output / 'ServerRequest.ts').write_text('\n'.join('"method": "%s"' % method for method in requests))
+    (output / 'ServerNotification.ts').write_text('"method": "item/agentMessage/delta"\n"method": "turn/completed"')
+    (output / 'v2' / 'SandboxMode.ts').write_text('export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";')
+    (output / 'v2' / 'ThreadStartParams.ts').write_text('cwd?: string | null, sandbox?: SandboxMode | null')
+    (output / 'v2' / 'ThreadResumeParams.ts').write_text('cwd?: string | null, sandbox?: SandboxMode | null')
+    (output / 'v2' / 'ThreadForkParams.ts').write_text('cwd?: string | null, sandbox?: SandboxMode | null')
+    (output / 'v2' / 'CommandExecutionApprovalDecision.ts').write_text('export type CommandExecutionApprovalDecision = "accept" | "decline";')
+    (output / 'v2' / 'FileChangeApprovalDecision.ts').write_text('export type FileChangeApprovalDecision = "accept" | "decline";')
+    (output / 'v2' / 'PermissionsRequestApprovalResponse.ts').write_text('scope: "turn", permissions: GrantedPermissionProfile')
+    (output / 'v2' / 'ToolRequestUserInputResponse.ts').write_text('export type ToolRequestUserInputResponse = { answers: Record<string, string[]> };')
+    raise SystemExit(0)
+
+if args[0] != 'app-server':
+    raise SystemExit(2)
+if os.environ.get('UMB_CODEX_FIXTURE_MALFORMED') == '1':
+    sys.stdout.write('not-json\n')
+    sys.stdout.flush()
+
+turn_sequence = 0
+active_turn = None
+threads = {}
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        raise SystemExit(9)
+    method = message.get('method')
+    params = message.get('params') or {}
+    if method == 'initialize':
+        send({'id': message['id'], 'result': {'userAgent': 'fixture', 'codexHome': '/tmp/codex', 'platformFamily': 'unix', 'platformOs': 'linux'}})
+    elif method == 'account/read':
+        account = None if os.environ.get('UMB_CODEX_FIXTURE_AUTH') == 'none' or any(key in os.environ for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')) else {'type': 'chatgpt', 'email': 'private@example.test', 'planType': 'plus'}
+        send({'id': message['id'], 'result': {'account': account, 'requiresOpenaiAuth': account is None}})
+    elif method == 'thread/start':
+        thread = {'id': 'thr-primary', 'sessionId': 'session-root', 'cwd': params['cwd']}
+        threads[thread['id']] = thread
+        send({'id': message['id'], 'result': {'thread': thread, 'cwd': thread['cwd']}})
+    elif method == 'thread/fork':
+        parent = threads[params['threadId']]
+        thread = {'id': 'thr-context', 'sessionId': parent['sessionId'], 'cwd': params['cwd']}
+        threads[thread['id']] = thread
+        send({'id': message['id'], 'result': {'thread': thread, 'cwd': thread['cwd']}})
+    elif method == 'thread/resume':
+        thread_id = params['threadId']
+        existing = threads.get(thread_id, {})
+        root = os.environ.get('UMB_CODEX_FIXTURE_ROOT_ID', existing.get('sessionId', 'session-root'))
+        cwd = os.environ.get('UMB_CODEX_FIXTURE_RESUME_CWD', params.get('cwd', existing.get('cwd', os.getcwd())))
+        thread = {'id': thread_id, 'sessionId': root, 'cwd': cwd}
+        threads[thread_id] = thread
+        send({'id': message['id'], 'result': {'thread': thread, 'cwd': cwd}})
+    elif method == 'turn/start':
+        turn_sequence += 1
+        active_turn = 'turn-' + str(turn_sequence)
+        thread_id = params['threadId']
+        prompt = params['input'][0]['text']
+        if prompt.startswith('offline:'):
+            send({'id': message['id'], 'error': {'code': 'network_unavailable', 'message': 'Network connection is offline.'}})
+            continue
+        send({'id': message['id'], 'result': {'turn': {'id': active_turn, 'status': 'inProgress', 'items': [], 'error': None}}})
+        send({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': active_turn}}})
+        if prompt.startswith('approval:'):
+            send({'id': 'approval-' + str(turn_sequence), 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': thread_id, 'turnId': active_turn, 'itemId': 'item-approval', 'command': 'echo safe', 'cwd': os.getcwd(), 'reason': 'Fixture approval'}})
+        elif prompt.startswith('permission:'):
+            send({'id': 'permission-' + str(turn_sequence), 'method': 'item/permissions/requestApproval', 'params': {'threadId': thread_id, 'turnId': active_turn, 'itemId': 'item-permission', 'cwd': os.getcwd(), 'reason': 'Fixture permission', 'permissions': {'network': None, 'fileSystem': {'read': None, 'write': ['/tmp/codex-fixture.txt']}}}})
+        elif prompt.startswith('question:'):
+            send({'id': 'question-' + str(turn_sequence), 'method': 'item/tool/requestUserInput', 'params': {'threadId': thread_id, 'turnId': active_turn, 'itemId': 'item-question', 'questions': [
+                {'id': 'choice', 'header': 'Choice', 'question': 'Choose one', 'isOther': True, 'isSecret': False, 'options': [{'label': 'A', 'description': 'First option'}, {'label': 'B', 'description': 'Second option'}]},
+                {'id': 'secret', 'header': 'Secret', 'question': 'Enter a private value', 'isOther': False, 'isSecret': True, 'options': None}
+            ]}})
+        elif not prompt.startswith('hold:'):
+            send({'method': 'item/agentMessage/delta', 'params': {'threadId': thread_id, 'turnId': active_turn, 'itemId': 'item-message', 'delta': 'READY'}})
+            send({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': active_turn, 'status': 'completed', 'error': None}}})
+            active_turn = None
+    elif method == 'turn/steer':
+        send({'id': message['id'], 'result': {'turnId': params['expectedTurnId']}})
+    elif method == 'turn/interrupt':
+        send({'id': message['id'], 'result': {}})
+        send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'interrupted', 'error': None}}})
+        active_turn = None
+    elif str(message.get('id', '')).startswith(('approval-', 'permission-', 'question-')):
+        send({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-primary', 'turnId': active_turn, 'itemId': 'item-reply', 'delta': json.dumps(message.get('result'), separators=(',', ':'))}})
+        send({'method': 'turn/completed', 'params': {'threadId': 'thr-primary', 'turn': {'id': active_turn, 'status': 'completed', 'error': None}}})
+        active_turn = None
+    elif method == 'initialized':
+        pass

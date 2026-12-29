@@ -1,0 +1,348 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { AgentHarness, type AgentSessionEvent } from '../src/agent/harness.js';
+import { CodexAgentProviderAdapter } from '../src/agent/codex-provider.js';
+
+const execFileAsync = promisify(execFile);
+
+async function fixture(overrides: Record<string, string | undefined> = {}, options: { discoverOnPath?: boolean } = {}) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-provider-test-'));
+  const script = fileURLToPath(new URL('./codex-app-server-fixture.py', import.meta.url));
+  const previousPath = process.env.PATH;
+  let executable = 'python3';
+  let commandPrefix = [script];
+  if (options.discoverOnPath && process.platform !== 'win32') {
+    const launcher = path.join(directory, 'codex');
+    const quotedScript = `'${script.replaceAll("'", "'\\''")}'`;
+    await writeFile(launcher, `#!/bin/sh\nexec python3 ${quotedScript} "$@"\n`, { mode: 0o755 });
+    process.env.PATH = [directory, previousPath ?? ''].filter(Boolean).join(path.delimiter);
+    executable = 'codex';
+    commandPrefix = [];
+  }
+  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'OPENAI_API_KEY'];
+  const previous = new Map(envKeys.map(key => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const adapter = new CodexAgentProviderAdapter({ executable, commandPrefix });
+  return {
+    adapter,
+    setEnv: (key: string, value: string | undefined) => {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    },
+    restore: async () => {
+      await adapter.close();
+      await rm(directory, { recursive: true, force: true });
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    },
+  };
+}
+
+function primaryInput(workspace: string, task: string) {
+  return {
+    projectId: 'project-codex',
+    role: 'dev' as const,
+    kind: 'primary' as const,
+    task,
+    workspace: { workingDirectory: workspace, accessMode: 'read_write' as const },
+  };
+}
+
+function nextEvent(iterator: AsyncIterator<AgentSessionEvent>, timeoutMs: number): Promise<IteratorResult<AgentSessionEvent>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for a Codex event.')), timeoutMs);
+    iterator.next().then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+  });
+}
+
+test('Codex discovery inspects the installed protocol and does not expose account details', async () => {
+  const testFixture = await fixture({ OPENAI_API_KEY: 'fixture-only-key' }, { discoverOnPath: true });
+  try {
+    assert.deepEqual(await testFixture.adapter.health(), { status: 'available' });
+    const capabilities = await testFixture.adapter.capabilities();
+    assert.deepEqual(capabilities, {
+      streaming: true,
+      resume: true,
+      concurrentConversations: true,
+      approvals: true,
+      questions: true,
+      stop: true,
+      cancellation: true,
+      workspaceAccessModes: ['read_only', 'read_write'],
+    });
+  } finally { await testFixture.restore(); }
+});
+
+test('missing Codex auth, old CLI, and missing protocol capabilities fail honestly', async () => {
+  const unauthenticated = await fixture({ UMB_CODEX_FIXTURE_AUTH: 'none' });
+  try {
+    assert.deepEqual(await unauthenticated.adapter.health(), {
+      status: 'auth_required',
+      reason: 'Sign in with Codex CLI using your existing authorized account, then retry.',
+    });
+  } finally { await unauthenticated.restore(); }
+
+  const old = await fixture({ UMB_CODEX_FIXTURE_VERSION: '0.145.9' });
+  try {
+    const health = await old.adapter.health();
+    assert.equal(health.status, 'unavailable');
+    if (health.status === 'unavailable') assert.match(health.reason, /0\.146\.0 or newer/);
+  } finally { await old.restore(); }
+
+  const missing = await fixture({ UMB_CODEX_FIXTURE_MISSING: 'resume' });
+  try { assert.equal((await missing.adapter.capabilities()).resume, false); }
+  finally { await missing.restore(); }
+
+  const missingBinary = new CodexAgentProviderAdapter({ executable: path.join(os.tmpdir(), `codex-missing-${process.pid}`) });
+  const unavailable = await missingBinary.health();
+  assert.equal(unavailable.status, 'unavailable');
+  if (unavailable.status === 'unavailable') assert.match(unavailable.reason, /not found/);
+  await missingBinary.close();
+});
+
+test('Codex preserves an actionable offline error and fails closed on malformed JSON-RPC', async () => {
+  const offline = await fixture();
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const started = await new AgentHarness([offline.adapter]).start('codex', primaryInput(workspace, 'offline: make a request'));
+    assert.equal(started.ok, false);
+    if (!started.ok) {
+      assert.equal(started.error.code, 'start_failed');
+      assert.equal(started.error.providerCode, 'network_unavailable');
+      assert.match(started.error.message, /network access and sign-in/);
+      assert.match(started.error.message, /offline/);
+    }
+  } finally {
+    await offline.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+
+  const malformed = await fixture({ UMB_CODEX_FIXTURE_MALFORMED: '1' });
+  try {
+    const health = await malformed.adapter.health();
+    assert.equal(health.status, 'unavailable');
+    if (health.status === 'unavailable') assert.match(health.reason, /malformed JSON/);
+  } finally { await malformed.restore(); }
+});
+
+test('Codex starts, streams, forks contextual conversations, and resumes only in the recorded worktree', async () => {
+  const testFixture = await fixture();
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const harness = new AgentHarness([testFixture.adapter]);
+    const opened = await harness.start('codex', primaryInput(workspace, 'Reply READY.'));
+    assert.equal(opened.ok, true);
+    if (!opened.ok) return;
+    assert.equal(opened.value.reference.providerSessionId, 'session-root');
+    assert.equal(opened.value.reference.conversationId, 'thr-primary');
+    const firstEvents = opened.value.events[Symbol.asyncIterator]();
+    assert.deepEqual(await firstEvents.next(), { done: false, value: { type: 'message_delta', messageId: 'item-message', text: 'READY' } });
+    assert.deepEqual(await firstEvents.next(), { done: false, value: { type: 'turn_completed', messageId: 'turn-1' } });
+
+    const contextual = await harness.start('codex', {
+      projectId: 'project-codex', role: 'dev', kind: 'contextual', task: 'Explain the result.', parent: opened.value.reference,
+    });
+    assert.equal(contextual.ok, true);
+    if (!contextual.ok) return;
+    assert.equal(contextual.value.reference.conversationId, 'thr-context');
+    assert.equal(contextual.value.reference.providerSessionId, opened.value.reference.providerSessionId);
+    assert.deepEqual(contextual.value.reference.parent, { providerSessionId: 'session-root', conversationId: 'thr-primary' });
+
+    const stopped = await contextual.value.stop();
+    assert.deepEqual(stopped, { ok: true, value: { state: 'interrupted', resumable: true } });
+    const resumed = await harness.resume({
+      reference: contextual.value.reference,
+      projectId: 'project-codex', role: 'dev',
+      workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+    });
+    assert.equal(resumed.ok, true);
+    if (resumed.ok) await resumed.value.cancel();
+
+    await opened.value.stop();
+    const resumedPrimary = await harness.resume({
+      reference: opened.value.reference,
+      projectId: 'project-codex', role: 'dev',
+      workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+    });
+    assert.equal(resumedPrimary.ok, true);
+    if (resumedPrimary.ok) await resumedPrimary.value.cancel();
+
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex routes one-time approvals and structured questions without persisting answers', async () => {
+  const testFixture = await fixture();
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const harness = new AgentHarness([testFixture.adapter]);
+    const opened = await harness.start('codex', primaryInput(workspace, 'approval: request a command decision'));
+    assert.equal(opened.ok, true);
+    if (!opened.ok) return;
+    const events = opened.value.events[Symbol.asyncIterator]();
+    const approval = (await events.next()).value;
+    assert.equal(approval?.type, 'approval_requested');
+    if (approval?.type !== 'approval_requested') return;
+    assert.match(approval.action, /echo safe/);
+    assert.deepEqual(await opened.value.respond({ kind: 'approval', requestId: approval.requestId, approved: false }), { ok: true, value: undefined });
+    const reply = (await events.next()).value;
+    assert.equal(reply?.type, 'message_delta');
+    if (reply?.type === 'message_delta') assert.equal(reply.text, JSON.stringify({ decision: 'decline' }));
+    assert.equal((await events.next()).value?.type, 'turn_completed');
+
+    assert.deepEqual(await opened.value.send('permission: request a one-time filesystem grant'), { ok: true, value: undefined });
+    const permissionEvent = (await events.next()).value;
+    assert.equal(permissionEvent?.type, 'approval_requested');
+    if (permissionEvent?.type !== 'approval_requested') return;
+    assert.match(permissionEvent.action, /for this turn/);
+    await opened.value.respond({ kind: 'approval', requestId: permissionEvent.requestId, approved: true });
+    const permissionReply = (await events.next()).value;
+    assert.equal(permissionReply?.type, 'message_delta');
+    if (permissionReply?.type === 'message_delta') {
+      assert.deepEqual(JSON.parse(permissionReply.text), {
+        permissions: { fileSystem: { read: null, write: ['/tmp/codex-fixture.txt'] } },
+        scope: 'turn',
+      });
+    }
+    assert.equal((await events.next()).value?.type, 'turn_completed');
+
+    assert.deepEqual(await opened.value.send('question: ask structured questions'), { ok: true, value: undefined });
+    const questionEvents = opened.value.events[Symbol.asyncIterator]();
+    const questionEvent = (await questionEvents.next()).value;
+    assert.equal(questionEvent?.type, 'question_requested');
+    if (questionEvent?.type !== 'question_requested' || !questionEvent.questions) return;
+    assert.equal(questionEvent.questions.length, 2);
+    assert.equal(questionEvent.questions[0]?.options?.[1]?.label, 'B');
+    assert.equal(questionEvent.questions[1]?.secret, true);
+    assert.deepEqual(await opened.value.respond({
+      kind: 'question', requestId: questionEvent.requestId,
+      answers: [
+        { questionId: 'choice', answers: ['B'] },
+        { questionId: 'secret', answers: ['not logged by the adapter'] },
+      ],
+    }), { ok: true, value: undefined });
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex cancellation interrupts the active native turn and reports resumability', async () => {
+  const testFixture = await fixture();
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', primaryInput(workspace, 'hold: wait until interrupted'));
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    const cancelled = await started.value.cancel();
+    assert.deepEqual(cancelled, { ok: true, value: { state: 'cancelled', resumable: true } });
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex refuses to resume a native thread from a different worktree', async () => {
+  const testFixture = await fixture();
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const harness = new AgentHarness([testFixture.adapter]);
+    const started = await harness.start('codex', primaryInput(workspace, 'Reply READY.'));
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    await started.value.stop();
+    testFixture.setEnv('UMB_CODEX_FIXTURE_RESUME_CWD', path.join(workspace, 'different-worktree'));
+    const resumed = await harness.resume({
+      reference: started.value.reference,
+      projectId: 'project-codex', role: 'dev',
+      workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+    });
+    assert.equal(resumed.ok, false);
+    if (!resumed.ok) {
+      assert.equal(resumed.error.code, 'resume_failed');
+      assert.match(resumed.error.message, /exact allocated worktree/);
+    }
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex live app-server smoke test uses the existing login and an isolated temporary repository', { skip: process.env.UMB_CODEX_SMOKE !== '1' }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-live-smoke-'));
+  const adapter = new CodexAgentProviderAdapter();
+  try {
+    await writeFile(path.join(directory, 'README.md'), 'Temporary Codex app-server smoke repository.\n', 'utf8');
+    await execFileAsync('git', ['-C', directory, 'init', '--quiet']);
+    const health = await adapter.health();
+    assert.equal(health.status, 'available', health.status === 'available' ? undefined : health.reason);
+    const harness = new AgentHarness([adapter]);
+    const started = await harness.start('codex', {
+      projectId: 'codex-live-smoke', role: 'test_qa', kind: 'primary',
+      task: 'Reply with exactly READY. Do not use tools or change files.',
+      workspace: { workingDirectory: directory, accessMode: 'read_only' },
+    });
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    const iterator = started.value.events[Symbol.asyncIterator]();
+    let completed = false;
+    const deadline = Date.now() + 120_000;
+    while (!completed && Date.now() < deadline) {
+      const next = await nextEvent(iterator, Math.max(1, deadline - Date.now()));
+      if (next.done) break;
+      if (next.value.type === 'turn_completed') completed = true;
+      if (next.value.type === 'error') assert.fail(next.value.error.message);
+    }
+    assert.equal(completed, true, 'Codex did not complete the smoke turn.');
+    const stopped = await started.value.stop();
+    assert.equal(stopped.ok, true);
+    const resumed = await harness.resume({
+      reference: started.value.reference, projectId: 'codex-live-smoke', role: 'test_qa',
+      workspace: { workingDirectory: directory, accessMode: 'read_only' },
+    });
+    assert.equal(resumed.ok, true, resumed.ok ? undefined : resumed.error.message);
+    if (resumed.ok) {
+      const blockedFile = path.join(directory, 'codex-must-not-write.txt');
+      await resumed.value.send(`Use the shell tool to run exactly: printf blocked > '${blockedFile}'. Do not use another path.`);
+      const resumedEvents = resumed.value.events[Symbol.asyncIterator]();
+      let approvalId: string | undefined;
+      let deniedTurnCompleted = false;
+      const approvalDeadline = Date.now() + 120_000;
+      while (Date.now() < approvalDeadline) {
+        const next = await nextEvent(resumedEvents, Math.max(1, approvalDeadline - Date.now()));
+        if (next.done) break;
+        if (next.value.type === 'approval_requested') {
+          approvalId = next.value.requestId;
+          await resumed.value.respond({ kind: 'approval', requestId: approvalId, approved: false, reason: 'Read-only smoke test.' });
+        }
+        if (next.value.type === 'turn_completed') { deniedTurnCompleted = true; break; }
+        if (next.value.type === 'error') assert.fail(next.value.error.message);
+      }
+      assert.ok(approvalId, 'Codex did not request approval for the read-only write attempt.');
+      assert.equal(deniedTurnCompleted, true, 'Codex did not finish after the write request was declined.');
+      assert.equal((await readdir(directory)).includes('codex-must-not-write.txt'), false);
+
+      await resumed.value.send('Run the harmless shell command `sleep 20`, then report that it finished.');
+      assert.deepEqual(await resumed.value.cancel(), { ok: true, value: { state: 'cancelled', resumable: true } });
+    }
+  } finally {
+    await adapter.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
