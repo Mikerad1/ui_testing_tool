@@ -419,7 +419,7 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
     return !!session?.capabilities?.resume && !!session.provider_reference && !!session.worktree && session.status !== 'running' && session.status !== 'preparing';
   }
   canSend(): boolean { return !!this.selected()?.capabilities?.streaming && this.selected()?.status === 'running'; }
-  optionLabels(options: Array<{label: string; description?: string}>): string { return options.map(item => item.label).join(', '); }
+  optionLabels(options: Array<{label: string; description?: string}> | undefined): string { return (options ?? []).map(item => item.label).join(', '); }
   questionAnswer(requestId: string, questionId: string): string { return this.answerDrafts()[requestId + ':' + questionId] ?? ''; }
   setQuestionAnswer(requestId: string, questionId: string, value: string): void { this.answerDrafts.set({ ...this.answerDrafts(), [requestId + ':' + questionId]: value }); }
 
