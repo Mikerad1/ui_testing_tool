@@ -56,6 +56,11 @@ test('session metadata is isolated by project while sharing one private state ro
     await projectA.saveSession(item);
 
     assert.deepEqual(await projectA.getSession(item.id), item);
+    await Promise.all([
+      projectA.resolveRequests(item.id, ['approval-a']),
+      projectA.resolveRequests(item.id, ['question-b']),
+    ]);
+    assert.deepEqual((await projectA.getSession(item.id))?.resolved_requests.sort(), ['approval-a', 'question-b']);
     assert.equal(await projectB.getSession(item.id), undefined);
     assert.deepEqual((await projectB.snapshot()).groups, []);
   } finally {

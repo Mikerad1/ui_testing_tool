@@ -158,6 +158,20 @@ export class StudioSessionStore {
       return next;
     });
   }
+  async resolveRequests(id: string, requestIds: string[]): Promise<StudioSession> {
+    return this.mutate(state => {
+      const index = state.sessions.findIndex(item => item.id === id);
+      if (index < 0) throw new StudioSessionError('session_not_found', 'That session does not exist in this project.', 404);
+      const current = state.sessions[index]!;
+      const next = StudioSessionSchema.parse({
+        ...current,
+        resolved_requests:[...new Set([...current.resolved_requests, ...requestIds])].slice(-200),
+        updated_at:timestamp(),
+      });
+      state.sessions[index] = next;
+      return next;
+    });
+  }
   async createGroup(name: string, parentId: string | null): Promise<StudioSessionGroup> {
     const cleanName = nameSchema.safeParse(name);
     if (!cleanName.success) throw new StudioSessionError('invalid_group_name', 'Enter a group name up to 80 characters.');
@@ -405,7 +419,7 @@ export class StudioSessionWorkbench {
             const current = await this.store.getSession(id);
             if (current && this.active.get(id) === session) {
               const ids = current.events.filter(item => item.type === 'approval_requested' || item.type === 'question_requested').map(item => item.requestId);
-              await this.update(id, { resolved_requests:[...new Set([...current.resolved_requests, ...ids])].slice(-200) }).catch(() => undefined);
+              await this.store.resolveRequests(id, ids).catch(() => undefined);
             }
           }
         }
@@ -503,8 +517,7 @@ export class StudioSessionWorkbench {
       if (record.resolved_requests.includes(parsed.data.requestId)) throw new StudioSessionError('interaction_already_resolved', 'That provider request was already resolved.', 409);
       if (this.active.get(id) !== session) throw new StudioSessionError('session_not_active','The provider session ended before the response could be sent.',409);
       const result=await session.respond(parsed.data); if(!result.ok)throw new StudioSessionError(result.error.code,result.error.message,409);
-      const current = await this.store.getSession(id);
-      if (current) await this.update(id, { resolved_requests:[...new Set([...current.resolved_requests, parsed.data.requestId])].slice(-200) });
+      await this.store.resolveRequests(id, [parsed.data.requestId]);
     });
   }
   async moveSession(id: string, groupId: string | null): Promise<StudioSession> { return this.store.moveSession(id,groupId); }
