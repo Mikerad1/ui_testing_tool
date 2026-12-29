@@ -442,12 +442,12 @@ const pageGroups = [
           <umb-learnings [projectId]="projectId"></umb-learnings>
         </section>
       }
-      @if (page() === 'dev-history') {
+      @defer (when page() === 'dev-history') {
         <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
           <umb-dev-history [projectId]="projectId"></umb-dev-history>
         </section>
       }
-      @if (page() === 'qa-history') {
+      @defer (when page() === 'qa-history') {
         <section class="studio-page feature-page orienteering-feature" aria-labelledby="studio-page-title">
           <umb-qa-history [projectId]="projectId"></umb-qa-history>
         </section>
