@@ -80,17 +80,23 @@ test('planned providers remain visible but cannot start without a real adapter',
   }
 });
 
-test('an orphaned running session becomes resumable recovery state after Studio restarts', async () => {
+test('an orphaned resumable session becomes paused recovery state after Studio restarts', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-recovery-'));
   try {
     const store = new StudioSessionStore(root, 'project-recovery');
     const orphaned = session('project-recovery', null, 'Interrupted run');
     orphaned.status = 'running';
+    orphaned.provider_reference = {
+      version: 1, providerId: 'codex', providerSessionId: 'provider-session', conversationId: 'conversation',
+      projectId: 'project-recovery', role: 'dev', kind: 'primary',
+    };
+    orphaned.worktree = { path: root, base_commit: 'a'.repeat(40), head_commit: null, access_mode: 'read_write', environment_id: null };
+    orphaned.capabilities = { streaming: true, resume: true, concurrentConversations: false, approvals: true, questions: true, stop: true, cancellation: true, workspaceAccessModes: ['read_write'] };
     await store.saveSession(orphaned);
 
     const workbench = new StudioSessionWorkbench('project-recovery', root, {} as never, new AgentHarness([]), undefined);
     const snapshot = await workbench.snapshot();
-    assert.equal(snapshot.sessions[0]?.status, 'failed');
+    assert.equal(snapshot.sessions[0]?.status, 'paused');
     assert.equal(snapshot.sessions[0]?.error?.code, 'session_process_restarted');
   } finally {
     await rm(root, { recursive: true, force: true });
