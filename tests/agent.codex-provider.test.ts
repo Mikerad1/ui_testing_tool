@@ -17,7 +17,7 @@ async function fixture(overrides: Record<string, string | undefined> = {}, optio
   const previousPath = process.env.PATH;
   let executable = 'python3';
   let commandPrefix = [script];
-  if (options.discoverOnPath) {
+  if (options.discoverOnPath && process.platform !== 'win32') {
     const launcher = path.join(directory, 'codex');
     const quotedScript = `'${script.replaceAll("'", "'\\''")}'`;
     await writeFile(launcher, `#!/bin/sh\nexec python3 ${quotedScript} "$@"\n`, { mode: 0o755 });

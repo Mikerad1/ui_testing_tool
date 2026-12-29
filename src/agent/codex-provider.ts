@@ -254,6 +254,7 @@ class CodexAppServerClient {
     child.stderr.on('data', () => undefined);
     this.lines.on('line', line => this.onLine(line));
     child.once('error', error => this.failPending(error));
+    child.stdin.on('error', error => this.failPending(error));
     child.once('exit', (code, signal) => {
       const error = new Error(`Codex app-server exited${code === null ? ` (${signal ?? 'unknown signal'})` : ` with code ${code}`}.`);
       this.failPending(error);
@@ -335,14 +336,25 @@ class CodexAppServerClient {
     if (this.child.stdin.writable) this.child.stdin.end();
     if (this.child.exitCode !== null || this.child.signalCode !== null) return;
     await new Promise<void>(resolve => {
-      const timer = setTimeout(() => {
+      let gracefulTimer: NodeJS.Timeout;
+      let finalTimer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        clearTimeout(gracefulTimer);
+        if (finalTimer) clearTimeout(finalTimer);
+        this.child.removeListener('exit', finish);
+        resolve();
+      };
+      this.child.once('exit', finish);
+      gracefulTimer = setTimeout(() => {
+        if (this.child.exitCode !== null || this.child.signalCode !== null) return finish();
         try {
           if (process.platform !== 'win32' && this.child.pid) process.kill(-this.child.pid, 'SIGKILL');
-          else this.child.kill();
-        } catch { this.child.kill(); }
-        resolve();
+          else this.child.kill('SIGKILL');
+        } catch {
+          try { this.child.kill('SIGKILL'); } catch { /* The exit listener or final timer completes cleanup. */ }
+        }
+        finalTimer = setTimeout(finish, 3_000);
       }, 1_000);
-      this.child.once('exit', () => { clearTimeout(timer); resolve(); });
     });
   }
 
