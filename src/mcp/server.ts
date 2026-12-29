@@ -43,7 +43,7 @@ import { applyInstanceManifestEditsToYaml, publishInstanceManifest, readInstance
 import { inspectRepository, snapshotProjectRepositories, validateProjectRepositories } from '../studio/repositories.js';
 import { SessionWorktreeError, SessionWorktreeManager } from '../studio/session-worktrees.js';
 import { AgentHarness, type AgentProviderAdapter } from '../agent/harness.js';
-import { CodexAgentProvider } from '../agent/codex-provider.js';
+import { CodexAgentProviderAdapter } from '../agent/codex-provider.js';
 import { StudioSessionError, StudioSessionWorkbench } from '../studio/sessions.js';
 import { buildFlowBundle, buildFlowGroupBundle, importFlowBundle, previewFlowBundle, type BundleChoice, type FlowBundle } from '../studio/flow-bundles.js';
 import { MAX_GROUP_BUNDLE_BYTES } from '../knowledge/flow-groups.js';
@@ -225,7 +225,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
     const manager=new SessionWorktreeManager(worktreeStore,project.config.project.id,coordination,options.sessionWorktreeRoot);
     sessionWorktreeManagers.set(project.config.project.id,manager);return manager;
   };
-  const agentHarness=new AgentHarness(options.agentProviders??[new CodexAgentProvider()]);
+  const agentHarness=new AgentHarness(options.agentProviders??[new CodexAgentProviderAdapter()]);
   const sessionWorkbenches=new Map<string,StudioSessionWorkbench>();
   const sessionWorkbench=(project:ServeProject):StudioSessionWorkbench=>{
     let existing=sessionWorkbenches.get(project.config.project.id);
