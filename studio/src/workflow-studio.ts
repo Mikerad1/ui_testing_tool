@@ -4,6 +4,7 @@ import { DesktopToolsComponent, desktopAvailable } from './desktop-tools';
 import { LearningsComponent } from './learnings';
 import { DevHistoryComponent } from './dev-history';
 import { QaHistoryComponent } from './qa-history';
+import { SessionWorkbenchComponent } from './session-workbench';
 import { ChangeDetectionStrategy, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, Output, computed, signal, viewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
@@ -27,6 +28,7 @@ type NodeCategory = 'action' | 'decision' | 'choice' | 'run_flow' | 'verify';
 type CanvasNode = { id: string; action: string; label?: string; kind: string; title: string; x: number; y: number; selected: boolean };
 
 const pages = [
+  { id: 'sessions', label: 'Sessions', description: 'Start and recover project sessions by role' },
   { id: 'flows', label: 'Flows', description: 'Design, validate and publish workflows' },
   { id: 'recording', label: 'Recording', description: 'Turn a browser demonstration into an editable draft' },
   { id: 'test-flow', label: 'Test flow', description: 'Preview and run a saved draft in the dedicated test browser' },
@@ -45,7 +47,7 @@ const pages = [
 ] as const;
 type StudioPage = (typeof pages)[number]['id'];
 const pageGroups = [
-  { label: 'Build', pages: ['flows', 'recording', 'test-flow', 'sharing'] },
+  { label: 'Build', pages: ['sessions', 'flows', 'recording', 'test-flow', 'sharing'] },
   { label: 'Knowledge', pages: ['discovery', 'knowledge', 'learnings'] },
   { label: 'Operate', pages: ['runtime', 'helper-status', 'qa', 'qa-history', 'dev-history', 'coordination', 'instance', 'tools'] },
 ] as const;
@@ -54,7 +56,7 @@ const pageGroups = [
 @Component({
   selector: 'umb-workflow-studio',
   standalone: true,
-  imports: [CommonModule, Button, DesktopToolsComponent, HelperStatusComponent, LearningsComponent, QaHistoryComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent, FlowTestComponent],
+  imports: [CommonModule, Button, DesktopToolsComponent, HelperStatusComponent, LearningsComponent, QaHistoryComponent, SessionWorkbenchComponent, DevHistoryComponent, DraftValidationSummaryComponent, FlowSharingComponent, FlowGroupsRailComponent, KnowledgeStudioComponent, RuntimeConfigurationComponent, QaConfigurationComponent, CoordinationConfigurationComponent, CoordinationLeasesComponent, InstanceConfigurationComponent, ScreenDiscoveryComponent, FlowRecordingComponent, FlowTestComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   styleUrl: './workflow-orienteering.css',
   template: `
@@ -109,6 +111,9 @@ const pageGroups = [
         @if (notice()) { <div class="banner notice-banner" role="status">{{notice()}}</div> }
       </div>
 
+      <section class="studio-page feature-page sessions-page" [hidden]="page() !== 'sessions'" aria-labelledby="studio-page-title">
+        <umb-session-workbench [projectId]="projectId"></umb-session-workbench>
+      </section>
       <section class="studio-page flows-page" [hidden]="page() !== 'flows'" aria-label="Flows">
       @if (validation()?.diagnostics; as issues) {
         @if (issues.length) {
@@ -558,6 +563,7 @@ export class WorkflowStudioComponent implements OnChanges {
   }
   navIcon(page: StudioPage): string {
     return {
+      sessions: 'M3 5h14v10H3z M6 8h8m-8 4h5 M13 13l2 2 2-2',
       tools: 'M4 5h12v10H4z M7 8l2 2-2 2m4 0h3',
       flows: 'M4 6h4v4H4z M12 12h4v4h-4z M8 8h6v4',
       recording: 'M7 3h6l4 4v6l-4 4H7l-4-4V7z M8 8h4v4H8z',

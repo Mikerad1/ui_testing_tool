@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { StudioSessionError, StudioSessionStore, StudioSessionWorkbench, type StudioSession } from '../src/studio/sessions.js';
+import { AgentHarness } from '../src/agent/harness.js';
+
+function session(projectId: string, groupId: string | null, title: string): StudioSession {
+  const now = new Date().toISOString();
+  return {
+    id: randomUUID(), project_id: projectId, title, description: 'Scoped project run',
+    provider_id: 'codex', role: 'dev', group_id: groupId, sort_order: 0,
+    worktree: null, provider_reference: null, capabilities: null, status: 'preparing', error: null, events: [],
+    created_at: now, updated_at: now, started_at: null, finished_at: null,
+  };
+}
+
+test('session groups nest, reject cycles, reorder and preserve sessions on delete', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-store-'));
+  try {
+    const store = new StudioSessionStore(root, 'project-sessions');
+    const parent = await store.createGroup('Release work', null);
+    const sibling = await store.createGroup('Research', null);
+    const child = await store.createGroup('Smoke checks', parent.id);
+    await assert.rejects(() => store.updateGroup(parent.id, { parent_id: child.id }), (error: unknown) =>
+      error instanceof Error && 'code' in error && error.code === 'group_cycle');
+    await store.updateGroup(sibling.id, { sort_order: 0 });
+    let state = await store.snapshot();
+    assert.deepEqual(state.groups.filter(group => group.parent_id === null).sort((a,b) => a.sort_order-b.sort_order).map(group => group.id), [sibling.id, parent.id]);
+
+    const inParent = session('project-sessions', parent.id, 'Dev history');
+    const inChild = session('project-sessions', child.id, 'QA history');
+    await store.saveSession(inParent);
+    await store.saveSession(inChild);
+    await store.deleteGroup(parent.id);
+
+    state = await store.snapshot();
+    assert.equal(state.groups.find(group => group.id === child.id)?.parent_id, null);
+    assert.equal(state.sessions.length, 2);
+    assert.equal(state.sessions.find(item => item.id === inParent.id)?.group_id, null);
+    assert.equal(state.sessions.find(item => item.id === inChild.id)?.group_id, child.id);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('session metadata is isolated by project while sharing one private state root', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-isolation-'));
+  try {
+    const projectA = new StudioSessionStore(root, 'project-a');
+    const projectB = new StudioSessionStore(root, 'project-b');
+    const group = await projectA.createGroup('Dev', null);
+    const item = session('project-a', group.id, 'Project A session');
+    await projectA.saveSession(item);
+
+    assert.deepEqual(await projectA.getSession(item.id), item);
+    assert.equal(await projectB.getSession(item.id), undefined);
+    assert.deepEqual((await projectB.snapshot()).groups, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('planned providers remain visible but cannot start without a real adapter', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-provider-'));
+  try {
+    const workbench = new StudioSessionWorkbench('project-unavailable', root, {} as never, new AgentHarness([]), undefined);
+    const providers = await workbench.providers();
+    assert.deepEqual(providers.map(item => [item.provider.id, item.available]), [
+      ['codex', false], ['copilot', false], ['claude', false],
+    ]);
+    await assert.rejects(() => workbench.create({
+      title: 'Unavailable provider', description: 'Do not fake a successful session.',
+      provider_id: 'codex', role: 'dev', group_id: null,
+    }), (error: unknown) => error instanceof StudioSessionError && error.code === 'provider_unavailable');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('an orphaned running session becomes resumable recovery state after Studio restarts', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-session-recovery-'));
+  try {
+    const store = new StudioSessionStore(root, 'project-recovery');
+    const orphaned = session('project-recovery', null, 'Interrupted run');
+    orphaned.status = 'running';
+    await store.saveSession(orphaned);
+
+    const workbench = new StudioSessionWorkbench('project-recovery', root, {} as never, new AgentHarness([]), undefined);
+    const snapshot = await workbench.snapshot();
+    assert.equal(snapshot.sessions[0]?.status, 'failed');
+    assert.equal(snapshot.sessions[0]?.error?.code, 'session_process_restarted');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
