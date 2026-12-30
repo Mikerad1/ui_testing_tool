@@ -42,51 +42,57 @@ const assistantMessageSchema = z.object({
   type: z.literal('assistant_message'),
   messageId: z.string().trim().min(1).max(256),
   text: z.string().max(MAX_STUDIO_ASSISTANT_MESSAGE_CHARS),
-}).strict();
-const assistantMessageOmittedSchema = z.object({
-  type: z.literal('assistant_message_omitted'),
-  messageId: z.string().trim().min(1).max(256),
-  reason: z.literal('message_limit'),
+  truncated: z.boolean().default(false),
 }).strict();
 export const StudioSessionEventSchema = z.union([
   AgentSessionEventSchema,
   z.object({ type: z.literal('user_message'), messageId: z.string().uuid(), text: z.string().max(20_000) }).strict(),
   assistantMessageSchema,
-  assistantMessageOmittedSchema,
 ]);
 export type StudioSessionEvent = z.infer<typeof StudioSessionEventSchema>;
+
+const boundedAssistantPrefix = (text: string): string => {
+  let prefix = text.slice(0, MAX_STUDIO_ASSISTANT_MESSAGE_CHARS);
+  if (prefix.length < text.length) {
+    const last = prefix.charCodeAt(prefix.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) prefix = prefix.slice(0, -1);
+  }
+  return prefix;
+};
 
 export const normalizeStudioSessionEvents = (events: readonly StudioSessionEvent[]): StudioSessionEvent[] => {
   const normalized: StudioSessionEvent[] = [];
   const messagePositions = new Map<string, number>();
-  const appendMessageText = (messageId: string, text: string): void => {
+  const appendMessageText = (messageId: string, text: string, alreadyTruncated = false): void => {
     const position = messagePositions.get(messageId);
     if (position === undefined) {
+      const truncated = alreadyTruncated || text.length > MAX_STUDIO_ASSISTANT_MESSAGE_CHARS;
       messagePositions.set(messageId, normalized.length);
-      normalized.push(text.length <= MAX_STUDIO_ASSISTANT_MESSAGE_CHARS
-        ? { type: 'assistant_message', messageId, text }
-        : { type: 'assistant_message_omitted', messageId, reason: 'message_limit' });
+      normalized.push({
+        type: 'assistant_message',
+        messageId,
+        text: truncated ? boundedAssistantPrefix(text) : text,
+        truncated,
+      });
       return;
     }
     const previous = normalized[position];
-    if (previous?.type !== 'assistant_message') return;
+    if (previous?.type !== 'assistant_message' || previous.truncated) return;
     const combined = previous.text + text;
-    normalized[position] = combined.length <= MAX_STUDIO_ASSISTANT_MESSAGE_CHARS
-      ? { type: 'assistant_message', messageId, text: combined }
-      : { type: 'assistant_message_omitted', messageId, reason: 'message_limit' };
+    const truncated = alreadyTruncated || combined.length > MAX_STUDIO_ASSISTANT_MESSAGE_CHARS;
+    normalized[position] = {
+      type: 'assistant_message',
+      messageId,
+      text: truncated ? boundedAssistantPrefix(combined) : combined,
+      truncated,
+    };
   };
 
   for (const event of events) {
-    if (event.type === 'message_delta' || event.type === 'assistant_message') {
+    if (event.type === 'message_delta') {
       appendMessageText(event.messageId, event.text);
-    } else if (event.type === 'assistant_message_omitted') {
-      const position = messagePositions.get(event.messageId);
-      if (position === undefined) {
-        messagePositions.set(event.messageId, normalized.length);
-        normalized.push(event);
-      } else {
-        normalized[position] = event;
-      }
+    } else if (event.type === 'assistant_message') {
+      appendMessageText(event.messageId, event.text, event.truncated);
     } else {
       normalized.push(event);
     }
