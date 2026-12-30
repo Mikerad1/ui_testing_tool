@@ -9,8 +9,7 @@ type ProviderQuestion = { id: string; header?: string; question: string; options
 type StudioSessionEvent =
   | { type: 'user_message'; messageId: string; text: string }
   | { type: 'message_delta'; messageId: string; text: string }
-  | { type: 'assistant_message'; messageId: string; text: string }
-  | { type: 'assistant_message_omitted'; messageId: string; reason: 'message_limit' }
+  | { type: 'assistant_message'; messageId: string; text: string; truncated: boolean }
   | { type: 'approval_requested'; requestId: string; action: string; rationale?: string }
   | { type: 'question_requested'; requestId: string; question: string; questions?: ProviderQuestion[] }
   | { type: 'turn_completed'; messageId: string }
@@ -254,7 +253,7 @@ type ApiResponse<T> = T & { error?: string; message?: string };
                   <article class="event-row" [attr.data-event-type]="event.type" [class.agent-event]="event.type === 'assistant_message' || event.type === 'message_delta'" [class.request-event]="event.type === 'approval_requested' || event.type === 'question_requested'">
                     @if (event.type === 'user_message') { <span class="event-kind user-kind">You</span><p>{{event.text}}</p> }
                     @if (event.type === 'assistant_message' || event.type === 'message_delta') { <span class="event-kind">Agent</span><p>{{event.text}}</p> }
-                    @if (event.type === 'assistant_message_omitted') { <span class="event-kind">Agent message</span><p>This message was too long to keep in the session record.</p> }
+                    @if (event.type === 'assistant_message' && event.truncated) { <p class="message-truncated" role="note">More of this message was not saved.</p> }
                     @if (event.type === 'turn_completed') { <span class="event-kind">Turn finished</span> }
                     @if (event.type === 'state_changed') { <span class="event-kind">Session {{event.state}}</span> }
                     @if (event.type === 'error') { <div class="event-error"><strong>Provider error</strong><p>{{event.error.message}}</p></div> }
