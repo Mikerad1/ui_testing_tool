@@ -40,6 +40,7 @@ class FakeProviderSession implements AgentProviderSession {
   readonly responses: AgentInteractionResponse[] = [];
   stopCount = 0;
   cancelCount = 0;
+  stopState: 'interrupted' | 'completed' = 'interrupted';
   private readonly pending: Array<(value: IteratorResult<AgentSessionEvent>) => void> = [];
   private readonly queued: AgentSessionEvent[] = [];
   readonly events: AsyncIterable<AgentSessionEvent> = {
@@ -70,9 +71,9 @@ class FakeProviderSession implements AgentProviderSession {
     return { ok: true, value: undefined };
   }
 
-  async stop(): Promise<AgentResult<{ state: 'interrupted'; resumable: true }>> {
+  async stop(): Promise<AgentResult<{ state: 'interrupted' | 'completed'; resumable: true }>> {
     this.stopCount += 1;
-    return { ok: true, value: { state: 'interrupted', resumable: true } };
+    return { ok: true, value: { state: this.stopState, resumable: true } };
   }
 
   async cancel(): Promise<AgentResult<{ state: 'cancelled'; resumable: false }>> {
@@ -265,6 +266,7 @@ test('Studio session API uses the injected provider and allocated worktree acros
     assert.equal((await selectProject('project-a')).status, 200);
     const action = (name: string, fields: Record<string, unknown> = {}) =>
       post('/studio/api/sessions/' + created.id + '/action', { project_id: 'project-a', action: name, ...fields });
+    provider.sessions[0]!.stopState = 'completed';
     const pausedResponse = await action('pause');
     assert.equal(pausedResponse.status, 200);
     assert.equal((await pausedResponse.json() as ApiEnvelope).session?.status, 'paused');
@@ -331,6 +333,24 @@ test('Studio session API uses the injected provider and allocated worktree acros
     const resumeCancelled = await action('resume');
     assert.equal(resumeCancelled.status, 409);
     assert.equal(provider.resumes.length, 1);
+
+    const idleCreatedResponse = await post('/studio/api/sessions', {
+      project_id: 'project-a', title: 'Paused idle conversation', description: '',
+      provider_id: 'codex', role: 'dev', group_id: group.id,
+    });
+    assert.equal(idleCreatedResponse.status, 201);
+    const idleCreated = (await idleCreatedResponse.json() as ApiEnvelope).session!;
+    provider.sessions[2]!.stopState = 'completed';
+    const idleAction = (name: string, fields: Record<string, unknown> = {}) =>
+      post('/studio/api/sessions/' + idleCreated.id + '/action', { project_id: 'project-a', action: name, ...fields });
+    const idlePause = await idleAction('pause');
+    assert.equal(idlePause.status, 200);
+    assert.equal((await idlePause.json() as ApiEnvelope).session?.status, 'paused');
+    const idleCancel = await idleAction('cancel');
+    assert.equal(idleCancel.status, 200);
+    assert.equal((await idleCancel.json() as ApiEnvelope).session?.status, 'cancelled');
+    assert.equal(provider.resumes.length, 2);
+    assert.equal(provider.sessions[3]?.cancelCount, 1);
   } finally {
     await stop?.();
     for (const store of stores) store.close();
