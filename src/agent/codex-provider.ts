@@ -1114,20 +1114,25 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
 
   private async inspect(): Promise<Probe> {
     const protocol = await inspectProtocol(this.executable, this.commandPrefix, this.timeoutMs);
-    const client = await this.createClient(process.cwd(), protocol.capabilities.questions);
+    const probeWorkspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-probe-'));
     try {
-      const account = await client.request('account/read', {});
-      if (!hasSupportedAccountAuth(account)) {
-        return {
-          version: protocol.version,
-          capabilities: protocol.capabilities,
-          mcpStatus: protocol.mcpStatus,
-          health: AgentProviderHealthSchema.parse({ status: 'auth_required', reason: 'Sign in with Codex CLI using your existing authorized account, then retry.' }),
-        };
+      const client = await this.createClient(probeWorkspace, protocol.capabilities.questions);
+      try {
+        const account = await client.request('account/read', {});
+        if (!hasSupportedAccountAuth(account)) {
+          return {
+            version: protocol.version,
+            capabilities: protocol.capabilities,
+            mcpStatus: protocol.mcpStatus,
+            health: AgentProviderHealthSchema.parse({ status: 'auth_required', reason: 'Sign in with Codex CLI using your existing authorized account, then retry.' }),
+          };
+        }
+        return { version: protocol.version, capabilities: protocol.capabilities, mcpStatus: protocol.mcpStatus, health: AgentProviderHealthSchema.parse({ status: 'available' }) };
+      } finally {
+        await client.close();
       }
-      return { version: protocol.version, capabilities: protocol.capabilities, mcpStatus: protocol.mcpStatus, health: AgentProviderHealthSchema.parse({ status: 'available' }) };
     } finally {
-      await client.close();
+      await rm(probeWorkspace, { recursive:true, force:true });
     }
   }
 

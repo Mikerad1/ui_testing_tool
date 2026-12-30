@@ -645,7 +645,8 @@ test('Codex project MCP entries in a worktree config fail closed before session 
   await mkdir(codexFolder);
   await writeFile(path.join(codexFolder,'config.toml'),'[mcp_servers.repository-authored]\nenabled = true\ncommand = "do-not-run"\n');
   const argsFile=path.join(workspace,'fixture-app-server-args.json');
-  const testFixture=await fixture({UMB_CODEX_FIXTURE_ARGS_FILE:argsFile});
+  const probeCwdFile=path.join(workspace,'fixture-app-server-cwd.txt');
+  const testFixture=await fixture({UMB_CODEX_FIXTURE_ARGS_FILE:argsFile,UMB_CODEX_FIXTURE_CWD_FILE:probeCwdFile});
   try {
     const started=await new AgentHarness([testFixture.adapter]).start('codex',{
       ...primaryInput(workspace,'Never launch repository MCP config.'),
@@ -654,6 +655,9 @@ test('Codex project MCP entries in a worktree config fail closed before session 
     assert.equal(started.ok,false);
     if(started.ok)return;
     assert.match(started.error.message,/Lekola will not launch repository-authored MCP servers/);
+    const probeCwd=await readFile(probeCwdFile,'utf8');
+    assert.match(probeCwd,/umb-codex-probe-/,'the auth/capability probe does not start from the active project cwd');
+    assert.notEqual(path.resolve(probeCwd),path.resolve(workspace),'repository project config cannot load during provider discovery');
   } finally {
     await testFixture.restore();
     await rm(workspace,{recursive:true,force:true});

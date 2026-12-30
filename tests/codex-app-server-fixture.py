@@ -13,6 +13,9 @@ args = sys.argv[1:]
 args_file = os.environ.get('UMB_CODEX_FIXTURE_ARGS_FILE')
 if args_file:
     pathlib.Path(args_file).write_text(json.dumps(args))
+cwd_file = os.environ.get('UMB_CODEX_FIXTURE_CWD_FILE')
+if cwd_file:
+    pathlib.Path(cwd_file).write_text(str(pathlib.Path.cwd()))
 if args[0] == '--version':
     print('codex-cli ' + os.environ.get('UMB_CODEX_FIXTURE_VERSION', '0.146.0'))
     raise SystemExit(0)
