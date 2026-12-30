@@ -36,3 +36,5 @@ Run the focused fixture coverage with:
 ```sh
 node --import tsx --test tests/agent.codex-provider.test.ts
 ```
+
+Codex pause and cancellation decisions use the native `thread/resume` status and turn list. A verified idle conversation can be paused or cancelled without inventing an active turn; missing or unknown native state fails closed and leaves the recorded session available for recovery.
