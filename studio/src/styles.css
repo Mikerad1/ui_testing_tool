@@ -1,7 +1,7 @@
 @import "@fontsource-variable/ibm-plex-sans";
 @import "@ui-sdk/core/web.css";
 @import "@fontsource-variable/inter/wght.css";
-html,body{margin:0;min-height:100%;background:#101b28;font-family:"IBM Plex Sans",sans-serif}body{min-width:320px}body::-webkit-scrollbar{width:10px}body::-webkit-scrollbar-thumb{background:#425660;border:3px solid #101b28;border-radius:8px}body::-webkit-scrollbar-track{background:#101b28}
+html,body{margin:0;min-height:100%;background:#f2f0e8;font-family:"IBM Plex Sans",sans-serif}body{min-width:320px}body::-webkit-scrollbar{width:10px}body::-webkit-scrollbar-thumb{background:#9eafaa;border:3px solid #f2f0e8;border-radius:8px}body::-webkit-scrollbar-track{background:#f2f0e8}
 
 /* OpenPencil: UMB Orienteering Design System, foundations. */
 :root {
