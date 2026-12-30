@@ -199,6 +199,11 @@ test('inert Codex MCP smoke mirrors provider namespace, native status, protocol,
   assert.equal(supportsCodexMcpStatusSmoke('unknown codex build'), false);
 });
 
+test('inert Codex MCP smoke script parses as Node ESM', async () => {
+  const script = fileURLToPath(new URL('../scripts/codex-mcp-live-smoke.mjs', import.meta.url));
+  await execFileAsync(process.execPath, ['--check', script]);
+});
+
 test('project MCP settings reach only the new Codex app-server process and status uses the active thread', async () => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
   const argsFile = path.join(workspace, 'fixture-app-server-args.json');
