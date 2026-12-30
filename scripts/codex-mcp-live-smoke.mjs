@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtemp, mkdir, rm, writeFile, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, access, realpath } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -9,6 +9,32 @@ import { promisify } from 'node:util';
 import { buildSmokeMcpConfigOverrides, buildSmokeMcpStatusParams, parseCodexCliVersion, supportsCodexMcpStatusSmoke, SUPPORTED_MCP_PROTOCOL_VERSIONS } from './codex-mcp-smoke-contract.mjs';
 
 const execFileAsync = promisify(execFile);
+
+async function assertNoProjectConfigLayers(worktree, codexHome) {
+  const canonicalHome = await realpath(codexHome);
+  const canonicalWorktree = await realpath(worktree);
+  const pathKey = value => path.resolve(value);
+  for (let directory = canonicalWorktree; ; directory = path.dirname(directory)) {
+    const projectConfigDirectory = path.join(directory, '.codex');
+    let canonicalConfigDirectory = path.resolve(projectConfigDirectory);
+    try {
+      canonicalConfigDirectory = await realpath(projectConfigDirectory);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw new Error('Could not inspect Codex project config layers; no MCP process was started.');
+    }
+    if (pathKey(canonicalConfigDirectory) !== pathKey(canonicalHome)) {
+      try {
+        await access(path.join(projectConfigDirectory, 'config.toml'));
+        throw new Error('A Codex project config exists in the smoke worktree or an ancestor; no MCP process was started.');
+      } catch (error) {
+        if (error instanceof Error && error.message === 'A Codex project config exists in the smoke worktree or an ancestor; no MCP process was started.') throw error;
+        if (error?.code !== 'ENOENT') throw new Error('Could not inspect Codex project config layers; no MCP process was started.');
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) break;
+  }
+}
 
 if (process.platform === 'win32') {
   process.stderr.write('This bounded smoke uses a POSIX process group to clean up the local MCP fixture. Run it on Linux or macOS.\n');
@@ -36,6 +62,7 @@ if (process.platform === 'win32') {
     const logs = path.join(root, 'logs');
     const fixture = path.join(root, 'mcp-fixture.mjs');
     await Promise.all([mkdir(home), mkdir(worktree), mkdir(logs)]);
+    await assertNoProjectConfigLayers(worktree, home);
     await writeFile(fixture, [
       "import { createInterface } from 'node:readline';",
       "const lines = createInterface({ input: process.stdin });",
