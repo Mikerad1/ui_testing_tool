@@ -1,10 +1,14 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { mkdtemp, mkdir, rm, writeFile, access } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
+import { buildSmokeMcpConfigOverrides, buildSmokeMcpStatusParams, parseCodexCliVersion, supportsCodexMcpStatusSmoke, SUPPORTED_MCP_PROTOCOL_VERSIONS } from './codex-mcp-smoke-contract.mjs';
+
+const execFileAsync = promisify(execFile);
 
 if (process.platform === 'win32') {
   process.stderr.write('This bounded smoke uses a POSIX process group to clean up the local MCP fixture. Run it on Linux or macOS.\n');
@@ -40,7 +44,13 @@ if (process.platform === 'win32') {
       "  try { message = JSON.parse(line); } catch { continue; }",
       "  if (message.method === 'notifications/initialized') continue;",
       "  if (message.method === 'initialize') {",
-      "    process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:message.id, result:{ protocolVersion:'2025-03-26', capabilities:{ tools:{} }, serverInfo:{ name:'lekola-inert-fixture', version:'1.0.0' } } }) + '\\n');",
+      "    const requestedProtocolVersion = message.params?.protocolVersion;",
+      "    const supportedProtocolVersions = " + JSON.stringify(SUPPORTED_MCP_PROTOCOL_VERSIONS) + ";",
+      "    if (typeof requestedProtocolVersion !== 'string' || !supportedProtocolVersions.includes(requestedProtocolVersion)) {",
+      "      process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:message.id, error:{ code:-32602, message:'Unsupported MCP protocol version' } }) + '\\n');",
+      "      continue;",
+      "    }",
+      "    process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:message.id, result:{ protocolVersion:requestedProtocolVersion, capabilities:{ tools:{} }, serverInfo:{ name:'lekola-inert-fixture', version:'1.0.0' } } }) + '\\n');",
       "  } else if (message.method === 'tools/list') {",
       "    process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:message.id, result:{ tools:[] } }) + '\\n');",
       "  } else if (message.method === 'ping') {",
@@ -54,13 +64,12 @@ if (process.platform === 'win32') {
     const name = 'inert_fixture';
     const projectHash = createHash('sha256').update(projectId).digest('hex').slice(0, 12);
     const key = 'mcp_' + projectHash + '_' + name;
-    const overrides = [
-      '--config', key + '.enabled=true',
-      '--config', key + '.environment_id="local"',
-      '--config', key + '.command=' + JSON.stringify(process.execPath),
-      '--config', key + '.args=' + JSON.stringify([fixture]),
-      '--config', key + '.cwd=' + JSON.stringify(worktree),
-    ];
+    const overrides = buildSmokeMcpConfigOverrides({
+      serverName:key,
+      command:process.execPath,
+      args:[fixture],
+      cwd:worktree,
+    });
     const env = { PATH: process.env.PATH || '', HOME: home, CODEX_HOME: home };
     for (const keyName of ['SystemRoot', 'WINDIR', 'PATHEXT']) {
       if (process.env[keyName]) env[keyName] = process.env[keyName];
@@ -83,7 +92,20 @@ if (process.platform === 'win32') {
         await wait(2000);
       }
     };
+    let cliVersion;
     try {
+      const versionResult = await execFileAsync('codex', ['--version'], {
+        cwd:worktree,
+        env,
+        timeout:5000,
+        maxBuffer:4096,
+        windowsHide:true,
+      });
+      const versionOutput = String(versionResult.stdout ?? '');
+      cliVersion = parseCodexCliVersion(versionOutput);
+      if (!supportsCodexMcpStatusSmoke(versionOutput)) {
+        throw new Error('This bounded smoke requires Codex CLI 0.180.0 or newer with native MCP status support. Detected ' + (cliVersion?.text ?? 'an unrecognized version') + '.');
+      }
       child = spawn('codex', ['app-server', '--listen', 'stdio://', '--log-dir', logs, ...overrides], {
         cwd: worktree,
         env,
@@ -129,7 +151,7 @@ if (process.platform === 'win32') {
       const deadline = Date.now() + 15000;
       let status;
       while (Date.now() < deadline) {
-        const result = await request('mcpServerStatus/list', { threadId:thread.id, serverName:key, detail:'toolsAndAuthOnly' }, 5000);
+        const result = await request('mcpServerStatus/list', buildSmokeMcpStatusParams(thread.id, key), 5000);
         const entries = result && Array.isArray(result.data) ? result.data : [];
         status = entries.find(item => item && item.name === key);
         if (status && status.runtimeStatus === 'connected') break;
@@ -143,6 +165,7 @@ if (process.platform === 'win32') {
       const capabilities = ['tools', 'resources', 'prompts', 'logging'].filter(item => rawCapabilities[item] !== undefined && rawCapabilities[item] !== null);
       process.stdout.write(JSON.stringify({
         result:'connected',
+        codexCliVersion:cliVersion.text,
         transport:'local stdio fixture',
         runtimeStatus:status.runtimeStatus,
         serverVersion:typeof serverInfo.version === 'string' ? serverInfo.version : null,
