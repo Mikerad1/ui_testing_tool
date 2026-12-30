@@ -339,6 +339,8 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy, OnInit {
   ngOnInit(): void {
     document.documentElement.classList.add('session-workbench-active');
     document.body.classList.add('session-workbench-active');
+    document.documentElement.style.backgroundColor = '#f2f0e8';
+    document.body.style.backgroundColor = '#f2f0e8';
   }
   ngOnChanges(): void {
     const generation = ++this.projectGeneration;
