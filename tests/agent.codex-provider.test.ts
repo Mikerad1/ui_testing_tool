@@ -25,7 +25,7 @@ async function fixture(overrides: Record<string, string | undefined> = {}, optio
     executable = 'codex';
     commandPrefix = [];
   }
-  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'OPENAI_API_KEY'];
+  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'UMB_CODEX_FIXTURE_RESUME_STATUS', 'OPENAI_API_KEY'];
   const previous = new Map(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) delete process.env[key];
   for (const [key, value] of Object.entries(overrides)) {
@@ -394,6 +394,63 @@ test('Codex cancellation interrupts the active native turn and reports resumabil
   } finally {
     await testFixture.restore();
     await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex resumes verified idle threads and cancels an idle paused conversation', async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  const marker = path.join(workspace, 'idle-interrupt-was-sent');
+  const testFixture = await fixture({
+    UMB_CODEX_FIXTURE_RESUME_STATUS: 'idle',
+    UMB_CODEX_FIXTURE_INTERRUPT_MARKER: marker,
+  });
+  try {
+    const started = await testFixture.adapter.start(primaryInput(workspace, 'Reply READY.'));
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    const paused = await started.value.stop();
+    assert.deepEqual(paused, { ok: true, value: { state: 'completed', resumable: true } });
+
+    const resumed = await testFixture.adapter.resume(started.value.reference, {
+      workingDirectory: workspace,
+      accessMode: 'read_write',
+    });
+    assert.equal(resumed.ok, true, resumed.ok ? undefined : resumed.error.message);
+    if (!resumed.ok) return;
+    const cancelled = await resumed.value.cancel();
+    assert.deepEqual(cancelled, { ok: true, value: { state: 'cancelled', resumable: true } });
+    assert.equal((await readdir(workspace)).includes('idle-interrupt-was-sent'), false);
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex does not treat unknown native resume state as verified idle', async () => {
+  for (const status of ['active', 'futureState']) {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+    const testFixture = await fixture({ UMB_CODEX_FIXTURE_RESUME_STATUS: status });
+    try {
+      const harness = new AgentHarness([testFixture.adapter]);
+      const started = await harness.start('codex', primaryInput(workspace, 'Reply READY.'));
+      assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+      if (!started.ok) continue;
+      const iterator = started.value.events[Symbol.asyncIterator]();
+      assert.equal((await nextEvent(iterator, 1_000)).value?.type, 'turn_completed');
+      assert.deepEqual(await started.value.stop(), { ok: true, value: { state: 'completed', resumable: true } });
+
+      const resumed = await harness.resume({
+        reference: started.value.reference,
+        projectId: 'project-codex',
+        role: 'dev',
+        workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+      });
+      assert.equal(resumed.ok, false);
+      if (!resumed.ok) assert.equal(resumed.error.code, 'resume_failed');
+    } finally {
+      await testFixture.restore();
+      await rm(workspace, { recursive: true, force: true });
+    }
   }
 });
 
