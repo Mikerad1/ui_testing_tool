@@ -69,6 +69,20 @@ function nextEvent(iterator: AsyncIterator<AgentSessionEvent>, timeoutMs: number
   });
 }
 
+async function nextEventOfType(
+  iterator: AsyncIterator<AgentSessionEvent>,
+  type: AgentSessionEvent['type'],
+  timeoutMs: number,
+): Promise<AgentSessionEvent> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await nextEvent(iterator, Math.max(1, deadline - Date.now()));
+    if (result.done) throw new Error(`Codex event stream ended before ${type}.`);
+    if (result.value.type === type) return result.value;
+  }
+  throw new Error(`Timed out waiting for Codex event ${type}.`);
+}
+
 test('Codex discovery inspects the installed protocol and does not expose account details', async () => {
   const testFixture = await fixture({ OPENAI_API_KEY: 'fixture-only-key' }, { discoverOnPath: true });
   try {
@@ -177,7 +191,7 @@ test('Codex health can be available while inference rejects an inaccessible conf
   }
 });
 
-test('Codex ignores a completion delivered before the turn/start response and never interrupts the completed turn', async () => {
+test('Codex ignores completion before the turn/start response and cancels without interrupting the completed turn', async () => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
   const marker = path.join(workspace, 'interrupt-was-sent');
   const testFixture = await fixture({
@@ -192,10 +206,10 @@ test('Codex ignores a completion delivered before the turn/start response and ne
     assert.equal((await nextEvent(iterator, 1_000)).value?.type, 'turn_completed');
 
     const cancelled = await started.value.cancel();
-    assert.deepEqual(cancelled, { ok: true, value: { state: 'completed', resumable: true } });
+    assert.deepEqual(cancelled, { ok: true, value: { state: 'cancelled', resumable: true } });
     assert.equal((await readdir(workspace)).includes('interrupt-was-sent'), false);
     const terminal = (await nextEvent(iterator, 1_000)).value;
-    assert.deepEqual(terminal, { type: 'state_changed', state: 'completed', resumable: true });
+    assert.deepEqual(terminal, { type: 'state_changed', state: 'cancelled', resumable: true });
   } finally {
     await testFixture.restore();
     await rm(workspace, { recursive: true, force: true });
@@ -301,8 +315,10 @@ test('Codex starts, streams, forks contextual conversations, and resumes only in
     assert.equal(contextual.value.reference.providerSessionId, opened.value.reference.providerSessionId);
     assert.deepEqual(contextual.value.reference.parent, { providerSessionId: 'session-root', conversationId: 'thr-primary' });
 
+    const contextualEvents = contextual.value.events[Symbol.asyncIterator]();
+    await nextEventOfType(contextualEvents, 'turn_completed', 1_000);
     const stopped = await contextual.value.stop();
-    assert.deepEqual(stopped, { ok: true, value: { state: 'interrupted', resumable: true } });
+    assert.deepEqual(stopped, { ok: true, value: { state: 'completed', resumable: true } });
     const resumed = await harness.resume({
       reference: contextual.value.reference,
       projectId: 'project-codex', role: 'dev',
@@ -409,7 +425,7 @@ test('Codex resumes verified idle threads and cancels an idle paused conversatio
     assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
     if (!started.ok) return;
     const iterator = started.value.events[Symbol.asyncIterator]();
-    assert.equal((await nextEvent(iterator, 1_000)).value?.type, 'turn_completed');
+    await nextEventOfType(iterator, 'turn_completed', 1_000);
     const paused = await started.value.stop();
     assert.deepEqual(paused, { ok: true, value: { state: 'completed', resumable: true } });
 
@@ -438,7 +454,7 @@ test('Codex does not treat unknown native resume state as verified idle', async 
       assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
       if (!started.ok) continue;
       const iterator = started.value.events[Symbol.asyncIterator]();
-      assert.equal((await nextEvent(iterator, 1_000)).value?.type, 'turn_completed');
+      await nextEventOfType(iterator, 'turn_completed', 1_000);
       assert.deepEqual(await started.value.stop(), { ok: true, value: { state: 'completed', resumable: true } });
 
       const resumed = await harness.resume({
