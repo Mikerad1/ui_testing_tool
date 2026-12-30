@@ -65,7 +65,7 @@ for line in sys.stdin:
             account = {'type': 'chatgpt', 'email': 7, 'planType': 'plus'}
         else:
             account = {'type': 'chatgpt', 'email': 'private@example.test', 'planType': 'plus'}
-        requires_openai_auth = auth_mode not in ('bedrock', 'custom-no-auth')
+        requires_openai_auth = auth_mode not in ('bedrock', 'custom-no-auth', 'unknown', 'malformed')
         send({'id': message['id'], 'result': {'account': account, 'requiresOpenaiAuth': requires_openai_auth}})
     elif method == 'thread/start':
         thread = {'id': 'thr-primary', 'sessionId': 'session-root', 'cwd': params['cwd']}
