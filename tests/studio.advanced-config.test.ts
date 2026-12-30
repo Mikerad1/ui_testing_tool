@@ -101,6 +101,10 @@ const fullProject = {
   ] },
   memory: { database: './.umb/memory.sqlite', environment: 'test', python_executable: '/usr/bin/python3', patterns_file: './patterns.json', persistent_learning_writes: false, trust_yaml_seeds: false },
   knowledge: { path: './knowledge' },
+  mcp_servers: [
+    { name: 'local-fixture', enabled: false, transport: 'stdio', command: 'fixture-mcp', args: ['--mode', 'inert'], cwd: '.', env_vars: ['MCP_FIXTURE_TOKEN'] },
+    { name: 'remote-fixture', enabled: false, transport: 'streamable_http', url: 'https://mcp.example.test/mcp', bearer_token_env_var: 'MCP_FIXTURE_TOKEN', env_http_headers: [{ header: 'X-Fixture', env_var: 'MCP_FIXTURE_HEADER' }] },
+  ],
   qa: fullQa,
 };
 

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { z } from 'zod';
+import { McpServersSchema, type McpServerConfig } from '../config/mcp.js';
 
 const stableId = z.string().trim().min(1).max(256);
 const providerIdSchema = z.string().trim().min(1).max(80).regex(/^[a-z][a-z0-9._-]*$/);
@@ -84,6 +85,7 @@ export const AgentSessionStartInputSchema = z.discriminatedUnion('kind', [
     workingDirectory: workspacePathSchema.optional(),
     workspace: AgentWorkspaceBindingSchema.optional(),
     workspaceAccessMode: workspaceAccessModeSchema.optional(),
+    mcp_servers: McpServersSchema.optional(),
     kind: z.literal('primary'),
   }).strict(),
   z.object({
@@ -93,6 +95,7 @@ export const AgentSessionStartInputSchema = z.discriminatedUnion('kind', [
     workingDirectory: workspacePathSchema.optional(),
     workspace: AgentWorkspaceBindingSchema.optional(),
     workspaceAccessMode: workspaceAccessModeSchema.optional(),
+    mcp_servers: McpServersSchema.optional(),
     kind: z.literal('contextual'),
     parent: AgentSessionReferenceSchema,
   }).strict(),
@@ -122,6 +125,7 @@ export const AgentSessionResumeInputSchema = z.object({
   projectId: stableId,
   role: z.enum(AGENT_ROLES),
   workspace: AgentWorkspaceBindingSchema.optional(),
+  mcp_servers: McpServersSchema.optional(),
 }).strict();
 export type AgentSessionResumeInput = z.infer<typeof AgentSessionResumeInputSchema>;
 
@@ -206,6 +210,14 @@ export const AgentSessionTerminationSchema = z.object({
 }).strict();
 export type AgentSessionTermination = z.infer<typeof AgentSessionTerminationSchema>;
 
+export const AgentMcpServerStatusSchema = z.object({
+  name: z.string().trim().min(1).max(128),
+  connection: z.enum(['notStarted', 'starting', 'connected', 'authenticationRequired', 'failed', 'cancelled', 'disabled', 'unknown']),
+  capabilities: z.array(z.enum(['tools', 'resources', 'prompts', 'logging'])).max(4),
+  server_version: z.string().trim().max(120).nullable(),
+}).strict();
+export type AgentMcpServerStatus = z.infer<typeof AgentMcpServerStatusSchema>;
+
 export interface AgentProviderSession {
   readonly reference: AgentSessionReference;
   readonly events: AsyncIterable<AgentSessionEvent>;
@@ -213,6 +225,7 @@ export interface AgentProviderSession {
   respond(response: AgentInteractionResponse): Promise<AgentResult<void>>;
   stop(): Promise<AgentResult<AgentSessionTermination>>;
   cancel(): Promise<AgentResult<AgentSessionTermination>>;
+  checkMcpServer?(name: string): Promise<AgentResult<AgentMcpServerStatus>>;
 }
 
 /** Provider adapters receive project/session context, never a credential payload. */
@@ -221,7 +234,7 @@ export interface AgentProviderAdapter {
   health(): Promise<AgentProviderHealth>;
   capabilities(): Promise<AgentProviderCapabilities>;
   start(input: AgentSessionStartInput): Promise<AgentResult<AgentProviderSession>>;
-  resume(reference: AgentSessionReference, workspace?: AgentWorkspaceBinding): Promise<AgentResult<AgentProviderSession>>;
+  resume(reference: AgentSessionReference, workspace?: AgentWorkspaceBinding, mcpServers?: McpServerConfig[]): Promise<AgentResult<AgentProviderSession>>;
 }
 
 export interface AgentProviderDiscovery {
@@ -295,6 +308,12 @@ class NegotiatedSession implements AgentProviderSession {
     }
     try { return await this.session.send(message); }
     catch { return { ok: false, error: failure('provider_error', 'The provider failed to accept the message.') }; }
+  }
+
+  async checkMcpServer(name: string): Promise<AgentResult<AgentMcpServerStatus>> {
+    if (!this.session.checkMcpServer) return { ok: false, error: failure('unsupported_capability', 'This provider cannot report per-session MCP connection status.', 'mcpServerStatus') };
+    try { return await this.session.checkMcpServer(name); }
+    catch { return { ok: false, error: failure('provider_error', 'The provider could not check this MCP server status.') }; }
   }
 
   async respond(response: AgentInteractionResponse): Promise<AgentResult<void>> {
@@ -403,7 +422,7 @@ export class AgentHarness {
       return { ok: false, error: failure('unsupported_capability', `This provider cannot honor ${parsed.data.workspace.accessMode.replace('_', ' ')} workspace access.`, 'workspaceAccessModes') };
     }
     let opened: AgentResult<AgentProviderSession>;
-    try { opened = await adapter.resume(reference, parsed.data.workspace); }
+    try { opened = await adapter.resume(reference, parsed.data.workspace, parsed.data.mcp_servers); }
     catch { return { ok: false, error: failure('resume_failed', 'The provider failed to resume the saved session.') }; }
     if (!opened.ok) return { ok: false, error: opened.error.code === 'provider_error' ? failure('resume_failed', 'The provider failed to resume the saved session.') : opened.error };
     const returned = AgentSessionReferenceSchema.safeParse(opened.value.reference);

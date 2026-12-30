@@ -71,3 +71,27 @@
   .compact-fields .form-row > label:first-child, .compact-fields .field-label { padding-top: 0; }
   .compact-fields :is(.full-row,.group-note) { grid-column: 1/-1; }
 }
+
+.mcp-settings { display: grid; gap: 9px; min-width: 0; padding: 12px; border: 1px solid var(--studio-line); border-radius: var(--studio-radius); background: var(--studio-surface); }
+.mcp-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.mcp-head h3 { margin: 0; font-size: 14px; }
+.mcp-head p, .mcp-server-info p, .mcp-empty, .mcp-checks { margin: 4px 0 0; color: var(--studio-muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.mcp-capabilities { display: grid; gap: 3px; padding: 8px; border-radius: 6px; background: var(--studio-subtle); color: var(--studio-ink-secondary); font-size: 11px; line-height: 1.45; }
+.mcp-server { min-width: 0; padding: 9px; border: 1px solid var(--studio-line); border-radius: 7px; background: var(--studio-canvas); }
+.mcp-server-title, .mcp-server-actions, .mcp-checks { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.mcp-server-title h4 { margin: 0 3px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.mcp-server-info p { margin-top: 4px; }
+.mcp-live-status { color: var(--studio-ink-secondary) !important; }
+.mcp-server-actions { margin-top: 7px; }
+.mcp-checks { margin-top: 8px; }
+.mcp-editor { min-width: 0; margin: 0; padding: 10px; border: 1px solid var(--studio-line); border-radius: 7px; background: var(--studio-canvas); }
+.mcp-editor legend { padding: 0 4px; font-size: 12px; font-weight: 700; }
+.mcp-form-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 12px; }
+.mcp-form-grid label { display: grid; gap: 4px; min-width: 0; color: var(--studio-ink-secondary); font-size: 11px; }
+.mcp-form-grid .mcp-wide { grid-column: 1/-1; }
+.mcp-form-grid .mcp-enabled { display: flex; align-items: center; gap: 7px; min-height: 34px; color: var(--studio-ink); }
+.mcp-form-error:empty { display: none; }
+.mcp-form-error { margin: 8px 0; color: var(--studio-danger); font-size: 12px; }
+@media (max-width: 560px) { .mcp-form-grid { grid-template-columns: minmax(0,1fr); } .mcp-form-grid .mcp-wide { grid-column: auto; } }
+
+.mcp-server-actions button:first-child { border-color: var(--studio-control-line); }

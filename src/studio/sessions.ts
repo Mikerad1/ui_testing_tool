@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Config } from '../config/config.js';
+import { McpServerConfigSchema, McpServersSchema, projectMcpProviderKey, type McpServerConfig } from '../config/mcp.js';
 import {
   type AgentHarness,
   AgentProviderCapabilitiesSchema,
@@ -113,6 +114,7 @@ export const StudioSessionSchema = z.object({
   group_id: idSchema.nullable(),
   sort_order: z.number().int().min(0),
   worktree: worktreeSchema.nullable(),
+  mcp_servers_snapshot: McpServersSchema.nullable().optional(),
   provider_reference: AgentSessionReferenceSchema.nullable(),
   capabilities: AgentProviderCapabilitiesSchema.nullable(),
   status: statusSchema,
@@ -125,6 +127,7 @@ export const StudioSessionSchema = z.object({
   finished_at: z.string().datetime().nullable(),
 }).strict();
 export type StudioSession = z.infer<typeof StudioSessionSchema>;
+function publicSession(item: StudioSession): StudioSession { const { mcp_servers_snapshot: _privateConfig, ...visible } = item; return visible as StudioSession; }
 export type StudioSessionGroup = z.infer<typeof groupSchema>;
 export type StudioSessionState = { schema_version: 1; project_id: string; groups: StudioSessionGroup[]; sessions: StudioSession[] };
 const stateSchema = z.object({
@@ -141,6 +144,74 @@ export class StudioSessionError extends Error {
 const emptyState = (projectId: string): StudioSessionState => ({ schema_version: 1, project_id: projectId, groups: [], sessions: [] });
 const timestamp = () => new Date().toISOString();
 const MAX_SESSION_STORE_BYTES = 8 * 1024 * 1024;
+
+const mcpApprovalSchema = z.object({ version:z.literal(1), project_id:z.string().min(1).max(120), project_root_hash:z.string().regex(/^[a-f0-9]{64}$/), servers:z.array(z.object({name:z.string().min(1).max(64),hash:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).max(64) }).strict();
+
+export class StudioMcpApprovalStore {
+  private readonly filePath: string;
+  private readonly rootHash: string;
+  private queue: Promise<void> = Promise.resolve();
+  constructor(stateRoot: string, private readonly projectId: string, projectRoot: string) {
+    this.rootHash = createHash('sha256').update(path.resolve(projectRoot)).digest('hex');
+    const key = createHash('sha256').update(`mcp-approval\\0${projectId}\\0${path.resolve(projectRoot)}`).digest('hex');
+    this.filePath = path.join(stateRoot, `${key}.json`);
+  }
+  private hash(server: McpServerConfig): string {
+    return createHash('sha256').update(JSON.stringify(McpServerConfigSchema.parse(server))).digest('hex');
+  }
+  private async read(): Promise<Map<string,string>> {
+    let content: string;
+    try { content = await readFile(this.filePath, 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map(); throw new StudioSessionError('mcp_approval_store_unavailable', 'Local MCP approvals could not be read safely.', 503); }
+    let parsed: ReturnType<typeof mcpApprovalSchema.parse>;
+    try { parsed = mcpApprovalSchema.parse(JSON.parse(content)); } catch { throw new StudioSessionError('mcp_approval_store_unavailable', 'Local MCP approvals could not be read safely.', 503); }
+    if (parsed.project_id !== this.projectId || parsed.project_root_hash !== this.rootHash) throw new StudioSessionError('mcp_approval_store_unavailable', 'Local MCP approvals do not match this project.', 503);
+    return new Map(parsed.servers.map(item => [item.name,item.hash]));
+  }
+  private async write(values: Map<string,string>): Promise<void> {
+    await mkdir(path.dirname(this.filePath), { recursive:true, mode:0o700 });
+    const content = JSON.stringify({ version:1, project_id:this.projectId, project_root_hash:this.rootHash, servers:[...values].map(([name,hash])=>({name,hash})) });
+    const temporary = `${this.filePath}.${randomUUID()}.tmp`;
+    try { await writeFile(temporary, content, { encoding:'utf8', mode:0o600, flag:'wx' }); await rename(temporary,this.filePath); }
+    catch { await unlink(temporary).catch(()=>undefined); throw new StudioSessionError('mcp_approval_store_unavailable', 'Local MCP approvals could not be saved safely.', 503); }
+  }
+  private async serialize<T>(action:()=>Promise<T>):Promise<T> {
+    const previous=this.queue;let release:()=>void=()=>undefined;const current=new Promise<void>(resolve=>{release=resolve;});this.queue=current;await previous;
+    try{return await action();}finally{release();if(this.queue===current)this.queue=Promise.resolve();}
+  }
+  async approvedNames(servers: readonly McpServerConfig[]): Promise<string[]> {
+    const approved=await this.read();
+    return servers.filter(server=>server.enabled&&approved.get(server.name)===this.hash(server)).map(server=>server.name);
+  }
+  async unapprovedNames(servers: readonly McpServerConfig[]): Promise<string[]> {
+    const approved=await this.read();
+    return servers.filter(server=>server.enabled&&approved.get(server.name)!==this.hash(server)).map(server=>server.name);
+  }
+  async filterApproved(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]> {
+    const names=new Set(await this.approvedNames(servers));
+    return servers.filter(server=>server.enabled&&names.has(server.name)).map(server=>structuredClone(server));
+  }
+  async withApproved<T>(servers: readonly McpServerConfig[], action:(approved: McpServerConfig[])=>Promise<T>): Promise<T> {
+    return this.serialize(async()=>{
+      const enabled=servers.filter(server=>server.enabled);
+      const approved=await this.read();
+      const unapproved=enabled.filter(server=>approved.get(server.name)!==this.hash(server));
+      if(unapproved.length)throw new StudioSessionError(
+        'mcp_approval_required',
+        `Project MCP approval changed or was revoked for: ${unapproved.map(server=>server.name).join(', ')}. Review the current definition and approve it again before starting or resuming this session.`,
+        409,
+      );
+      return action(enabled.map(server=>structuredClone(server)));
+    });
+  }
+  async approve(server: McpServerConfig): Promise<void> {
+    await this.serialize(async()=>{const parsed=McpServerConfigSchema.parse(server);if(!parsed.enabled)throw new StudioSessionError('mcp_not_enabled','Enable this project MCP server before approving it.',409);const values=await this.read();values.set(parsed.name,this.hash(parsed));await this.write(values);});
+  }
+  async synchronize(servers: readonly McpServerConfig[]): Promise<void> {
+    await this.serialize(async()=>{const previous=await this.read(),next=new Map<string,string>();for(const server of servers){if(server.enabled&&previous.get(server.name)===this.hash(server))next.set(server.name,previous.get(server.name)!);}await this.write(next);});
+  }
+}
+
 
 export class StudioSessionStore {
   private queue: Promise<void> = Promise.resolve();
@@ -356,6 +427,7 @@ export class StudioSessionWorkbench {
   private readonly active = new Map<string, AgentProviderSession>();
   private readonly starting = new Set<string>();
   private readonly sessionQueues = new Map<string, Promise<void>>();
+  private readonly mcpApprovals: StudioMcpApprovalStore;
   private readonly eventBuffer = new Map<string, StudioSessionEvent[]>();
   private async serialize<T>(id: string, action: () => Promise<T>): Promise<T> {
     const previous = this.sessionQueues.get(id) ?? Promise.resolve();
@@ -372,8 +444,10 @@ export class StudioSessionWorkbench {
     private readonly config: Config,
     private readonly harness: AgentHarness,
     private readonly worktrees: SessionWorktreeManager | undefined,
+    projectRoot = projectId,
   ) {
     this.store = new StudioSessionStore(stateRoot, projectId);
+    this.mcpApprovals = new StudioMcpApprovalStore(stateRoot, projectId, projectRoot);
   }
   async providers(): Promise<StudioProviderStatus[]> {
     const found = await this.harness.discover();
@@ -408,7 +482,7 @@ export class StudioSessionWorkbench {
       (!query.status || item.status === query.status) &&
       (query.group_id === undefined || item.group_id === query.group_id || this.isDescendantGroup(state.groups, item.group_id, query.group_id)),
     ).sort((a,b) => a.group_id === b.group_id ? a.sort_order-b.sort_order : (a.group_id ?? '').localeCompare(b.group_id ?? ''));
-    return { project_id: this.projectId, groups: state.groups, sessions: sessions.map(item => ({ ...item, events: this.eventBuffer.get(item.id) ?? item.events })) };
+    return { project_id: this.projectId, groups: state.groups, sessions: sessions.map(item => publicSession({ ...item, events: this.eventBuffer.get(item.id) ?? item.events })) };
   }
   private isDescendantGroup(groups: StudioSessionGroup[], childId: string | null, parentId: string): boolean {
     const byId = new Map(groups.map(group => [group.id, group])); let current = childId;
@@ -418,7 +492,7 @@ export class StudioSessionWorkbench {
   async session(id: string) {
     const item = await this.store.getSession(id);
     if (!item || item.project_id !== this.projectId) throw new StudioSessionError('session_not_found', 'That session does not exist in this project.', 404);
-    return { ...item, events: this.eventBuffer.get(item.id) ?? item.events };
+    return publicSession({ ...item, events: this.eventBuffer.get(item.id) ?? item.events });
   }
   private async update(id: string, patch: Partial<StudioSession>): Promise<StudioSession> {
     return this.store.updateSession(id, patch);
@@ -428,12 +502,15 @@ export class StudioSessionWorkbench {
     if (!parsed.success) throw new StudioSessionError('invalid_request', 'Enter a title, role, provider, and valid session group.');
     const provider = (await this.providers()).find(item => item.provider.id === parsed.data.provider_id);
     if (!provider || !provider.available) throw new StudioSessionError('provider_unavailable', provider?.health.status === 'unavailable' ? provider.health.reason : 'The selected provider is unavailable.', 503);
+    const configuredMcpServers=structuredClone(this.config.mcp_servers??[]);
+    const unapprovedMcpServers=await this.mcpApprovals.unapprovedNames(configuredMcpServers);
+    if(unapprovedMcpServers.length)throw new StudioSessionError('mcp_approval_required',`Approve project MCP servers on this device before starting Codex: ${unapprovedMcpServers.join(', ')}.`,409);
     const now = timestamp(), id = randomUUID();
     const state = await this.store.snapshot();
     const record: StudioSession = {
       id, project_id:this.projectId, title:parsed.data.title, description:parsed.data.description, provider_id:parsed.data.provider_id,
       role:parsed.data.role, group_id:parsed.data.group_id, sort_order:state.sessions.filter(item=>item.group_id===parsed.data.group_id).length,
-      worktree:null, provider_reference:null, capabilities:provider.capabilities, status:'preparing', error:null, events:[], resolved_requests:[],
+      worktree:null, mcp_servers_snapshot:[], provider_reference:null, capabilities:provider.capabilities, status:'preparing', error:null, events:[], resolved_requests:[],
       created_at:now, updated_at:now, started_at:null, finished_at:null,
     };
     return this.serialize(id, async () => {
@@ -448,15 +525,18 @@ export class StudioSessionWorkbench {
         const workspace = { path:worktree.worktree_path, base_commit:worktree.base_commit, head_commit:worktree.head_commit, access_mode:worktree.access_mode, environment_id:null };
         await this.update(id, { worktree:workspace });
         const task = parsed.data.description || parsed.data.title;
-        const started = await this.harness.start(parsed.data.provider_id, { projectId:this.projectId, role:parsed.data.role, task, workspace:binding, kind:'primary' });
-        if (!started.ok) return this.update(id, { status:'failed', error:{ code:started.error.code, message:started.error.message }, finished_at:timestamp() });
+        const started = await this.mcpApprovals.withApproved(configuredMcpServers, async mcp_servers_snapshot => {
+          await this.update(id, { mcp_servers_snapshot });
+          return this.harness.start(parsed.data.provider_id, { projectId:this.projectId, role:parsed.data.role, task, workspace:binding, kind:'primary', mcp_servers:mcp_servers_snapshot });
+        });
+        if (!started.ok) return publicSession(await this.update(id, { status:'failed', error:{ code:started.error.code, message:started.error.message }, finished_at:timestamp() }));
         const running = await this.update(id, { provider_reference:started.value.reference, status:'running', started_at:timestamp(), error:null });
         this.attach(id, started.value);
-        return running;
+        return publicSession(running);
       } catch (error) {
         if (!saved) throw error;
         const failure = error instanceof StudioSessionError ? error : new StudioSessionError('start_failed', 'The session could not be started. Its allocated worktree was preserved for recovery.', 500);
-        return this.update(id, { status:'failed', error:{ code:failure.code, message:failure.message }, finished_at:timestamp() });
+        return publicSession(await this.update(id, { status:'failed', error:{ code:failure.code, message:failure.message }, finished_at:timestamp() }));
       } finally {
         this.starting.delete(id);
       }
@@ -509,17 +589,19 @@ export class StudioSessionWorkbench {
   private async resumeInternal(id: string): Promise<StudioSession> {
     const item = await this.store.getSession(id);
     if (!item || item.project_id !== this.projectId) throw new StudioSessionError('session_not_found', 'That session does not exist in this project.', 404);
-    if (this.active.has(id)) return item;
+    if (this.active.has(id)) return publicSession(item);
     if (item.status !== 'paused' && item.status !== 'failed') throw new StudioSessionError('session_not_resumable', 'Only a paused or recoverable failed session can be resumed.', 409);
     if (!item.provider_reference || !item.worktree) throw new StudioSessionError('session_not_recoverable', 'The session has no saved provider or worktree reference to resume.', 409);
     if (!this.worktrees) throw new StudioSessionError('worktree_store_unavailable', 'Session worktree storage is unavailable.', 503);
     const worktree = await this.worktrees.reopen(id);
     if (path.resolve(worktree.worktree_path) !== path.resolve(item.worktree.path)) throw new StudioSessionError('worktree_changed', 'The recorded worktree path changed. No fallback worktree was opened.', 409);
-    const opened = await this.harness.resume({ reference:item.provider_reference, projectId:this.projectId, role:item.role, workspace:{workingDirectory:worktree.worktree_path,accessMode:worktree.access_mode} });
+    const opened = await this.mcpApprovals.withApproved(item.mcp_servers_snapshot ?? [], mcp_servers_snapshot =>
+      this.harness.resume({ reference:item.provider_reference!, projectId:this.projectId, role:item.role, workspace:{workingDirectory:worktree.worktree_path,accessMode:worktree.access_mode}, mcp_servers:mcp_servers_snapshot }),
+    );
     if (!opened.ok) throw new StudioSessionError(opened.error.code, opened.error.message, 409);
     this.eventBuffer.set(id, item.events);
     const updated = await this.update(id, { status:'running', error:null, finished_at:null });
-    this.attach(id, opened.value); return updated;
+    this.attach(id, opened.value); return publicSession(updated);
   }
   async pause(id: string): Promise<StudioSession> {
     return this.serialize(id, async () => {
@@ -529,7 +611,7 @@ export class StudioSessionWorkbench {
       if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 409);
       if (this.active.get(id) === session) this.active.delete(id);
       const status = terminationStatus(result.value);
-      return this.update(id, { status, error:status === 'failed' ? { code:'provider_terminated', message:'The provider did not leave a resumable paused session.' } : null, finished_at:status === 'paused' ? null : timestamp() });
+      return publicSession(await this.update(id, { status, error:status === 'failed' ? { code:'provider_terminated', message:'The provider did not leave a resumable paused session.' } : null, finished_at:status === 'paused' ? null : timestamp() }));
     });
   }
   async cancel(id: string): Promise<StudioSession> {
@@ -541,7 +623,7 @@ export class StudioSessionWorkbench {
       if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 409);
       if (this.active.get(id) === session) this.active.delete(id);
       const status = terminationStatus(result.value);
-      return this.update(id, { status, error:status === 'failed' ? { code:'provider_terminated', message:'The provider did not confirm a terminal session state.' } : null, finished_at:status === 'paused' ? null : timestamp() });
+      return publicSession(await this.update(id, { status, error:status === 'failed' ? { code:'provider_terminated', message:'The provider did not confirm a terminal session state.' } : null, finished_at:status === 'paused' ? null : timestamp() }));
     });
   }
   async updateMetadata(id: string, changes: { title?: string; description?: string }): Promise<StudioSession> {
@@ -558,7 +640,7 @@ export class StudioSessionWorkbench {
       if (!description.success) throw new StudioSessionError('invalid_session_description', 'Session details must be 12,000 characters or fewer.');
       patch.description = description.data;
     }
-    return this.update(id, patch);
+    return publicSession(await this.update(id, patch));
   }
   async send(id: string, message: string): Promise<void> {
     return this.serialize(id, async () => {
@@ -586,8 +668,30 @@ export class StudioSessionWorkbench {
       await this.store.resolveRequests(id, [parsed.data.requestId]);
     });
   }
-  async moveSession(id: string, groupId: string | null): Promise<StudioSession> { return this.store.moveSession(id,groupId); }
-  async reorderSession(id: string, order: number): Promise<StudioSession> { return this.store.reorderSession(id,order); }
+  async approvedMcpServerNames(servers: readonly McpServerConfig[] = this.config.mcp_servers ?? []): Promise<string[]> { return this.mcpApprovals.approvedNames(servers); }
+  async approveMcpServer(server: McpServerConfig): Promise<void> { await this.mcpApprovals.approve(server); }
+  async synchronizeMcpApprovals(servers: readonly McpServerConfig[]): Promise<void> { await this.mcpApprovals.synchronize(servers); }
+  async activeMcpSessions(): Promise<Array<{ id: string; title: string; server_names: string[] }>> {
+    const state = await this.store.snapshot();
+    return state.sessions
+      .filter(item => item.provider_id === 'codex' && item.status === 'running' && this.active.has(item.id) && (item.mcp_servers_snapshot ?? []).some(server => server.enabled))
+      .map(item => ({ id: item.id, title: item.title, server_names: (item.mcp_servers_snapshot ?? []).filter(server => server.enabled).map(server => server.name) }));
+  }
+  async checkMcpServerStatus(id: string, name: string) {
+    const item = await this.store.getSession(id);
+    if (!item || item.project_id !== this.projectId) throw new StudioSessionError('session_not_found', 'That session does not exist in this project.', 404);
+    if (item.provider_id !== 'codex' || item.status !== 'running') throw new StudioSessionError('session_not_active', 'Start an active Codex session with this project MCP enabled before checking its connection.', 409);
+    const configured = (item.mcp_servers_snapshot ?? []).find(server => server.name === name);
+    if (!configured?.enabled) throw new StudioSessionError('mcp_not_enabled', 'This MCP server was not enabled when the selected session started. Start a new session after enabling it.', 409);
+    const active = this.active.get(id);
+    if (!active) throw new StudioSessionError('session_not_active', 'The Codex session is no longer active. Resume it before checking MCP status.', 409);
+    if (!active.checkMcpServer) throw new StudioSessionError('unsupported_capability', 'This provider cannot report MCP connection status.', 422);
+    const result = await active.checkMcpServer(projectMcpProviderKey(this.projectId, name));
+    if (!result.ok) throw new StudioSessionError(result.error.code, result.error.message, 422);
+    return { ...result.value, name };
+  }
+  async moveSession(id: string, groupId: string | null): Promise<StudioSession> { return publicSession(await this.store.moveSession(id,groupId)); }
+  async reorderSession(id: string, order: number): Promise<StudioSession> { return publicSession(await this.store.reorderSession(id,order)); }
   async createGroup(name: string, parentId: string | null) { return this.store.createGroup(name,parentId); }
   async updateGroup(id: string, changes: { name?: string; parent_id?: string | null; sort_order?: number }) { return this.store.updateGroup(id,changes); }
   async deleteGroup(id: string) { return this.store.deleteGroup(id); }

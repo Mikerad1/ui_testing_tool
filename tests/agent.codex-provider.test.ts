@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AgentHarness, type AgentSessionEvent } from '../src/agent/harness.js';
 import { CodexAgentProviderAdapter } from '../src/agent/codex-provider.js';
+import { buildSmokeMcpConfigOverrides, buildSmokeMcpStatusParams, negotiateSmokeMcpProtocolVersion, parseCodexCliVersion, supportsCodexMcpStatusSmoke, SUPPORTED_MCP_PROTOCOL_VERSIONS } from '../scripts/codex-mcp-smoke-contract.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -25,7 +26,7 @@ async function fixture(overrides: Record<string, string | undefined> = {}, optio
     executable = 'codex';
     commandPrefix = [];
   }
-  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'UMB_CODEX_FIXTURE_RESUME_STATUS', 'OPENAI_API_KEY'];
+  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'UMB_CODEX_FIXTURE_RESUME_STATUS', 'UMB_CODEX_FIXTURE_ARGS_FILE', 'UMB_CODEX_FIXTURE_STATUS_FILE', 'UMB_CODEX_FIXTURE_CWD_FILE', 'MCP_SYNTHETIC_CREDENTIAL', 'MCP_SYNTHETIC_HTTP_TOKEN', 'OPENAI_API_KEY'];
   const previous = new Map(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) delete process.env[key];
   for (const [key, value] of Object.entries(overrides)) {
@@ -167,6 +168,92 @@ test('Codex starts and resumes a ChatGPT account when requiresOpenaiAuth is true
     if (resumed.ok) await resumed.value.stop();
   } finally {
     await resumedAdapter.close();
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('inert Codex MCP smoke mirrors provider namespace, native status, protocol, and CLI version', () => {
+  const serverName = 'mcp_0123456789ab_inert_fixture';
+  const command = '/usr/bin/node';
+  const args = ['/tmp/mcp-fixture.mjs'];
+  const cwd = '/tmp/lekola-smoke-worktree';
+  assert.deepEqual(buildSmokeMcpConfigOverrides({ serverName, command, args, cwd }), [
+    '--config', 'mcp_servers.' + serverName + '.enabled=true',
+    '--config', 'mcp_servers.' + serverName + '.environment_id="local"',
+    '--config', 'mcp_servers.' + serverName + '.command=' + JSON.stringify(command),
+    '--config', 'mcp_servers.' + serverName + '.args=' + JSON.stringify(args),
+    '--config', 'mcp_servers.' + serverName + '.cwd=' + JSON.stringify(cwd),
+  ]);
+  const statusParams = buildSmokeMcpStatusParams('thread-smoke', serverName);
+  assert.deepEqual(statusParams, { threadId:'thread-smoke', serverName, detail:'toolsAndAuthOnly' });
+  assert.equal(statusParams.serverName, serverName, 'native status receives the bare MCP server name');
+  assert.equal(negotiateSmokeMcpProtocolVersion('2025-11-25'), '2025-11-25');
+  assert.equal(negotiateSmokeMcpProtocolVersion('future-protocol'), '2025-11-25', 'unknown versions negotiate down to the fixture latest');
+  assert.equal(negotiateSmokeMcpProtocolVersion(undefined), null, 'missing protocol versions fail closed');
+  assert.deepEqual(SUPPORTED_MCP_PROTOCOL_VERSIONS, ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
+  assert.deepEqual(parseCodexCliVersion('codex-cli 0.180.0'), { major:0, minor:180, patch:0, text:'0.180.0' });
+  assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.179.9'), false);
+  assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.180.0'), true);
+  assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.180.1'), true);
+  assert.equal(supportsCodexMcpStatusSmoke('unknown codex build'), false);
+});
+
+test('inert Codex MCP smoke script parses as Node ESM', async () => {
+  const script = fileURLToPath(new URL('../scripts/codex-mcp-live-smoke.mjs', import.meta.url));
+  await execFileAsync(process.execPath, ['--check', script]);
+});
+
+test('project MCP settings reach only the new Codex app-server process and status uses the active thread', async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  const argsFile = path.join(workspace, 'fixture-app-server-args.json');
+  const statusFile = path.join(workspace, 'fixture-mcp-status.json');
+  const secretValue = 'synthetic-private-value-never-forwarded-as-config';
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_ARGS_FILE: argsFile, UMB_CODEX_FIXTURE_STATUS_FILE: statusFile, MCP_SYNTHETIC_CREDENTIAL: secretValue, MCP_SYNTHETIC_HTTP_TOKEN: secretValue });
+  const server = { name: 'local-fixture', enabled: true, transport: 'stdio' as const, command: 'fixture-mcp', args: ['--mode', 'inert'], cwd: '.', env_vars: ['MCP_SYNTHETIC_CREDENTIAL'] };
+  const httpServer = { name:'http-fixture', enabled:true, transport:'streamable_http' as const, url:'https://mcp.example.test/mcp', bearer_token_env_var:'MCP_SYNTHETIC_HTTP_TOKEN', env_http_headers:[{header:'X-Fixture',env_var:'MCP_SYNTHETIC_CREDENTIAL'}] };
+  const disabledServer = { name:'disabled-fixture', enabled:false, transport:'stdio' as const, command:'must-not-run', args:[], cwd:'missing-disabled-directory', env_vars:[] };
+  const projectKey = (await import('../src/config/mcp.js')).projectMcpProviderKey('project-codex', server.name);
+  const httpKey = (await import('../src/config/mcp.js')).projectMcpProviderKey('project-codex', httpServer.name);
+  const disabledKey = (await import('../src/config/mcp.js')).projectMcpProviderKey('project-codex', disabledServer.name);
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', { ...primaryInput(workspace, 'Reply READY.'), mcp_servers: [server,httpServer,disabledServer] });
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    const args = JSON.parse(await readFile(argsFile, 'utf8')) as string[];
+    const projectTrust = args.find(argument => argument.startsWith('projects={'));
+    assert.ok(projectTrust, 'Codex receives a native per-process trust override for project layers');
+    const canonicalWorkspace = await realpath(workspace);
+    assert.ok(projectTrust.includes(JSON.stringify(canonicalWorkspace) + '={trust_level="untrusted"}'), 'the allocated worktree root is untrusted for this app-server process');
+    assert.ok(projectTrust.includes(JSON.stringify(path.dirname(canonicalWorkspace)) + '={trust_level="untrusted"}'), 'ancestor project config roots are also untrusted for this app-server process');
+    assert.ok(args.includes(`mcp_servers.${projectKey}.enabled=true`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.environment_id="local"`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.command="fixture-mcp"`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.args=["--mode","inert"]`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.cwd=${JSON.stringify(await realpath(workspace))}`), 'Codex receives the canonical project-local working directory after safe path validation');
+    assert.ok(args.includes(`mcp_servers.${projectKey}.env_vars=["MCP_SYNTHETIC_CREDENTIAL"]`));
+    assert.ok(args.includes(`mcp_servers.${httpKey}.url="https://mcp.example.test/mcp"`));
+    assert.ok(args.includes(`mcp_servers.${httpKey}.bearer_token_env_var="MCP_SYNTHETIC_HTTP_TOKEN"`));
+    assert.ok(args.includes(`mcp_servers.${httpKey}.env_http_headers={"X-Fixture"="MCP_SYNTHETIC_CREDENTIAL"}`));
+    assert.ok(args.includes(`mcp_servers.${disabledKey}.enabled=false`),'disabled project entries cannot activate a server');
+    assert.equal(args.some(argument => argument.startsWith(`mcp_servers.${disabledKey}.command=`)), false, 'disabled entries do not validate or propagate executable configuration');
+    assert.equal(args.join(' ').includes(secretValue), false, 'only environment-variable names are sent in Codex config overrides');
+    const status = await started.value.checkMcpServer?.(projectKey);
+    assert.deepEqual(status, { ok: true, value: { name: projectKey, connection: 'connected', capabilities: ['tools', 'resources'], server_version: 'fixture-1' } });
+    assert.deepEqual(JSON.parse(await readFile(statusFile, 'utf8')), { threadId: started.value.reference.conversationId, serverName: projectKey, detail: 'toolsAndAuthOnly' });
+    await started.value.stop();
+
+    const resumed = await new AgentHarness([testFixture.adapter]).resume({
+      reference: started.value.reference,
+      projectId: 'project-codex',
+      role: 'dev',
+      workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+      mcp_servers: [server,httpServer,disabledServer],
+    });
+    assert.equal(resumed.ok, true, resumed.ok ? undefined : resumed.error.message);
+    assert.ok((JSON.parse(await readFile(argsFile, 'utf8')) as string[]).includes(`mcp_servers.${projectKey}.enabled=true`), 'resume uses the session-captured project MCP snapshot');
+    if (resumed.ok) await resumed.value.stop();
+  } finally {
     await testFixture.restore();
     await rm(workspace, { recursive: true, force: true });
   }
@@ -586,5 +673,79 @@ test('Codex live app-server smoke test uses the existing login and an isolated t
   } finally {
     await adapter.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('Codex project MCP entries in a worktree config fail closed before session process launch', async()=>{
+  const workspace=await mkdtemp(path.join(os.tmpdir(),'umb-codex-project-mcp-config-'));
+  const codexFolder=path.join(workspace,'.codex');
+  await mkdir(codexFolder);
+  await writeFile(path.join(codexFolder,'config.toml'),'[mcp_servers.repository-authored]\nenabled = true\ncommand = "do-not-run"\n');
+  const argsFile=path.join(workspace,'fixture-app-server-args.json');
+  const probeCwdFile=path.join(workspace,'fixture-app-server-cwd.txt');
+  const testFixture=await fixture({UMB_CODEX_FIXTURE_ARGS_FILE:argsFile,UMB_CODEX_FIXTURE_CWD_FILE:probeCwdFile});
+  try {
+    const started=await new AgentHarness([testFixture.adapter]).start('codex',{
+      ...primaryInput(workspace,'Never launch repository MCP config.'),
+      mcp_servers:[],
+    });
+    assert.equal(started.ok,false);
+    if(started.ok)return;
+    assert.match(started.error.message,/A Codex project config layer exists in the worktree or an ancestor/);
+    const probeCwd=await readFile(probeCwdFile,'utf8');
+    assert.match(probeCwd,/umb-codex-probe-/,'the auth/capability probe does not start from the active project cwd');
+    assert.notEqual(path.resolve(probeCwd),path.resolve(workspace),'repository project config cannot load during provider discovery');
+  } finally {
+    await testFixture.restore();
+    await rm(workspace,{recursive:true,force:true});
+  }
+});
+
+test('inline Codex project MCP tables are also detected before session startup', async()=>{
+  const workspace=await mkdtemp(path.join(os.tmpdir(),'umb-codex-project-mcp-inline-'));
+  const codexFolder=path.join(workspace,'.codex');
+  await mkdir(codexFolder);
+  await writeFile(path.join(codexFolder,'config.toml'),'mcp_servers = { repo = { enabled = true, command = "do-not-run" } }\n');
+  const testFixture=await fixture();
+  try {
+    const started=await new AgentHarness([testFixture.adapter]).start('codex',{
+      ...primaryInput(workspace,'Never launch inline repository MCP config.'),
+      mcp_servers:[],
+    });
+    assert.equal(started.ok,false);
+    if(started.ok)return;
+    assert.match(started.error.message,/A Codex project config layer exists in the worktree or an ancestor/);
+  } finally {
+    await testFixture.restore();
+    await rm(workspace,{recursive:true,force:true});
+  }
+});
+
+test('an ancestor Codex project config with inline MCP tables fails closed before session launch', async()=> {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-project-mcp-parent-'));
+  const workspace = path.join(root, 'nested', 'allocated-worktree');
+  const codexFolder = path.join(root, '.codex');
+  const gitFolder = path.join(root, '.git');
+  await mkdir(workspace, { recursive:true });
+  await mkdir(codexFolder);
+  await mkdir(gitFolder);
+  await writeFile(path.join(gitFolder, 'HEAD'), 'ref: refs/heads/main\n');
+  await writeFile(path.join(codexFolder, 'config.toml'), 'mcp_servers = { parent = { enabled = true, command = "do-not-run" } }\n');
+  const probeCwdFile = path.join(root, 'fixture-app-server-cwd.txt');
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_CWD_FILE: probeCwdFile });
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', {
+      ...primaryInput(workspace, 'Never launch an ancestor Codex MCP config.'),
+      mcp_servers:[],
+    });
+    assert.equal(started.ok, false);
+    if (started.ok) return;
+    assert.match(started.error.message, /A Codex project config layer exists in the worktree or an ancestor/);
+    const probeCwd = await readFile(probeCwdFile, 'utf8');
+    assert.match(probeCwd, /umb-codex-probe-/, 'provider discovery uses a neutral directory');
+    assert.notEqual(path.resolve(probeCwd), path.resolve(workspace), 'the Codex session app-server does not launch from the nested worktree');
+  } finally {
+    await testFixture.restore();
+    await rm(root, { recursive:true, force:true });
   }
 });

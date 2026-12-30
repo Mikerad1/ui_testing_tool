@@ -229,7 +229,7 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
   const sessionWorkbenches=new Map<string,StudioSessionWorkbench>();
   const sessionWorkbench=(project:ServeProject):StudioSessionWorkbench=>{
     let existing=sessionWorkbenches.get(project.config.project.id);
-    if(!existing){existing=new StudioSessionWorkbench(project.config.project.id,options.studioSessionRoot??path.join(homedir(),'.umb','studio','sessions'),project.config,agentHarness,sessionWorktreeManager(project));sessionWorkbenches.set(project.config.project.id,existing);}
+    if(!existing){existing=new StudioSessionWorkbench(project.config.project.id,options.studioSessionRoot??path.join(homedir(),'.umb','studio','sessions'),project.config,agentHarness,sessionWorktreeManager(project),project.projectRoot);sessionWorkbenches.set(project.config.project.id,existing);}
     return existing;
   };
   const maxBrowserContexts=options.maxBrowserContexts??8;
@@ -1971,9 +1971,59 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(!studioAuthCurrent(session,authId,selectionRevision)||(!requestedProjectId&&session.selectedProjectId!==selectedProjectId)){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before viewing settings.'});return;}
               const configured=parseRuntimeConfig(source.config_text);
               const settings=runtimeSettingInventory(project.config,configured).map(item=>multiProject&&item.path.startsWith('server.')?{...item,editable:false}:item);
-              // The typed QA form only receives authored configuration. Env references are
-              // variable names; process.env and provider APIs are never consulted here.
-              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings,qa:configured.qa??null,repositories:configured.repositories??null});
+              const mcp_active_sessions=await sessionWorkbench(project).activeMcpSessions();
+              const mcp_approved_server_names=await sessionWorkbench(project).approvedMcpServerNames(configured.mcp_servers??[]);
+              if(!studioAuthCurrent(session,authId,selectionRevision)||(!requestedProjectId&&session.selectedProjectId!==selectedProjectId)){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before viewing settings.'});return;}
+              // MCP config contains executable descriptions and environment-variable names only.
+              // Values are never resolved from process.env and inherited Codex settings are not read.
+              studioJson(res,200,{project_id:selectedProjectId,source_revision:source.source_revision,draft_blocking:source.draft_blocking,instance_mode:multiProject,listener_source:multiProject?'instance manifest':'project configuration',settings,qa:configured.qa??null,repositories:configured.repositories??null,mcp_active_sessions,mcp_approved_server_names});
+            }catch(error){sendDraftError(error);}return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/runtime-config/mcp-status'){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req,8*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'MCP status request is invalid or too large.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','session_id','server_name'].includes(key))||typeof body.project_id!=='string'||typeof body.session_id!=='string'||! /^[0-9a-f-]{36}$/i.test(body.session_id)||typeof body.server_name!=='string'||! /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(body.server_name)){
+              studioJson(res,400,{error:'invalid_request',message:'MCP status request is invalid.'});return;
+            }
+            const selectedProjectId=session.selectedProjectId;
+            if(!selectedProjectId||body.project_id!==selectedProjectId||!projectById.has(selectedProjectId)){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before checking MCP status.'});return;}
+            const project=projectById.get(selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            const authId=studioCookie(req),selectionRevision=session.projectRevision;
+            if(!studioAuthCurrent(session,authId,selectionRevision)||session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before checking MCP status.'});return;}
+            try{
+              const status=await sessionWorkbench(project).checkMcpServerStatus(body.session_id,body.server_name);
+              if(!studioAuthCurrent(session,authId,selectionRevision)||session.selectedProjectId!==selectedProjectId){studioJson(res,409,{error:'project_changed',message:'The project selection changed while MCP status was checked.'});return;}
+              studioJson(res,200,{project_id:selectedProjectId,session_id:body.session_id,status});
+            }catch(error){
+              const known=error instanceof StudioSessionError?error:undefined;
+              studioJson(res,known?.status??500,{error:known?.code??'mcp_status_failed',message:known?.message??'Codex could not report MCP connection status.'});
+            }return;
+          }
+          if(req.method==='POST'&&requestPath==='/studio/api/runtime-config/mcp-approve'){
+            if(!requireSameOriginWrite())return;
+            const session=studioSession();if(!session){studioJson(res,401,{error:'unauthorized'});return;}
+            let body:any;try{body=await readJsonBody(req,8*1024);}catch(error){studioJson(res,(error as Error).message==='Request body too large'?413:400,{error:'invalid_request',message:'MCP approval request is invalid or too large.'});return;}
+            if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['project_id','source_revision','server_name'].includes(key))||typeof body.project_id!=='string'||typeof body.source_revision!=='string'||! /^[a-f0-9]{64}$/.test(body.source_revision)||typeof body.server_name!=='string'||! /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(body.server_name)){
+              studioJson(res,400,{error:'invalid_request',message:'MCP approval request is invalid.'});return;
+            }
+            const selectedProjectId=session.selectedProjectId;
+            if(!selectedProjectId||body.project_id!==selectedProjectId||!projectById.has(selectedProjectId)){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before approving an MCP server.'});return;}
+            const project=projectById.get(selectedProjectId);if(!project){studioJson(res,409,{error:'project_selection_required'});return;}
+            try{
+              const authId=studioCookie(req),selectionRevision=session.projectRevision,manager=selectedDraftManager(session);
+              if(!manager){studioJson(res,503,{error:'runtime_config_unavailable',message:'Project setup requires a project config file and a built local Studio.'});return;}
+              const source=await manager.runtimeSource();
+              const stillAuthorized=()=>studioAuthCurrent(session,authId,selectionRevision)&&session.selectedProjectId===selectedProjectId;
+              if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'The project selection changed. Refresh Studio before approving an MCP server.'});return;}
+              if(source.source_revision!==body.source_revision)throw new StudioDraftError(409,'source_changed','Project files changed while MCP settings were open. Refresh Studio before approving the server.',{source_revision:source.source_revision});
+              if(source.draft_blocking)throw new StudioDraftError(409,'draft_exists','Save or discard the open Studio draft before approving an MCP server.');
+              const configured=parseRuntimeConfig(source.config_text),server=(configured.mcp_servers??[]).find(item=>item.name===body.server_name);
+              if(!server?.enabled)throw new StudioDraftError(409,'mcp_not_enabled','Enable this project MCP server and apply its reviewed settings before approving it.');
+              if(JSON.stringify(project.config.mcp_servers??[])!==JSON.stringify(configured.mcp_servers??[]))throw new StudioDraftError(409,'mcp_config_pending','Apply the reviewed project MCP settings before approving this server.');
+              await sessionWorkbench(project).approveMcpServer(server);
+              if(!stillAuthorized()){studioJson(res,409,{error:'project_changed',message:'The project selection changed while the local approval was saved. Reopen the project to review its status.'});return;}
+              studioJson(res,200,{project_id:selectedProjectId,approved_server_name:server.name});
             }catch(error){sendDraftError(error);}return;
           }
           if(req.method==='POST'&&requestPath==='/studio/api/runtime-config/apply'){
@@ -2025,6 +2075,8 @@ export async function serve(config: Config, store: Store, browser: BrowserContro
               if(weakensRuntimeSecurity(project.config,projected)&&body.confirm_security_changes!==true){
                 studioJson(res,409,{error:'security_confirmation_required',message:'Applying the saved compatible settings would weaken a currently active access, origin, TLS, or approval guard. Review the effective-to-configured diff and confirm before applying.'});return;
               }
+              const mcpConfigChanged=Object.hasOwn(body.changes as object,'mcp_servers')||(body.clear_paths as string[]|undefined)?.includes('mcp_servers');
+              if(mcpConfigChanged)await sessionWorkbench(project).synchronizeMcpApprovals(candidate.mcp_servers??[]);
               const committed=await manager.applyRuntimeConfig({base_revision:body.source_revision,content},stillAuthorized,()=>{
                 const previous=structuredClone(project.config) as Config;
                 try{

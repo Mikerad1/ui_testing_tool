@@ -28,6 +28,10 @@ export const PROJECT_CONFIG_FORM_COVERAGE = [
   'security.high_risk[].target.role', 'security.high_risk[].target.name', 'security.high_risk[].origin', 'security.high_risk[].description',
   'memory.database', 'memory.environment', 'memory.python_executable', 'memory.patterns_file',
   'memory.persistent_learning_writes', 'memory.trust_yaml_seeds', 'knowledge.path',
+  'mcp_servers[].name', 'mcp_servers[].enabled', 'mcp_servers[].transport',
+  'mcp_servers[].command', 'mcp_servers[].args[]', 'mcp_servers[].cwd', 'mcp_servers[].env_vars[]',
+  'mcp_servers[].url', 'mcp_servers[].bearer_token_env_var',
+  'mcp_servers[].env_http_headers[].header', 'mcp_servers[].env_http_headers[].env_var',
 ] as const;
 export const PROJECT_CONFIG_READ_ONLY = ['version', 'project.id'] as const;
 

@@ -319,6 +319,8 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     await page.getByText(secondaryText, { exact: true }).waitFor();
     await page.getByText('Apply the reviewed change?', { exact: true }).waitFor();
     await page.getByText('Which local check should run?', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Resolved', exact: true }).nth(1).waitFor();
+    await page.getByRole('button', { name: 'Answer sent', exact: true }).waitFor();
     assert.equal(await page.locator('.event-row.agent-event').count(), 2);
     assert.equal(await page.getByRole('button', { name: 'Resolved', exact: true }).count(), 2);
     assert.equal(await page.getByRole('button', { name: 'Answer sent', exact: true }).count(), 1);
