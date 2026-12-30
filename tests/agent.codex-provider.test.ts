@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -193,7 +193,7 @@ test('project MCP settings reach only the new Codex app-server process and statu
     assert.ok(args.includes(`mcp_servers.${projectKey}.environment_id="local"`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.command="fixture-mcp"`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.args=["--mode","inert"]`));
-    assert.ok(args.includes(`mcp_servers.${projectKey}.cwd=${JSON.stringify(workspace)}`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.cwd=${JSON.stringify(await realpath(workspace))}`), 'Codex receives the canonical project-local working directory after safe path validation');
     assert.ok(args.includes(`mcp_servers.${projectKey}.env_vars=["MCP_SYNTHETIC_CREDENTIAL"]`));
     assert.ok(args.includes(`mcp_servers.${httpKey}.url="https://mcp.example.test/mcp"`));
     assert.ok(args.includes(`mcp_servers.${httpKey}.bearer_token_env_var="MCP_SYNTHETIC_HTTP_TOKEN"`));
