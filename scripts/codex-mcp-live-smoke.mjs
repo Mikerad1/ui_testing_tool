@@ -20,7 +20,7 @@ if (process.platform === 'win32') {
       : ['/etc/codex/config.toml'];
   let systemConfigFound = false;
   for (const file of systemConfigPaths) {
-    try { await access(file); systemConfigFound = true; } catch {}
+    try { await access(file); systemConfigFound = true; } catch (error) { if (error?.code !== 'ENOENT') systemConfigFound = true; }
   }
   if (systemConfigFound) {
     process.stderr.write('A system Codex config exists, so this run cannot guarantee that only the local fixture MCP is available. No provider was started.\n');
