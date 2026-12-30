@@ -765,6 +765,14 @@
 .groups-panel,.session-list-panel {
   padding:10px;
 }
+.group-create {
+  grid-template-columns:minmax(60px,1fr) minmax(56px,.8fr) auto;
+  gap:4px;
+}
+.group-create input,.group-create select {
+  padding:7px 6px;
+  font-size:11px;
+}
 .panel-heading {
   margin-bottom:7px;
 }
@@ -911,6 +919,13 @@
 @media(max-width:760px) {
   .sessions-workbench {
     padding:10px;
+  }
+  .group-create {
+    grid-template-columns:minmax(0,1fr) auto;
+  }
+  .group-create select {
+    grid-column:1/-1;
+    grid-row:2;
   }
   .workbench-grid {
     grid-template-columns:minmax(0,1fr);
