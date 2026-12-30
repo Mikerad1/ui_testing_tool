@@ -26,6 +26,7 @@ const execFileAsync = promisify(execFile);
 const MINIMUM_CODEX_VERSION = [0, 146, 0] as const;
 const PROBE_TIMEOUT_MS = 15_000;
 const RPC_TIMEOUT_MS = 30_000;
+const TERMINAL_CONFIRM_TIMEOUT_MS = 5_000;
 const CLIENT_INFO = { name: 'lekola_studio', title: 'Lekola Studio', version: '4.2.0' };
 
 type JsonObject = Record<string, unknown>;
@@ -63,6 +64,41 @@ type Probe = {
 type PendingInteraction =
   | { kind: 'approval'; id: RpcId; method: string; permissionGrant?: JsonObject }
   | { kind: 'question'; id: RpcId; questionIds: string[]; method: string };
+
+type CodexTurnTerminalState = 'completed' | 'interrupted' | 'failed';
+
+type CodexProviderSessionInitialState = {
+  verifiedIdle: boolean;
+  activeTurnId?: string;
+  lastTurnId?: string;
+  lastTerminalState?: CodexTurnTerminalState;
+};
+
+function codexSessionInitialState(thread: JsonObject): CodexProviderSessionInitialState | undefined {
+  const statusType = text(object(thread.status)?.type);
+  if (!Array.isArray(thread.turns)) return undefined;
+  const turns = thread.turns.map(object);
+  if (turns.some(turn => !turn)) return undefined;
+  const validTurns = turns as JsonObject[];
+  const activeTurns = validTurns.filter(turn => text(turn.status) === 'inProgress');
+  if (statusType === 'active') {
+    if (activeTurns.length !== 1) return undefined;
+    const activeTurnId = text(activeTurns[0]?.id);
+    return activeTurnId ? { verifiedIdle: false, activeTurnId, lastTurnId: activeTurnId } : undefined;
+  }
+  if (statusType !== 'idle' || activeTurns.length > 0) return undefined;
+  const lastTurn = validTurns[validTurns.length - 1];
+  const lastTurnId = text(lastTurn?.id);
+  const lastStatus = text(lastTurn?.status);
+  const lastTerminalState = lastStatus === 'completed' || lastStatus === 'interrupted' || lastStatus === 'failed'
+    ? lastStatus
+    : undefined;
+  return {
+    verifiedIdle: true,
+    ...(lastTurnId ? { lastTurnId } : {}),
+    ...(lastTurnId && lastTerminalState ? { lastTerminalState } : {}),
+  };
+}
 
 function failure(
   code: import('./harness.js').AgentFailure['code'],
@@ -104,6 +140,28 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+// account/read's flag describes the provider's OpenAI auth requirement. A
+// recognized account object is still evidence of configured credentials.
+function hasSupportedAccountAuth(value: unknown): boolean {
+  const response = object(value);
+  if (!response || typeof response.requiresOpenaiAuth !== 'boolean') return false;
+  const account = object(response.account);
+  if (!account) return false;
+
+  switch (account.type) {
+    case 'chatgpt':
+      return (account.email === null || typeof account.email === 'string')
+        && typeof account.planType === 'string' && account.planType.length > 0;
+    case 'apiKey':
+      return true;
+    case 'amazonBedrock':
+      return response.requiresOpenaiAuth === false
+        && (account.usesCodexManagedCredentials === undefined || typeof account.usesCodexManagedCredentials === 'boolean');
+    default:
+      return false;
+  }
+}
+
 function rpcIdKey(id: RpcId): string { return `${typeof id}:${String(id)}`; }
 
 function errorFromMessage(message: string, providerCode?: string): RpcError {
@@ -113,6 +171,11 @@ function errorFromMessage(message: string, providerCode?: string): RpcError {
 function providerFailure(error: unknown, code: 'start_failed' | 'resume_failed' | 'provider_error'): AgentFailure {
   if (error instanceof CodexRpcError) {
     if (error.code === 'auth_required') return failure('auth_required', error.message);
+    if (/(?:model_not_found|model_not_in_accessible_catalog|not supported when using Codex with a ChatGPT account)/i.test(error.message)) {
+      return failure(code, 'Codex is signed in, but its configured model is unavailable to this account. Choose a model from Codex’s available model list and retry.', {
+        providerCode: error.code === undefined ? undefined : String(error.code),
+      });
+    }
     const detail = safeText(error.message);
     const offline = /offline|network|connect|socket|dns|timed out|timeout/i.test(detail);
     const message = offline
@@ -489,7 +552,12 @@ class CodexAppServerHost {
 class CodexProviderSession implements AgentProviderSession {
   readonly events = new AgentEventQueue();
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
+  private readonly terminalTurns = new Map<string, CodexTurnTerminalState>();
+  private readonly terminalWaiters = new Map<string, Set<(state: CodexTurnTerminalState | undefined) => void>>();
   private activeTurnId: string | undefined;
+  private lastTurnId: string | undefined;
+  private verifiedIdle: boolean;
+  private sendInFlight: Promise<AgentResult<void>> | undefined;
   private terminatingState: 'interrupted' | 'cancelled' | undefined;
   private stopped = false;
 
@@ -497,26 +565,94 @@ class CodexProviderSession implements AgentProviderSession {
     readonly reference: AgentSessionReference,
     private readonly host: CodexAppServerHost,
     private readonly workspace: AgentWorkspaceBinding,
-  ) {}
+    initialState: CodexProviderSessionInitialState = { verifiedIdle: false },
+  ) {
+    this.verifiedIdle = initialState.verifiedIdle;
+    this.activeTurnId = initialState.activeTurnId;
+    this.lastTurnId = initialState.lastTurnId ?? initialState.activeTurnId;
+    if (initialState.lastTurnId && initialState.lastTerminalState) {
+      this.terminalTurns.set(initialState.lastTurnId, initialState.lastTerminalState);
+    }
+  }
 
   get workspaceBinding(): AgentWorkspaceBinding { return this.workspace; }
 
   async send(message: string): Promise<AgentResult<void>> {
-    if (this.stopped) return { ok: false, error: failure('session_closed', 'This Codex session has been stopped. Resume its saved thread to continue.') };
+    if (this.stopped || this.terminatingState) return { ok: false, error: failure('session_closed', 'This Codex session is stopping or has been stopped.') };
     if (typeof message !== 'string' || !message.trim() || message.length > 20_000) {
       return { ok: false, error: failure('invalid_request', 'Enter a non-empty message of at most 20,000 characters.') };
     }
+    if (this.sendInFlight) return { ok: false, error: failure('provider_error', 'A Codex turn request is already in progress.') };
+
+    const activeTurnId = this.activeTurnId;
+    const request = this.sendRequest(message, activeTurnId);
+    this.sendInFlight = request;
     try {
-      const response = object(await this.host.client.request(this.activeTurnId ? 'turn/steer' : 'turn/start', this.activeTurnId
-        ? { threadId: this.reference.conversationId, expectedTurnId: this.activeTurnId, input: [{ type: 'text', text: message }] }
+      return await request;
+    } finally {
+      if (this.sendInFlight === request) this.sendInFlight = undefined;
+    }
+  }
+
+  private async sendRequest(message: string, activeTurnId?: string): Promise<AgentResult<void>> {
+    try {
+      const response = object(await this.host.client.request(activeTurnId ? 'turn/steer' : 'turn/start', activeTurnId
+        ? { threadId: this.reference.conversationId, expectedTurnId: activeTurnId, input: [{ type: 'text', text: message }] }
         : { threadId: this.reference.conversationId, input: [{ type: 'text', text: message }] }));
       const turn = object(response?.turn);
-      const turnId = text(turn?.id) ?? text(response?.turnId);
-      if (turnId) this.activeTurnId = turnId;
+      const turnId = text(turn?.id) ?? text(response?.turnId) ?? activeTurnId;
+      const status = text(turn?.status);
+      if (turnId) {
+        this.lastTurnId = turnId;
+        if (status === 'completed' || status === 'interrupted' || status === 'failed') this.recordTerminalTurn(turnId, status);
+        else this.setActiveTurn(turnId);
+      }
       return { ok: true, value: undefined };
     } catch (error) {
       return { ok: false, error: providerFailure(error, 'provider_error') };
     }
+  }
+
+  private setActiveTurn(turnId: string): void {
+    if (this.stopped || this.terminalTurns.has(turnId)) return;
+    this.lastTurnId = turnId;
+    this.activeTurnId = turnId;
+    this.verifiedIdle = false;
+  }
+
+  private recordTerminalTurn(turnId: string, state: CodexTurnTerminalState): void {
+    if (this.terminalTurns.has(turnId)) return;
+    this.terminalTurns.set(turnId, state);
+    this.lastTurnId = turnId;
+    if (this.activeTurnId === turnId) this.activeTurnId = undefined;
+    if (!this.activeTurnId) this.verifiedIdle = true;
+    if (this.terminalTurns.size > 32) {
+      const oldest = this.terminalTurns.keys().next().value as string | undefined;
+      if (oldest && oldest !== turnId) this.terminalTurns.delete(oldest);
+    }
+    const waiters = this.terminalWaiters.get(turnId);
+    if (waiters) {
+      this.terminalWaiters.delete(turnId);
+      for (const resolve of [...waiters]) resolve(state);
+    }
+  }
+
+  private waitForTerminalTurn(turnId: string, timeoutMs: number): Promise<CodexTurnTerminalState | undefined> {
+    const terminal = this.terminalTurns.get(turnId);
+    if (terminal) return Promise.resolve(terminal);
+    return new Promise(resolve => {
+      const waiters = this.terminalWaiters.get(turnId) ?? new Set();
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (state: CodexTurnTerminalState | undefined) => {
+        if (timer) clearTimeout(timer);
+        waiters.delete(finish);
+        if (!waiters.size && this.terminalWaiters.get(turnId) === waiters) this.terminalWaiters.delete(turnId);
+        resolve(state);
+      };
+      waiters.add(finish);
+      this.terminalWaiters.set(turnId, waiters);
+      timer = setTimeout(() => finish(undefined), timeoutMs);
+    });
   }
 
   async respond(response: Parameters<AgentProviderSession['respond']>[0]): Promise<AgentResult<void>> {
@@ -567,24 +703,68 @@ class CodexProviderSession implements AgentProviderSession {
 
   async terminate(state: 'interrupted' | 'cancelled'): Promise<AgentResult<AgentSessionTermination>> {
     if (this.stopped) return { ok: false, error: failure('session_closed', 'This Codex session has already stopped.') };
-    try {
-      this.terminatingState = state;
-      if (this.activeTurnId) await this.host.client.request('turn/interrupt', { threadId: this.reference.conversationId, turnId: this.activeTurnId });
-      this.activeTurnId = undefined;
-      this.stopped = true;
-      for (const interaction of this.pendingInteractions.values()) {
-        this.host.client.reject(interaction.id, -32800, 'The Codex interaction was cancelled.');
-      }
-      this.pendingInteractions.clear();
-      const termination = { state, resumable: true } as AgentSessionTermination;
-      this.events.push({ type: 'state_changed', ...termination });
-      this.events.close();
-      await this.host.remove(this);
-      return { ok: true, value: termination };
-    } catch (error) {
-      this.terminatingState = undefined;
-      return { ok: false, error: providerFailure(error, 'provider_error') };
+    const pendingSend = this.sendInFlight;
+    if (pendingSend) {
+      const sent = await pendingSend;
+      if (!sent.ok && !this.activeTurnId) return { ok: false, error: sent.error };
     }
+
+    const turnId = this.activeTurnId;
+    if (!turnId) {
+      if (!this.verifiedIdle) {
+        return { ok: false, error: failure('provider_error', 'Codex has no verified active or idle turn state. The session remains available.') };
+      }
+      if (state === 'cancelled') return this.finishTermination('cancelled');
+      const terminal = this.lastTurnId ? this.terminalTurns.get(this.lastTurnId) : undefined;
+      return this.finishTermination(terminal === 'interrupted' ? 'interrupted' : 'completed');
+    }
+
+    this.terminatingState = state;
+    let requestError: unknown;
+    try {
+      await this.host.client.request('turn/interrupt', { threadId: this.reference.conversationId, turnId });
+    } catch (error) {
+      requestError = error;
+    }
+
+    let terminal: CodexTurnTerminalState | undefined;
+    if (requestError) {
+      if (requestError instanceof CodexRpcError && /no active turn to interrupt/i.test(requestError.message)) {
+        terminal = await this.waitForTerminalTurn(turnId, TERMINAL_CONFIRM_TIMEOUT_MS);
+      }
+      if (terminal !== 'completed' && terminal !== 'interrupted') {
+        this.terminatingState = undefined;
+        return { ok: false, error: providerFailure(requestError, 'provider_error') };
+      }
+    } else {
+      terminal = await this.waitForTerminalTurn(turnId, TERMINAL_CONFIRM_TIMEOUT_MS);
+    }
+
+    if (terminal === 'completed') return this.finishTermination('completed');
+    if (terminal === 'interrupted') return this.finishTermination(state);
+    this.terminatingState = undefined;
+    return {
+      ok: false,
+      error: failure('provider_error', terminal === 'failed'
+        ? 'Codex turn failed before its interruption was confirmed.'
+        : 'Codex accepted the interrupt request but did not confirm a terminal turn state.'),
+    };
+  }
+
+  private async finishTermination(state: AgentSessionTermination['state']): Promise<AgentResult<AgentSessionTermination>> {
+    this.activeTurnId = undefined;
+    this.verifiedIdle = true;
+    this.terminatingState = undefined;
+    this.stopped = true;
+    for (const interaction of this.pendingInteractions.values()) {
+      this.host.client.reject(interaction.id, -32800, 'The Codex interaction was cancelled.');
+    }
+    this.pendingInteractions.clear();
+    const termination = { state, resumable: true } as AgentSessionTermination;
+    this.events.push({ type: 'state_changed', ...termination });
+    this.events.close();
+    await this.host.remove(this);
+    return { ok: true, value: termination };
   }
 
   onNotification(message: RpcMessage): void {
@@ -597,17 +777,20 @@ class CodexProviderSession implements AgentProviderSession {
       return;
     }
     if (message.method === 'turn/started') {
-      this.activeTurnId = text(object(params.turn)?.id) ?? this.activeTurnId;
+      const turnId = text(object(params.turn)?.id);
+      if (turnId) this.setActiveTurn(turnId);
       return;
     }
     if (message.method === 'turn/completed') {
       const turn = object(params.turn);
-      const turnId = text(turn?.id) ?? this.activeTurnId ?? 'codex-turn';
+      const turnId = text(turn?.id) ?? this.activeTurnId;
+      if (!turnId) return;
       const status = text(turn?.status);
-      if (this.activeTurnId === turnId) this.activeTurnId = undefined;
-      if (status === 'completed') {
+      const terminal: CodexTurnTerminalState = status === 'completed' ? 'completed' : status === 'interrupted' ? 'interrupted' : 'failed';
+      this.recordTerminalTurn(turnId, terminal);
+      if (terminal === 'completed') {
         this.events.push({ type: 'turn_completed', messageId: turnId });
-      } else if (status === 'interrupted') {
+      } else if (terminal === 'interrupted') {
         if (!this.terminatingState) this.events.push({ type: 'state_changed', state: 'interrupted', resumable: true });
       } else {
         const providerError = object(turn?.error);
@@ -774,7 +957,8 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         role: input.role,
         kind: 'primary',
       };
-      const session = new CodexProviderSession(reference, host, workspace);
+      const initialState = thread ? codexSessionInitialState(thread) : undefined;
+      const session = new CodexProviderSession(reference, host, workspace, initialState);
       host.add(session);
       const sent = await session.send(input.task);
       if (!sent.ok) {
@@ -816,12 +1000,17 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
       const conversationId = text(thread?.id);
       const providerSessionId = text(thread?.sessionId);
       const returnedCwd = text(thread?.cwd) ?? text(response?.cwd);
-      if (conversationId !== reference.conversationId || providerSessionId !== reference.providerSessionId
+      if (!thread || conversationId !== reference.conversationId || providerSessionId !== reference.providerSessionId
         || !returnedCwd || !sameWorkspacePath(returnedCwd, workspace.workingDirectory)) {
         if (createdHost && host) await this.removeHostIfEmpty(host);
         return { ok: false, error: failure('resume_failed', 'The saved Codex thread does not match the exact allocated worktree. Reopen the recorded session worktree and retry.') };
       }
-      const session = new CodexProviderSession(reference, host, workspace);
+      const initialState = codexSessionInitialState(thread);
+      if (!initialState) {
+        if (createdHost && host) await this.removeHostIfEmpty(host);
+        return { ok: false, error: failure('resume_failed', 'Codex did not provide a verified idle or active turn state for the saved thread. No session state was changed.') };
+      }
+      const session = new CodexProviderSession(reference, host, workspace, initialState);
       host.add(session);
       return { ok: true, value: session };
     } catch (error) {
@@ -900,9 +1089,8 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
     const protocol = await inspectProtocol(this.executable, this.commandPrefix, this.timeoutMs);
     const client = await this.createClient(process.cwd(), protocol.capabilities.questions);
     try {
-      const account = object(await client.request('account/read', {}));
-      const status = object(account?.account);
-      if (account?.requiresOpenaiAuth === true || !status) {
+      const account = await client.request('account/read', {});
+      if (!hasSupportedAccountAuth(account)) {
         return {
           version: protocol.version,
           capabilities: protocol.capabilities,
@@ -918,8 +1106,8 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   private async createAuthenticatedClient(cwd: string, questions: boolean): Promise<CodexAppServerClient> {
     const client = await this.createClient(cwd, questions);
     try {
-      const account = object(await client.request('account/read', {}));
-      if (account?.requiresOpenaiAuth === true || !object(account?.account)) {
+      const account = await client.request('account/read', {});
+      if (!hasSupportedAccountAuth(account)) {
         await client.close();
         throw new CodexRpcError('Sign in with Codex CLI using your existing authorized account, then retry.', 'auth_required');
       }
