@@ -14,7 +14,7 @@ export function buildSmokeMcpStatusParams(threadId, serverName) {
 }
 
 export function parseCodexCliVersion(output) {
-  const match = String(output).match(/(?:^|\\s)codex(?:-cli)?\\s+v?(\\d+)\\.(\\d+)\\.(\\d+)(?:\\s|$)/i);
+  const match = String(output).match(/(?:^|\s)codex(?:-cli)?\s+v?(\d+)\.(\d+)\.(\d+)(?:\s|$)/i);
   if (!match) return null;
   return {
     major:Number(match[1]),
@@ -27,7 +27,8 @@ export function parseCodexCliVersion(output) {
 export function supportsCodexMcpStatusSmoke(output) {
   const version = parseCodexCliVersion(output);
   if (!version) return false;
-  if (version.major !== 0) return version.major > 0;
-  if (version.minor !== 180) return version.minor > 180;
+  if (version.major > 0) return true;
+  if (version.minor > 180) return true;
+  if (version.minor < 180) return false;
   return version.patch >= 0;
 }
