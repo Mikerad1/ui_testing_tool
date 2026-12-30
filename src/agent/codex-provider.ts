@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -1139,27 +1139,46 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   private async mcpConfigArguments(projectId: string, input: McpServerConfig[], worktree: string): Promise<string[]> {
     const parsed = McpServersSchema.safeParse(input);
     if (!parsed.success) throw new Error('The project MCP configuration is invalid.');
-    const projectConfig = await safePath(worktree, path.join('.codex', 'config.toml'), true);
-    let projectConfigInfo: Awaited<ReturnType<typeof stat>> | undefined;
-    try { projectConfigInfo = await stat(projectConfig); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') projectConfigInfo = undefined;
-      else throw new CodexRpcError('The worktree Codex project configuration could not be checked safely; no MCP process was started.', 'project_config_unavailable');
-    }
-    if (projectConfigInfo) {
-      if (!projectConfigInfo.isFile() || projectConfigInfo.size > 512 * 1024) {
-        throw new CodexRpcError('The worktree Codex project configuration is too large or is not a regular file; no MCP process was started.', 'project_config_unavailable');
+    const canonicalWorktree = await safePath(worktree, '.', false);
+    const configuredCodexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+    let codexHome = path.resolve(configuredCodexHome);
+    try { codexHome = await realpath(codexHome); } catch { /* Codex creates its home during app-server startup. */ }
+    const pathKey = (value: string) => {
+      const resolved = path.resolve(value);
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    const ancestorRoots: string[] = [];
+    for (let directory = canonicalWorktree; ; directory = path.dirname(directory)) {
+      ancestorRoots.push(directory);
+      const projectConfigDirectory = path.join(directory, '.codex');
+      let canonicalConfigDirectory = path.resolve(projectConfigDirectory);
+      try { canonicalConfigDirectory = await realpath(projectConfigDirectory); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw new CodexRpcError('Codex project configuration layers could not be checked safely; no MCP process was started.', 'project_config_unavailable');
+        }
       }
-      let projectConfigText: string;
-      try { projectConfigText = await readFile(projectConfig, 'utf8'); }
-      catch { throw new CodexRpcError('The worktree Codex project configuration could not be checked safely; no MCP process was started.', 'project_config_unavailable'); }
-      const mcpServerDeclaration = /^\s*(?:\[\[?\s*(?:"mcp_servers"|'mcp_servers'|mcp_servers)(?:["']?\s*(?:\.|\]|\s))|(?:"mcp_servers"|'mcp_servers'|mcp_servers)\s*(?:\.|=))/mi;
-      if (mcpServerDeclaration.test(projectConfigText)) {
-        throw new CodexRpcError('This worktree contains Codex project MCP configuration. Lekola will not launch repository-authored MCP servers; remove that configuration or review and add the servers through Runtime Config first.', 'project_mcp_config_unapproved');
+      if (pathKey(canonicalConfigDirectory) !== pathKey(codexHome)) {
+        try {
+          await stat(path.join(projectConfigDirectory, 'config.toml'));
+          throw new CodexRpcError(
+            'A Codex project config layer exists in the worktree or an ancestor. Lekola will not start a new session from project-level Codex config; remove those .codex/config.toml files or configure approved MCP servers in Runtime Config.',
+            'project_config_unapproved',
+          );
+        } catch (error) {
+          if (error instanceof CodexRpcError) throw error;
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw new CodexRpcError('Codex project configuration layers could not be checked safely; no MCP process was started.', 'project_config_unavailable');
+          }
+        }
       }
+      const parent = path.dirname(directory);
+      if (parent === directory) break;
     }
     const overrides: string[] = [];
     const set = (key: string, value: string) => { overrides.push('--config', `${key}=${value}`); };
+    const projectTrust = ancestorRoots.map(root => `${JSON.stringify(root)}={trust_level="untrusted"}`).join(',');
+    set('projects', `{${projectTrust}}`);
     for (const server of parsed.data) {
       const key = `mcp_servers.${projectMcpProviderKey(projectId, server.name)}`;
       set(`${key}.enabled`, String(server.enabled));
