@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, OnInit, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
 type AgentRole = 'dev' | 'test_qa' | 'security_qa';
@@ -9,6 +9,7 @@ type ProviderQuestion = { id: string; header?: string; question: string; options
 type StudioSessionEvent =
   | { type: 'user_message'; messageId: string; text: string }
   | { type: 'message_delta'; messageId: string; text: string }
+  | { type: 'assistant_message'; messageId: string; text: string; truncated: boolean }
   | { type: 'approval_requested'; requestId: string; action: string; rationale?: string }
   | { type: 'question_requested'; requestId: string; question: string; questions?: ProviderQuestion[] }
   | { type: 'turn_completed'; messageId: string }
@@ -246,12 +247,13 @@ type ApiResponse<T> = T & { error?: string; message?: string };
             }
             <section class="conversation" aria-label="Provider conversation in this session">
               <header><div><span class="eyebrow">Session record</span><h4>Provider conversation</h4></div><span class="conversation-note">This conversation stays with this run.</span></header>
-              <div class="event-list" aria-live="polite">
+              <div class="event-list" role="log" aria-label="Session activity" aria-live="polite" aria-relevant="additions text">
                 @if (!selected()!.events.length) { <p class="empty-state">No provider events yet. The session record is saved under this project.</p> }
                 @for (event of selected()!.events; track $index) {
-                  <article class="event-row" [class.agent-event]="event.type === 'message_delta'" [class.request-event]="event.type === 'approval_requested' || event.type === 'question_requested'">
+                  <article class="event-row" [attr.data-event-type]="event.type" [class.agent-event]="event.type === 'assistant_message' || event.type === 'message_delta'" [class.request-event]="event.type === 'approval_requested' || event.type === 'question_requested'">
                     @if (event.type === 'user_message') { <span class="event-kind user-kind">You</span><p>{{event.text}}</p> }
-                    @if (event.type === 'message_delta') { <span class="event-kind">Agent</span><p>{{event.text}}</p> }
+                    @if (event.type === 'assistant_message' || event.type === 'message_delta') { <span class="event-kind">Agent</span><p>{{event.text}}</p> }
+                    @if (event.type === 'assistant_message' && event.truncated) { <p class="message-truncated" role="note">More of this message was not saved.</p> }
                     @if (event.type === 'turn_completed') { <span class="event-kind">Turn finished</span> }
                     @if (event.type === 'state_changed') { <span class="event-kind">Session {{event.state}}</span> }
                     @if (event.type === 'error') { <div class="event-error"><strong>Provider error</strong><p>{{event.error.message}}</p></div> }
@@ -275,15 +277,12 @@ type ApiResponse<T> = T & { error?: string; message?: string };
                   </article>
                 }
               </div>
-              @if (canSend()) {
-                <form class="send-form" (submit)="sendMessage($event)">
-                  <label class="sr-only" for="session-message">Continue this provider conversation</label>
-                  <textarea id="session-message" rows="2" maxlength="20000" [value]="messageDraft()" (input)="messageDraft.set($any($event.target).value)" placeholder="Continue this session"></textarea>
-                  <button uiButton class="start-action" type="submit" [disabled]="saving() || !messageDraft().trim()">Send</button>
-                </form>
-              } @else {
-                <p class="conversation-note">Resume the run to continue its provider conversation. This workbench does not create a separate side chat.</p>
-              }
+              <form class="send-form" (submit)="sendMessage($event)">
+                <label class="sr-only" for="session-message">Continue this provider conversation</label>
+                <textarea id="session-message" rows="2" maxlength="20000" [value]="messageDraft()" (input)="messageDraft.set($any($event.target).value)" [disabled]="saving() || !canSend()" [placeholder]="canSend() ? 'Continue this session' : 'Resume this session to continue'"></textarea>
+                <button uiButton class="start-action" type="submit" [disabled]="saving() || !canSend() || !messageDraft().trim()">Send</button>
+              </form>
+              @if (!canSend()) { <p class="conversation-note">Resume the run to continue its provider conversation. This workbench does not create a separate side chat.</p> }
             </section>
             <section class="capability-strip" aria-label="Provider capabilities">
               <h4>Provider support</h4>
@@ -302,7 +301,7 @@ type ApiResponse<T> = T & { error?: string; message?: string };
     </section>
   `,
 })
-export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
+export class SessionWorkbenchComponent implements OnChanges, OnDestroy, OnInit {
   @Input() projectId = '';
   readonly loading = signal(false);
   readonly saving = signal(false);
@@ -337,6 +336,12 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   private pollTimer?: ReturnType<typeof setInterval>;
   private searchTimer?: ReturnType<typeof setTimeout>;
 
+  ngOnInit(): void {
+    document.documentElement.classList.add('session-workbench-active');
+    document.body.classList.add('session-workbench-active');
+    document.documentElement.style.backgroundColor = '#f2f0e8';
+    document.body.style.backgroundColor = '#f2f0e8';
+  }
   ngOnChanges(): void {
     const generation = ++this.projectGeneration;
     this.groups.set([]); this.sessions.set([]); this.providers.set([]);
