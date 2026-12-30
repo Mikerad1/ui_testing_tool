@@ -277,7 +277,7 @@ function normalizeSessionOrder(sessions: StudioSession[]): void {
 }
 function terminationStatus(termination: AgentSessionTermination): StudioSession['status'] {
   if (termination.state === 'cancelled') return 'cancelled';
-  if (termination.state === 'completed') return 'completed';
+  if (termination.state === 'completed') return termination.resumable ? 'paused' : 'completed';
   return termination.resumable ? 'paused' : 'failed';
 }
 
