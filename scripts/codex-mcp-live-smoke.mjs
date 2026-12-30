@@ -62,7 +62,6 @@ if (process.platform === 'win32') {
     const logs = path.join(root, 'logs');
     const fixture = path.join(root, 'mcp-fixture.mjs');
     await Promise.all([mkdir(home), mkdir(worktree), mkdir(logs)]);
-    await assertNoProjectConfigLayers(worktree, home);
     await writeFile(fixture, [
       "import { createInterface } from 'node:readline';",
       "const lines = createInterface({ input: process.stdin });",
@@ -122,6 +121,7 @@ if (process.platform === 'win32') {
     };
     let cliVersion;
     try {
+      await assertNoProjectConfigLayers(worktree, home);
       const versionResult = await execFileAsync('codex', ['--version'], {
         cwd:worktree,
         env,
