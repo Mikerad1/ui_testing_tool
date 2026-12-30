@@ -1,7 +1,7 @@
 @import "@fontsource-variable/ibm-plex-sans";
 @import "@ui-sdk/core/web.css";
 @import "@fontsource-variable/inter/wght.css";
-html,body{margin:0;min-height:100%;background:#f2f0e8;font-family:"IBM Plex Sans",sans-serif}body{min-width:320px}body::-webkit-scrollbar{width:10px}body::-webkit-scrollbar-thumb{background:#9eafaa;border:3px solid #f2f0e8;border-radius:8px}body::-webkit-scrollbar-track{background:#f2f0e8}
+html,body{margin:0;min-height:100%;background:#101b28;font-family:"IBM Plex Sans",sans-serif}body{min-width:320px}body::-webkit-scrollbar{width:10px}body::-webkit-scrollbar-thumb{background:#425660;border:3px solid #101b28;border-radius:8px}body::-webkit-scrollbar-track{background:#101b28}
 
 /* OpenPencil: UMB Orienteering Design System, foundations. */
 :root {
@@ -27,4 +27,16 @@ html,body{margin:0;min-height:100%;background:#f2f0e8;font-family:"IBM Plex Sans
   --studio-danger-pale: #fbeae7;
   --studio-radius: 8px;
   --studio-space: 8px;
+}
+
+/* The Sessions canvas gets its approved warm frame without changing other Studio destinations. */
+html.session-workbench-active,body.session-workbench-active {
+  background:#f2f0e8;
+}
+body.session-workbench-active::-webkit-scrollbar-thumb {
+  background:#9eafaa;
+  border-color:#f2f0e8;
+}
+body.session-workbench-active::-webkit-scrollbar-track {
+  background:#f2f0e8;
 }
