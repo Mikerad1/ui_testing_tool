@@ -43,6 +43,19 @@ if os.environ.get('UMB_CODEX_FIXTURE_MALFORMED') == '1':
 turn_sequence = 0
 active_turn = None
 threads = {}
+def mark_turn(thread_id, turn_id, status):
+    thread = threads.get(thread_id)
+    if not thread:
+        return
+    turns = thread.setdefault('turns', [])
+    thread.setdefault('status', {})['type'] = 'active' if status == 'inProgress' else 'idle'
+    for turn in turns:
+        if turn.get('id') == turn_id:
+            turn['status'] = status
+            return
+    turns.append({'id': turn_id, 'status': status, 'items': [], 'error': None})
+
+
 for line in sys.stdin:
     try:
         message = json.loads(line)
@@ -69,12 +82,12 @@ for line in sys.stdin:
         requires_openai_auth = auth_mode not in ('bedrock', 'custom-no-auth', 'unknown', 'malformed')
         send({'id': message['id'], 'result': {'account': account, 'requiresOpenaiAuth': requires_openai_auth}})
     elif method == 'thread/start':
-        thread = {'id': 'thr-primary', 'sessionId': 'session-root', 'cwd': params['cwd']}
+        thread = {'id': 'thr-primary', 'sessionId': 'session-root', 'cwd': params['cwd'], 'status': {'type': 'idle'}, 'turns': []}
         threads[thread['id']] = thread
         send({'id': message['id'], 'result': {'thread': thread, 'cwd': thread['cwd']}})
     elif method == 'thread/fork':
         parent = threads[params['threadId']]
-        thread = {'id': 'thr-context', 'sessionId': parent['sessionId'], 'cwd': params['cwd']}
+        thread = {'id': 'thr-context', 'sessionId': parent['sessionId'], 'cwd': params['cwd'], 'status': {'type': 'idle'}, 'turns': []}
         threads[thread['id']] = thread
         send({'id': message['id'], 'result': {'thread': thread, 'cwd': thread['cwd']}})
     elif method == 'thread/resume':
@@ -82,7 +95,8 @@ for line in sys.stdin:
         existing = threads.get(thread_id, {})
         root = os.environ.get('UMB_CODEX_FIXTURE_ROOT_ID', existing.get('sessionId', 'session-root'))
         cwd = os.environ.get('UMB_CODEX_FIXTURE_RESUME_CWD', params.get('cwd', existing.get('cwd', os.getcwd())))
-        thread = {'id': thread_id, 'sessionId': root, 'cwd': cwd}
+        status = os.environ.get('UMB_CODEX_FIXTURE_RESUME_STATUS', existing.get('status', {}).get('type', 'idle'))
+        thread = {'id': thread_id, 'sessionId': root, 'cwd': cwd, 'status': {'type': status}, 'turns': list(existing.get('turns', []))}
         threads[thread_id] = thread
         send({'id': message['id'], 'result': {'thread': thread, 'cwd': cwd}})
     elif method == 'turn/start':
@@ -90,6 +104,7 @@ for line in sys.stdin:
         active_turn = 'turn-' + str(turn_sequence)
         thread_id = params['threadId']
         prompt = params['input'][0]['text']
+        mark_turn(thread_id, active_turn, 'inProgress')
         if os.environ.get('UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE') == '1':
             send({'id': message['id'], 'error': {'code': 'model_not_found', 'message': 'status 400 model_not_found subreason model_not_in_accessible_catalog: this model is not supported when using Codex with a ChatGPT account'}})
             continue
@@ -97,6 +112,7 @@ for line in sys.stdin:
             send({'id': message['id'], 'error': {'code': 'network_unavailable', 'message': 'Network connection is offline.'}})
             continue
         if os.environ.get('UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE') == '1':
+            mark_turn(thread_id, active_turn, 'completed')
             send({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': active_turn}}})
             send({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': active_turn, 'status': 'completed', 'error': None}}})
             send({'id': message['id'], 'result': {'turn': {'id': active_turn, 'status': 'inProgress', 'items': [], 'error': None}}})
@@ -116,6 +132,7 @@ for line in sys.stdin:
         elif not prompt.startswith('hold:'):
             send({'method': 'item/agentMessage/delta', 'params': {'threadId': thread_id, 'turnId': active_turn, 'itemId': 'item-message', 'delta': 'READY'}})
             send({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': active_turn, 'status': 'completed', 'error': None}}})
+            mark_turn(thread_id, active_turn, 'completed')
             active_turn = None
     elif method == 'turn/steer':
         send({'id': message['id'], 'result': {'turnId': params['expectedTurnId']}})
@@ -128,13 +145,16 @@ for line in sys.stdin:
             send({'id': message['id'], 'error': {'code': -32600, 'message': 'no active turn to interrupt'}})
             time.sleep(0.02)
             send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'completed', 'error': None}}})
+            mark_turn(params['threadId'], params['turnId'], 'completed')
         elif order == 'permission-error':
             send({'id': message['id'], 'error': {'code': 'permission_denied', 'message': 'interrupt permission denied'}})
         elif order == 'notification-first':
+            mark_turn(params['threadId'], params['turnId'], 'interrupted')
             send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'interrupted', 'error': None}}})
             send({'id': message['id'], 'result': {}})
         else:
             send({'id': message['id'], 'result': {}})
+            mark_turn(params['threadId'], params['turnId'], 'interrupted')
             send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'interrupted', 'error': None}}})
         active_turn = None
     elif str(message.get('id', '')).startswith(('approval-', 'permission-', 'question-')):
