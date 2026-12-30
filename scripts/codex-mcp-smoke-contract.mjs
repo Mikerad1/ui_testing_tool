@@ -1,7 +1,8 @@
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
 
 export function negotiateSmokeMcpProtocolVersion(requested) {
-  return typeof requested === 'string' && SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : null;
+  if (typeof requested !== 'string') return null;
+  return SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
 }
 
 export function buildSmokeMcpConfigOverrides({ serverName, command, args, cwd }) {
