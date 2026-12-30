@@ -95,3 +95,12 @@ jobs:
         run: npm test
         env:
           UMB_REQUIRE_STUDIO_BROWSER: '1'
+          UMB_STUDIO_SCREENSHOT_DIR: ${{ runner.temp }}/studio-sessions-screenshots
+
+      - name: Upload Sessions wide and narrow screenshots
+        if: always() && runner.os == 'Linux' && matrix.node == 24
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-sessions-layout
+          path: ${{ runner.temp }}/studio-sessions-screenshots/
+          if-no-files-found: ignore
