@@ -67,6 +67,39 @@ type PendingInteraction =
 
 type CodexTurnTerminalState = 'completed' | 'interrupted' | 'failed';
 
+type CodexProviderSessionInitialState = {
+  verifiedIdle: boolean;
+  activeTurnId?: string;
+  lastTurnId?: string;
+  lastTerminalState?: CodexTurnTerminalState;
+};
+
+function codexSessionInitialState(thread: JsonObject): CodexProviderSessionInitialState | undefined {
+  const statusType = text(object(thread.status)?.type);
+  if (!Array.isArray(thread.turns)) return undefined;
+  const turns = thread.turns.map(object);
+  if (turns.some(turn => !turn)) return undefined;
+  const validTurns = turns as JsonObject[];
+  const activeTurns = validTurns.filter(turn => text(turn.status) === 'inProgress');
+  if (statusType === 'active') {
+    if (activeTurns.length !== 1) return undefined;
+    const activeTurnId = text(activeTurns[0]?.id);
+    return activeTurnId ? { verifiedIdle: false, activeTurnId, lastTurnId: activeTurnId } : undefined;
+  }
+  if (statusType !== 'idle' || activeTurns.length > 0) return undefined;
+  const lastTurn = validTurns[validTurns.length - 1];
+  const lastTurnId = text(lastTurn?.id);
+  const lastStatus = text(lastTurn?.status);
+  const lastTerminalState = lastStatus === 'completed' || lastStatus === 'interrupted' || lastStatus === 'failed'
+    ? lastStatus
+    : undefined;
+  return {
+    verifiedIdle: true,
+    ...(lastTurnId ? { lastTurnId } : {}),
+    ...(lastTurnId && lastTerminalState ? { lastTerminalState } : {}),
+  };
+}
+
 function failure(
   code: import('./harness.js').AgentFailure['code'],
   message: string,
@@ -523,6 +556,7 @@ class CodexProviderSession implements AgentProviderSession {
   private readonly terminalWaiters = new Map<string, Set<(state: CodexTurnTerminalState | undefined) => void>>();
   private activeTurnId: string | undefined;
   private lastTurnId: string | undefined;
+  private verifiedIdle: boolean;
   private sendInFlight: Promise<AgentResult<void>> | undefined;
   private terminatingState: 'interrupted' | 'cancelled' | undefined;
   private stopped = false;
@@ -531,7 +565,15 @@ class CodexProviderSession implements AgentProviderSession {
     readonly reference: AgentSessionReference,
     private readonly host: CodexAppServerHost,
     private readonly workspace: AgentWorkspaceBinding,
-  ) {}
+    initialState: CodexProviderSessionInitialState = { verifiedIdle: false },
+  ) {
+    this.verifiedIdle = initialState.verifiedIdle;
+    this.activeTurnId = initialState.activeTurnId;
+    this.lastTurnId = initialState.lastTurnId ?? initialState.activeTurnId;
+    if (initialState.lastTurnId && initialState.lastTerminalState) {
+      this.terminalTurns.set(initialState.lastTurnId, initialState.lastTerminalState);
+    }
+  }
 
   get workspaceBinding(): AgentWorkspaceBinding { return this.workspace; }
 
@@ -575,12 +617,15 @@ class CodexProviderSession implements AgentProviderSession {
     if (this.stopped || this.terminalTurns.has(turnId)) return;
     this.lastTurnId = turnId;
     this.activeTurnId = turnId;
+    this.verifiedIdle = false;
   }
 
   private recordTerminalTurn(turnId: string, state: CodexTurnTerminalState): void {
+    if (this.terminalTurns.has(turnId)) return;
     this.terminalTurns.set(turnId, state);
     this.lastTurnId = turnId;
     if (this.activeTurnId === turnId) this.activeTurnId = undefined;
+    if (!this.activeTurnId) this.verifiedIdle = true;
     if (this.terminalTurns.size > 32) {
       const oldest = this.terminalTurns.keys().next().value as string | undefined;
       if (oldest && oldest !== turnId) this.terminalTurns.delete(oldest);
@@ -666,10 +711,12 @@ class CodexProviderSession implements AgentProviderSession {
 
     const turnId = this.activeTurnId;
     if (!turnId) {
+      if (!this.verifiedIdle) {
+        return { ok: false, error: failure('provider_error', 'Codex has no verified active or idle turn state. The session remains available.') };
+      }
+      if (state === 'cancelled') return this.finishTermination('cancelled');
       const terminal = this.lastTurnId ? this.terminalTurns.get(this.lastTurnId) : undefined;
-      if (terminal === 'completed') return this.finishTermination('completed');
-      if (terminal === 'interrupted') return this.finishTermination('interrupted');
-      return { ok: false, error: failure('provider_error', 'Codex has no verified active turn to interrupt. The session remains available.') };
+      return this.finishTermination(terminal === 'interrupted' ? 'interrupted' : 'completed');
     }
 
     this.terminatingState = state;
@@ -706,6 +753,7 @@ class CodexProviderSession implements AgentProviderSession {
 
   private async finishTermination(state: AgentSessionTermination['state']): Promise<AgentResult<AgentSessionTermination>> {
     this.activeTurnId = undefined;
+    this.verifiedIdle = true;
     this.terminatingState = undefined;
     this.stopped = true;
     for (const interaction of this.pendingInteractions.values()) {
@@ -909,7 +957,8 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         role: input.role,
         kind: 'primary',
       };
-      const session = new CodexProviderSession(reference, host, workspace);
+      const initialState = thread ? codexSessionInitialState(thread) : undefined;
+      const session = new CodexProviderSession(reference, host, workspace, initialState);
       host.add(session);
       const sent = await session.send(input.task);
       if (!sent.ok) {
@@ -951,12 +1000,17 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
       const conversationId = text(thread?.id);
       const providerSessionId = text(thread?.sessionId);
       const returnedCwd = text(thread?.cwd) ?? text(response?.cwd);
-      if (conversationId !== reference.conversationId || providerSessionId !== reference.providerSessionId
+      if (!thread || conversationId !== reference.conversationId || providerSessionId !== reference.providerSessionId
         || !returnedCwd || !sameWorkspacePath(returnedCwd, workspace.workingDirectory)) {
         if (createdHost && host) await this.removeHostIfEmpty(host);
         return { ok: false, error: failure('resume_failed', 'The saved Codex thread does not match the exact allocated worktree. Reopen the recorded session worktree and retry.') };
       }
-      const session = new CodexProviderSession(reference, host, workspace);
+      const initialState = codexSessionInitialState(thread);
+      if (!initialState) {
+        if (createdHost && host) await this.removeHostIfEmpty(host);
+        return { ok: false, error: failure('resume_failed', 'Codex did not provide a verified idle or active turn state for the saved thread. No session state was changed.') };
+      }
+      const session = new CodexProviderSession(reference, host, workspace, initialState);
       host.add(session);
       return { ok: true, value: session };
     } catch (error) {
