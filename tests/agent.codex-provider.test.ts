@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AgentHarness, type AgentSessionEvent } from '../src/agent/harness.js';
 import { CodexAgentProviderAdapter } from '../src/agent/codex-provider.js';
+import { buildSmokeMcpConfigOverrides, buildSmokeMcpStatusParams, negotiateSmokeMcpProtocolVersion, parseCodexCliVersion, supportsCodexMcpStatusSmoke, SUPPORTED_MCP_PROTOCOL_VERSIONS } from '../scripts/codex-mcp-smoke-contract.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -170,6 +171,31 @@ test('Codex starts and resumes a ChatGPT account when requiresOpenaiAuth is true
     await testFixture.restore();
     await rm(workspace, { recursive: true, force: true });
   }
+});
+
+test('inert Codex MCP smoke mirrors provider namespace, native status, protocol, and CLI version', () => {
+  const serverName = 'mcp_0123456789ab_inert_fixture';
+  const command = '/usr/bin/node';
+  const args = ['/tmp/mcp-fixture.mjs'];
+  const cwd = '/tmp/lekola-smoke-worktree';
+  assert.deepEqual(buildSmokeMcpConfigOverrides({ serverName, command, args, cwd }), [
+    '--config', 'mcp_servers.' + serverName + '.enabled=true',
+    '--config', 'mcp_servers.' + serverName + '.environment_id="local"',
+    '--config', 'mcp_servers.' + serverName + '.command=' + JSON.stringify(command),
+    '--config', 'mcp_servers.' + serverName + '.args=' + JSON.stringify(args),
+    '--config', 'mcp_servers.' + serverName + '.cwd=' + JSON.stringify(cwd),
+  ]);
+  const statusParams = buildSmokeMcpStatusParams('thread-smoke', serverName);
+  assert.deepEqual(statusParams, { threadId:'thread-smoke', serverName, detail:'toolsAndAuthOnly' });
+  assert.equal(statusParams.serverName, serverName, 'native status receives the bare MCP server name');
+  assert.equal(negotiateSmokeMcpProtocolVersion('2025-11-25'), '2025-11-25');
+  assert.equal(negotiateSmokeMcpProtocolVersion('unknown-protocol'), null);
+  assert.deepEqual(SUPPORTED_MCP_PROTOCOL_VERSIONS, ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
+  assert.deepEqual(parseCodexCliVersion('codex-cli 0.180.0'), { major:0, minor:180, patch:0, text:'0.180.0' });
+  assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.179.9'), false);
+  assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.180.0'), true);
+  assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.180.1'), true);
+  assert.equal(supportsCodexMcpStatusSmoke('unknown codex build'), false);
 });
 
 test('project MCP settings reach only the new Codex app-server process and status uses the active thread', async () => {
