@@ -7,10 +7,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 if (process.platform === 'win32') {
-  process.stderr.write('This bounded smoke uses a POSIX process group to clean up the local MCP fixture. Run it on Linux or macOS.\\n');
+  process.stderr.write('This bounded smoke uses a POSIX process group to clean up the local MCP fixture. Run it on Linux or macOS.\n');
   process.exitCode = 2;
 } else if (process.argv[2] !== '--isolated-codex-home') {
-  process.stderr.write('Run with --isolated-codex-home. This smoke creates a fresh temporary Codex home and does not use or inspect your normal sign-in.\\n');
+  process.stderr.write('Run with --isolated-codex-home. This smoke creates a fresh temporary Codex home and does not use or inspect your normal sign-in.\n');
   process.exitCode = 2;
 } else {
   const systemConfigPaths = process.platform === 'win32'
@@ -23,7 +23,7 @@ if (process.platform === 'win32') {
     try { await access(file); systemConfigFound = true; } catch {}
   }
   if (systemConfigFound) {
-    process.stderr.write('A system Codex config exists, so this run cannot guarantee that only the local fixture MCP is available. No provider was started.\\n');
+    process.stderr.write('A system Codex config exists, so this run cannot guarantee that only the local fixture MCP is available. No provider was started.\n');
     process.exitCode = 2;
   } else {
     const root = await mkdtemp(path.join(os.tmpdir(), 'lekola-codex-mcp-smoke-'));
@@ -49,7 +49,7 @@ if (process.platform === 'win32') {
       "    process.stdout.write(JSON.stringify({ jsonrpc:'2.0', id:message.id, error:{ code:-32601, message:'Method not found' } }) + '\\n');",
       "  }",
       "}",
-    ].join('\\n'));
+    ].join('\n'));
     const projectId = 'lekola-inert-native-mcp-smoke';
     const name = 'inert_fixture';
     const projectHash = createHash('sha256').update(projectId).digest('hex').slice(0, 12);
@@ -115,9 +115,9 @@ if (process.platform === 'win32') {
         const id = ++nextId;
         const timer = setTimeout(() => { pending.delete(String(id)); reject(new Error('Timed out waiting for Codex app-server.')); }, timeout);
         pending.set(String(id), { resolve, reject, timer });
-        child.stdin.write(JSON.stringify({ jsonrpc:'2.0', id, method, params }) + '\\n');
+        child.stdin.write(JSON.stringify({ jsonrpc:'2.0', id, method, params }) + '\n');
       });
-      const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc:'2.0', method, params }) + '\\n');
+      const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc:'2.0', method, params }) + '\n');
       await request('initialize', {
         clientInfo: { name:'lekola-inert-mcp-smoke', title:'Lekola inert MCP smoke', version:'1.0.0' },
         capabilities: {},
@@ -150,9 +150,9 @@ if (process.platform === 'win32') {
         authentication:'not checked',
         inference:'not requested',
         codexHome:'temporary and isolated',
-      }) + '\\n');
+      }) + '\n');
     } catch (error) {
-      process.stderr.write((error instanceof Error ? error.message : 'The inert Codex MCP smoke failed.') + '\\n');
+      process.stderr.write((error instanceof Error ? error.message : 'The inert Codex MCP smoke failed.') + '\n');
       process.exitCode = 1;
     } finally {
       for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('Smoke finished.')); }
