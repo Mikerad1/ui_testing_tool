@@ -36,16 +36,44 @@ const freePort = async () => {
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
+class UiFixtureEventQueue implements AsyncIterable<AgentSessionEvent> {
+  private readonly pending: AgentSessionEvent[] = [];
+  private readonly readers: Array<(result: IteratorResult<AgentSessionEvent>) => void> = [];
+  private ended = false;
+
+  push(event: AgentSessionEvent): void {
+    if (this.ended) return;
+    const reader = this.readers.shift();
+    if (reader) reader({ done: false, value: event });
+    else this.pending.push(event);
+  }
+
+  close(): void {
+    this.ended = true;
+    for (const reader of this.readers.splice(0)) reader({ done: true, value: undefined });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<AgentSessionEvent> {
+    return {
+      next: () => {
+        const event = this.pending.shift();
+        if (event) return Promise.resolve({ done: false, value: event });
+        if (this.ended) return Promise.resolve({ done: true, value: undefined });
+        return new Promise(resolve => this.readers.push(resolve));
+      },
+    };
+  }
+}
+
 class UiFixtureSession implements AgentProviderSession {
-  readonly events: AsyncIterable<AgentSessionEvent> = {
-    [Symbol.asyncIterator]: () => ({
-      next: () => new Promise<IteratorResult<AgentSessionEvent>>(() => undefined),
-    }),
-  };
+  private readonly eventQueue = new UiFixtureEventQueue();
+  readonly events: AsyncIterable<AgentSessionEvent> = this.eventQueue;
   stopCount = 0;
   cancelCount = 0;
 
   constructor(readonly reference: AgentSessionReference) {}
+
+  emit(event: AgentSessionEvent): void { this.eventQueue.push(event); }
 
   async send(): Promise<AgentResult<void>> {
     return { ok: true, value: undefined };
@@ -55,10 +83,12 @@ class UiFixtureSession implements AgentProviderSession {
   }
   async stop(): Promise<AgentResult<AgentSessionTermination>> {
     this.stopCount += 1;
+    this.eventQueue.close();
     return { ok: true, value: { state: 'interrupted', resumable: true } };
   }
   async cancel(): Promise<AgentResult<AgentSessionTermination>> {
     this.cancelCount += 1;
+    this.eventQueue.close();
     return { ok: true, value: { state: 'cancelled', resumable: false } };
   }
 }
@@ -163,7 +193,7 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
       ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}),
       args: ['--no-sandbox'],
     });
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(10_000);
     await page.goto(origin + '/studio/#sessions');
     await page.getByLabel('Operator code').fill(operatorCode);
@@ -188,18 +218,69 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     assert.equal(provider.starts[0]?.workspace?.accessMode, 'read_write');
     await page.getByText('Read and write workspace', { exact: true }).waitFor();
 
+    const fixtureSession = provider.sessions[0]!;
+    const primaryMessageId = 'ui-assistant-primary';
+    const secondaryMessageId = 'ui-assistant-secondary';
+    const fragments = Array.from({ length: 140 }, (_, index) => 'segment-' + index + '|');
+    const primaryText = 'One complete answer: ' + fragments.join('');
+    const secondaryText = 'A separate answer, preserved independently.';
+    fixtureSession.emit({ type: 'message_delta', messageId: primaryMessageId, text: 'One complete answer: ' });
+    for (let index = 0; index < fragments.length; index += 1) {
+      if (index === 38) {
+        fixtureSession.emit({ type: 'approval_requested', requestId: 'ui-approval-1', action: 'Apply the reviewed change?', rationale: 'The synthetic fixture requires explicit approval.' });
+        fixtureSession.emit({ type: 'message_delta', messageId: secondaryMessageId, text: secondaryText });
+        fixtureSession.emit({ type: 'question_requested', requestId: 'ui-question-1', question: 'Which local check should run?' });
+      }
+      fixtureSession.emit({ type: 'message_delta', messageId: primaryMessageId, text: fragments[index]! });
+    }
+    fixtureSession.emit({ type: 'turn_completed', messageId: 'ui-turn-1' });
+
+    await page.getByText(primaryText, { exact: true }).waitFor();
+    await page.getByText(secondaryText, { exact: true }).waitFor();
+    await page.getByText('Apply the reviewed change?', { exact: true }).waitFor();
+    await page.getByText('Which local check should run?', { exact: true }).waitFor();
+    assert.equal(await page.locator('.event-row.agent-event').count(), 2);
+    assert.equal(await page.getByRole('button', { name: 'Resolved', exact: true }).count(), 2);
+    assert.equal(await page.getByRole('button', { name: 'Answer sent', exact: true }).count(), 1);
+
+    const desktopLayout = await page.locator('.workbench-grid').evaluate(element => {
+      const style = getComputedStyle(element);
+      const detail = element.querySelector('.session-detail-panel')!.getBoundingClientRect();
+      const list = element.querySelector('.session-list-panel')!.getBoundingClientRect();
+      return { columns: style.gridTemplateColumns.split(' ').length, detailWidth: detail.width, listWidth: list.width };
+    });
+    assert.equal(desktopLayout.columns, 3);
+    assert.ok(desktopLayout.detailWidth > desktopLayout.listWidth);
+    await page.screenshot({ path: path.join(root, 'sessions-desktop.png'), fullPage: true });
+
     await page.getByRole('button', { name: 'Pause', exact: true }).click();
     await page.locator('.detail-heading .status-chip').filter({ hasText: 'Paused' }).waitFor();
     await page.getByRole('button', { name: 'Resume', exact: true }).click();
     await page.locator('.detail-heading .status-chip').filter({ hasText: 'Running' }).waitFor();
     assert.equal(provider.resumes.length, 1);
     assert.equal(provider.resumes[0]?.workspace?.workingDirectory, workspacePath);
+    await page.getByText(primaryText, { exact: true }).waitFor();
+    await page.getByText(secondaryText, { exact: true }).waitFor();
+    assert.equal(await page.locator('.event-row.agent-event').count(), 2);
 
     await page.getByRole('button', { name: 'Cancel', exact: true }).click();
     await page.locator('.detail-heading .status-chip').filter({ hasText: 'Cancelled' }).waitFor();
     assert.equal(provider.sessions.at(-1)?.cancelCount, 1);
     assert.equal(await page.getByRole('button', { name: 'Resume', exact: true }).count(), 0);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const nativeSelect = await page.locator('.session-toolbar select').first().evaluate(element => {
+      const style = getComputedStyle(element);
+      return { colorScheme: style.colorScheme, color: style.color, background: style.backgroundColor };
+    });
+    assert.equal(nativeSelect.colorScheme, 'light');
+    assert.equal(nativeSelect.color, 'rgb(16, 45, 58)');
+    assert.equal(nativeSelect.background, 'rgb(255, 254, 250)');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+    const narrowConversationWidth = await page.locator('.conversation').evaluate(element => element.getBoundingClientRect().width);
+    assert.ok(narrowConversationWidth >= 320);
+    assert.equal(await page.getByText(primaryText, { exact: true }).count(), 1);
+    await page.screenshot({ path: path.join(root, 'sessions-narrow.png'), fullPage: true });
   } finally {
     await browser?.close();
     await stop?.();
