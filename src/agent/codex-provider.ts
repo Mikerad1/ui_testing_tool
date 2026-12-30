@@ -570,7 +570,7 @@ class CodexProviderSession implements AgentProviderSession {
     readonly reference: AgentSessionReference,
     private readonly host: CodexAppServerHost,
     private readonly workspace: AgentWorkspaceBinding,
-    private readonly mcpStatusSupported: boolean,
+    readonly mcpStatusSupported: boolean,
     initialState: CodexProviderSessionInitialState = { verifiedIdle: false },
   ) {
     this.verifiedIdle = initialState.verifiedIdle;
@@ -1152,7 +1152,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         set(`${key}.url`, JSON.stringify(server.url));
         if (server.bearer_token_env_var) set(`${key}.bearer_token_env_var`, JSON.stringify(server.bearer_token_env_var));
         if (server.env_http_headers.length) {
-          const headers = server.env_http_headers.map(item => `${JSON.stringify(item.header)}=${JSON.stringify(item.env_var)}`).join(',');
+          const headers = server.env_http_headers.map((item: { header: string; env_var: string }) => `${JSON.stringify(item.header)}=${JSON.stringify(item.env_var)}`).join(',');
           set(`${key}.env_http_headers`, `{${headers}}`);
         }
       }

@@ -33,11 +33,7 @@ const stdioMcpServerSchema = z.object({
   args: z.array(safeText()).max(128).default([]),
   cwd: relativeWorkingDirectorySchema.optional(),
   env_vars: z.array(envReferenceSchema).max(64).default([]),
-}).strict().superRefine((value, context) => {
-  if (value.args.some(argument => /^--?(?:api[_-]?key|token|access[_-]?token|password|client[_-]?secret|secret)(?:$|=)/i.test(argument.trim()))) {
-    context.addIssue({ code: 'custom', path: ['args'], message: 'Pass credential names through environment-variable references, not credential arguments.' });
-  }
-});
+}).strict();
 
 const httpHeaderReferenceSchema = z.object({
   header: z.string().trim().min(1).max(128).regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, 'Enter a valid HTTP header name.'),
@@ -51,15 +47,22 @@ const streamableHttpMcpServerSchema = z.object({
   url: mcpUrlSchema,
   bearer_token_env_var: envReferenceSchema.optional(),
   env_http_headers: z.array(httpHeaderReferenceSchema).max(32).default([]),
-}).strict().superRefine((value, context) => {
+}).strict();
+
+const mcpServerUnion = z.discriminatedUnion('transport', [stdioMcpServerSchema, streamableHttpMcpServerSchema]);
+export const McpServerConfigSchema = mcpServerUnion.superRefine((value, context) => {
+  if (value.transport === 'stdio') {
+    if (value.args.some(argument => /^--?(?:api[_-]?key|token|access[_-]?token|password|client[_-]?secret|secret)(?:$|=)/i.test(argument.trim()))) {
+      context.addIssue({ code: 'custom', path: ['args'], message: 'Pass credential names through environment-variable references, not credential arguments.' });
+    }
+    return;
+  }
   const names = value.env_http_headers.map(item => item.header.toLowerCase());
   if (new Set(names).size !== names.length) context.addIssue({ code: 'custom', path: ['env_http_headers'], message: 'HTTP header names must be unique, ignoring case.' });
   if (value.env_http_headers.some(item => item.header.toLowerCase() === 'authorization') && value.bearer_token_env_var) {
     context.addIssue({ code: 'custom', path: ['env_http_headers'], message: 'Use either a bearer token reference or an Authorization header reference, not both.' });
   }
 });
-
-export const McpServerConfigSchema = z.discriminatedUnion('transport', [stdioMcpServerSchema, streamableHttpMcpServerSchema]);
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
 export const McpServersSchema = z.array(McpServerConfigSchema).max(64).superRefine((servers, context) => {
