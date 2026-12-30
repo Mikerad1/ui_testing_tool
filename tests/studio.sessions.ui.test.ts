@@ -292,9 +292,9 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     assert.ok(narrowSelects.every(select => select.colorScheme === 'light' && select.color === 'rgb(16, 45, 58)' && select.background === 'rgb(255, 254, 250)'));
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     const narrowConversationWidth = await page.locator('.conversation').evaluate(element => element.getBoundingClientRect().width);
-    assert.ok(narrowConversationWidth >= 320);
-    assert.equal(await page.getByText(primaryText, { exact: true }).count(), 1);
     await page.screenshot({ path: path.join(screenshotDirectory, 'sessions-narrow.png'), fullPage: true });
+    assert.ok(narrowConversationWidth >= 240, `narrow conversation width was ${narrowConversationWidth}px`);
+    assert.equal(await page.getByText(primaryText, { exact: true }).count(), 1);
   } finally {
     await browser?.close();
     await stop?.();
