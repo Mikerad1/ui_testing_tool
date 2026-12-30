@@ -37,11 +37,65 @@ const failureSchema = z.object({
   code: z.string().trim().min(1).max(80),
   message: z.string().trim().min(1).max(500),
 }).strict();
+export const MAX_STUDIO_ASSISTANT_MESSAGE_CHARS = 20_000;
+const assistantMessageSchema = z.object({
+  type: z.literal('assistant_message'),
+  messageId: z.string().trim().min(1).max(256),
+  text: z.string().max(MAX_STUDIO_ASSISTANT_MESSAGE_CHARS),
+}).strict();
+const assistantMessageOmittedSchema = z.object({
+  type: z.literal('assistant_message_omitted'),
+  messageId: z.string().trim().min(1).max(256),
+  reason: z.literal('message_limit'),
+}).strict();
 export const StudioSessionEventSchema = z.union([
   AgentSessionEventSchema,
   z.object({ type: z.literal('user_message'), messageId: z.string().uuid(), text: z.string().max(20_000) }).strict(),
+  assistantMessageSchema,
+  assistantMessageOmittedSchema,
 ]);
 export type StudioSessionEvent = z.infer<typeof StudioSessionEventSchema>;
+
+export const normalizeStudioSessionEvents = (events: readonly StudioSessionEvent[]): StudioSessionEvent[] => {
+  const normalized: StudioSessionEvent[] = [];
+  const messagePositions = new Map<string, number>();
+  const appendMessageText = (messageId: string, text: string): void => {
+    const position = messagePositions.get(messageId);
+    if (position === undefined) {
+      messagePositions.set(messageId, normalized.length);
+      normalized.push(text.length <= MAX_STUDIO_ASSISTANT_MESSAGE_CHARS
+        ? { type: 'assistant_message', messageId, text }
+        : { type: 'assistant_message_omitted', messageId, reason: 'message_limit' });
+      return;
+    }
+    const previous = normalized[position];
+    if (previous?.type !== 'assistant_message') return;
+    const combined = previous.text + text;
+    normalized[position] = combined.length <= MAX_STUDIO_ASSISTANT_MESSAGE_CHARS
+      ? { type: 'assistant_message', messageId, text: combined }
+      : { type: 'assistant_message_omitted', messageId, reason: 'message_limit' };
+  };
+
+  for (const event of events) {
+    if (event.type === 'message_delta' || event.type === 'assistant_message') {
+      appendMessageText(event.messageId, event.text);
+    } else if (event.type === 'assistant_message_omitted') {
+      const position = messagePositions.get(event.messageId);
+      if (position === undefined) {
+        messagePositions.set(event.messageId, normalized.length);
+        normalized.push(event);
+      } else {
+        normalized[position] = event;
+      }
+    } else {
+      normalized.push(event);
+    }
+  }
+  return normalized.slice(-100);
+};
+
+export const appendStudioSessionEvent = (events: readonly StudioSessionEvent[], event: StudioSessionEvent): StudioSessionEvent[] =>
+  normalizeStudioSessionEvents([...events, event]);
 
 export const StudioSessionSchema = z.object({
   id: idSchema,
@@ -101,10 +155,17 @@ export class StudioSessionStore {
     try { raw = JSON.parse(text); } catch { throw new StudioSessionError('session_store_corrupt', 'Session storage is invalid. It was left unchanged for recovery.', 503); }
     const parsed = stateSchema.safeParse(raw);
     if (!parsed.success || parsed.data.project_id !== this.projectId || !validStateReferences(parsed.data)) throw new StudioSessionError('session_store_corrupt', 'Session storage does not match the selected project. It was left unchanged for recovery.', 503);
-    return parsed.data;
+    return {
+      ...parsed.data,
+      sessions: parsed.data.sessions.map(session => ({ ...session, events: normalizeStudioSessionEvents(session.events) })),
+    };
   }
   private async write(state: StudioSessionState): Promise<void> {
-    const parsed = stateSchema.safeParse(state);
+    const normalizedState: StudioSessionState = {
+      ...state,
+      sessions: state.sessions.map(session => ({ ...session, events: normalizeStudioSessionEvents(session.events) })),
+    };
+    const parsed = stateSchema.safeParse(normalizedState);
     if (!parsed.success || parsed.data.project_id !== this.projectId || !validStateReferences(parsed.data)) {
       throw new StudioSessionError('session_store_invalid', 'Session changes would leave invalid project state. No changes were written.', 409);
     }
@@ -397,13 +458,13 @@ export class StudioSessionWorkbench {
   }
   private attach(id: string, session: AgentProviderSession): void {
     this.active.set(id, session);
-    const events = this.eventBuffer.get(id) ?? [];
+    const events = normalizeStudioSessionEvents(this.eventBuffer.get(id) ?? []);
     this.eventBuffer.set(id, events);
     void (async () => {
       try {
         for await (const event of session.events) {
           if (this.active.get(id) !== session) break;
-          events.push(event); if (events.length > 100) events.splice(0, events.length - 100);
+          events.splice(0, events.length, ...appendStudioSessionEvent(events, event));
           await this.update(id, { events:[...events] }).catch(() => undefined);
           if (event.type === 'state_changed') {
             const status = event.state === 'interrupted' && event.resumable ? 'paused' : event.state === 'cancelled' ? 'cancelled' : event.state === 'completed' ? 'completed' : 'failed';
@@ -498,9 +559,7 @@ export class StudioSessionWorkbench {
       const session=this.active.get(id); if(!session)throw new StudioSessionError('session_not_active','Resume this session before sending a message.',409);
       const parsed = z.string().trim().min(1).max(20_000).safeParse(message);
       if (!parsed.success) throw new StudioSessionError('invalid_message', 'Enter a message up to 20,000 characters.');
-      const events = this.eventBuffer.get(id) ?? [];
-      events.push({ type:'user_message', messageId:randomUUID(), text:parsed.data });
-      if (events.length > 100) events.splice(0, events.length - 100);
+      const events = appendStudioSessionEvent(this.eventBuffer.get(id) ?? [], { type:'user_message', messageId:randomUUID(), text:parsed.data });
       this.eventBuffer.set(id, events);
       await this.update(id, { events:[...events] });
       if (this.active.get(id) !== session) throw new StudioSessionError('session_not_active','The provider session ended before the message could be sent.',409);
