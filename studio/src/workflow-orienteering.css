@@ -59,7 +59,8 @@
 .rail-project small, .rail-project span { color: var(--studio-muted); font-size: 10px; }
 .rail-project small { font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 /* Until each remaining page is migrated, preserve its existing high-contrast surface. */
-.studio .feature-page:not(.orienteering-feature) { padding: 12px; background: #101b28; border-radius: var(--studio-radius); color: #edf3f5; }
+.studio .feature-page:not(.orienteering-feature):not(.sessions-page) { padding: 12px; background: #101b28; border-radius: var(--studio-radius); color: #edf3f5; }
+.studio .feature-page.sessions-page { padding: 0; background: transparent; border: 0; border-radius: 0; color: var(--studio-ink); }
 
 .flows-page .workbench {
   grid-template-columns: minmax(204px, 236px) minmax(0, 1fr) minmax(200px, 300px);

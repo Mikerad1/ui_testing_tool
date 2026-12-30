@@ -960,3 +960,43 @@
   color:var(--secondary);
   font-size:12px !important;
 }
+
+
+/* Keep nested group names readable above their independent action controls. */
+.group-row {
+  grid-template-columns:minmax(0,1fr);
+  align-items:start;
+  gap:4px;
+  padding-block:4px;
+}
+.group-name {
+  width:100%;
+  min-width:0;
+  padding:5px 6px;
+}
+.group-name>span:nth-child(2) {
+  flex:1 1 auto;
+  min-width:0;
+}
+.group-name>.count {
+  flex:0 0 auto;
+}
+.group-row>.row-actions {
+  padding-inline-start:16px;
+}
+.row-actions {
+  flex-wrap:wrap;
+  justify-content:flex-start;
+}
+@media(max-width:760px) {
+  .metadata-form {
+    grid-template-columns:minmax(0,1fr);
+  }
+  .metadata-form>label,.metadata-form>button {
+    min-width:0;
+    max-width:100%;
+  }
+  .metadata-form>button {
+    justify-self:start;
+  }
+}

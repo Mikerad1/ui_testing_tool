@@ -206,6 +206,84 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     await page.getByLabel('New group name').fill('Dev handoff');
     await page.locator('form.group-create').getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByRole('button', { name: 'Dev handoff 0', exact: true }).waitFor();
+
+    const assertGroupLayout = async (viewport: string) => {
+      const row = page.locator('.group-row').filter({ hasText: 'Dev handoff' }).first();
+      const layout = await row.evaluate(element => {
+        const panel = element.closest('.groups-panel')!;
+        const name = element.querySelector('.group-name')!;
+        const label = name.querySelector(':scope > span:nth-child(2)')!;
+        const actions = element.querySelector(':scope > .row-actions')!;
+        const panelBounds = panel.getBoundingClientRect();
+        const nameBounds = name.getBoundingClientRect();
+        const actionsBounds = actions.getBoundingClientRect();
+        const buttons = Array.from(actions.querySelectorAll('button'));
+        return {
+          nameWidth: nameBounds.width,
+          labelWidth: label.getBoundingClientRect().width,
+          nameBottom: nameBounds.bottom,
+          actionsTop: actionsBounds.top,
+          actionCount: buttons.length,
+          actionsVisibleAndInside: buttons.every(button => {
+            const bounds = button.getBoundingClientRect();
+            return bounds.width >= 20 && bounds.left >= panelBounds.left - 1 && bounds.right <= panelBounds.right + 1;
+          }),
+          panelClientWidth: panel.clientWidth,
+          panelScrollWidth: panel.scrollWidth,
+        };
+      });
+      assert.ok(layout.nameWidth >= 120, `${viewport} group label container was only ${layout.nameWidth}px`);
+      assert.ok(layout.labelWidth >= 70, `${viewport} group name was squeezed to ${layout.labelWidth}px`);
+      assert.ok(layout.actionsTop >= layout.nameBottom - 1, `${viewport} group actions overlap the group name`);
+      assert.equal(layout.actionCount, 5, `${viewport} must keep all five group actions`);
+      assert.ok(layout.actionsVisibleAndInside, `${viewport} group actions are clipped outside their panel`);
+      assert.ok(layout.panelScrollWidth <= layout.panelClientWidth + 1, `${viewport} group panel overflows horizontally`);
+    };
+
+    const assertMetadataLayout = async (viewport: string) => {
+      const layout = await page.locator('.metadata-form').evaluate(form => {
+        const panel = form.closest('.session-detail-panel')!;
+        const panelBounds = panel.getBoundingClientRect();
+        const children = Array.from(form.children).map(child => {
+          const bounds = child.getBoundingClientRect();
+          return { tag: child.tagName, left: bounds.left, right: bounds.right };
+        });
+        return {
+          panelLeft: panelBounds.left,
+          panelRight: panelBounds.right,
+          formClientWidth: form.clientWidth,
+          formScrollWidth: form.scrollWidth,
+          children,
+        };
+      });
+      const childrenFit = layout.children.every(child => child.left >= layout.panelLeft - 1 && child.right <= layout.panelRight + 1);
+      assert.ok(layout.formScrollWidth <= layout.formClientWidth + 1, `${viewport} metadata form overflows: ${JSON.stringify(layout)}`);
+      assert.ok(childrenFit, `${viewport} metadata children escape their panel: ${JSON.stringify(layout)}`);
+      assert.ok(layout.children.some(child => child.tag === 'BUTTON'), 'Save details stays in the metadata form');
+    };
+
+    const assertSessionFrame = async (viewport: string) => {
+      const surface = await page.evaluate(() => {
+        const studio = document.querySelector('.studio')!;
+        const sessions = document.querySelector('.sessions-page')!;
+        const studioStyle = getComputedStyle(studio);
+        const sessionStyle = getComputedStyle(sessions);
+        return {
+          studioBackground: studioStyle.backgroundColor,
+          sessionBackground: sessionStyle.backgroundColor,
+          sessionPadding: sessionStyle.padding,
+          sessionBorderWidth: sessionStyle.borderWidth,
+          sessionRadius: sessionStyle.borderRadius,
+        };
+      });
+      assert.equal(surface.studioBackground, 'rgb(246, 247, 243)', `${viewport} Studio canvas is not the light paper surface`);
+      assert.equal(surface.sessionBackground, 'rgba(0, 0, 0, 0)', `${viewport} Sessions page paints an extra frame`);
+      assert.equal(surface.sessionPadding, '0px', `${viewport} Sessions page adds a dark frame gutter`);
+      assert.equal(surface.sessionBorderWidth, '0px', `${viewport} Sessions page has an outer border`);
+      assert.equal(surface.sessionRadius, '0px', `${viewport} Sessions page has an outer radius`);
+    };
+
+    await assertGroupLayout('1440px');
     await page.getByLabel('Session title').fill('Manual Dev through Studio');
     await page.getByLabel('Task and notes').fill('Inspect the synthetic temporary repository.');
     await page.locator('form.start-session').getByLabel('Role').selectOption('dev');
@@ -254,16 +332,12 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     assert.equal(desktopLayout.columns, 3);
     assert.ok(desktopLayout.detailWidth > desktopLayout.listWidth);
     await page.emulateMedia({ colorScheme: 'dark' });
-    const desktopSurface = await page.evaluate(() => ({
-      html: getComputedStyle(document.documentElement).backgroundColor,
-      body: getComputedStyle(document.body).backgroundColor,
-    }));
+    await assertSessionFrame('1440px');
+    await assertMetadataLayout('1440px');
     const desktopSelects = await page.locator('.sessions-workbench select').evaluateAll(elements => elements.map(element => {
       const style = getComputedStyle(element);
       return { colorScheme: style.colorScheme, color: style.color, background: style.backgroundColor };
     }));
-    assert.equal(desktopSurface.html, 'rgb(242, 240, 232)');
-    assert.equal(desktopSurface.body, 'rgb(242, 240, 232)');
     assert.ok(desktopSelects.length >= 3);
     assert.ok(desktopSelects.every(select => select.colorScheme === 'light' && select.color === 'rgb(16, 45, 58)' && select.background === 'rgb(255, 254, 250)'));
     await page.screenshot({ path: path.join(screenshotDirectory, 'sessions-wide.png'), fullPage: true });
@@ -284,6 +358,9 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     assert.equal(await page.getByRole('button', { name: 'Resume', exact: true }).count(), 0);
 
     await page.setViewportSize({ width: 390, height: 844 });
+    await assertGroupLayout('390px');
+    await assertMetadataLayout('390px');
+    await assertSessionFrame('390px');
     const narrowSelects = await page.locator('.sessions-workbench select').evaluateAll(elements => elements.map(element => {
       const style = getComputedStyle(element);
       return { colorScheme: style.colorScheme, color: style.color, background: style.backgroundColor };

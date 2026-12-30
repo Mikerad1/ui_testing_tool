@@ -28,15 +28,3 @@ html,body{margin:0;min-height:100%;background:#101b28;font-family:"IBM Plex Sans
   --studio-radius: 8px;
   --studio-space: 8px;
 }
-
-/* The Sessions canvas gets its approved warm frame without changing other Studio destinations. */
-html.session-workbench-active,body.session-workbench-active {
-  background:#f2f0e8;
-}
-body.session-workbench-active::-webkit-scrollbar-thumb {
-  background:#9eafaa;
-  border-color:#f2f0e8;
-}
-body.session-workbench-active::-webkit-scrollbar-track {
-  background:#f2f0e8;
-}
