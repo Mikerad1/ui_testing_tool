@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 
 
 def send(value):
@@ -89,8 +90,17 @@ for line in sys.stdin:
         active_turn = 'turn-' + str(turn_sequence)
         thread_id = params['threadId']
         prompt = params['input'][0]['text']
+        if os.environ.get('UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE') == '1':
+            send({'id': message['id'], 'error': {'code': 'model_not_found', 'message': 'status 400 model_not_found subreason model_not_in_accessible_catalog: this model is not supported when using Codex with a ChatGPT account'}})
+            continue
         if prompt.startswith('offline:'):
             send({'id': message['id'], 'error': {'code': 'network_unavailable', 'message': 'Network connection is offline.'}})
+            continue
+        if os.environ.get('UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE') == '1':
+            send({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': active_turn}}})
+            send({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': active_turn, 'status': 'completed', 'error': None}}})
+            send({'id': message['id'], 'result': {'turn': {'id': active_turn, 'status': 'inProgress', 'items': [], 'error': None}}})
+            active_turn = None
             continue
         send({'id': message['id'], 'result': {'turn': {'id': active_turn, 'status': 'inProgress', 'items': [], 'error': None}}})
         send({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': active_turn}}})
@@ -110,8 +120,22 @@ for line in sys.stdin:
     elif method == 'turn/steer':
         send({'id': message['id'], 'result': {'turnId': params['expectedTurnId']}})
     elif method == 'turn/interrupt':
-        send({'id': message['id'], 'result': {}})
-        send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'interrupted', 'error': None}}})
+        marker = os.environ.get('UMB_CODEX_FIXTURE_INTERRUPT_MARKER')
+        if marker:
+            pathlib.Path(marker).write_text('interrupt sent', encoding='utf8')
+        order = os.environ.get('UMB_CODEX_FIXTURE_INTERRUPT_ORDER')
+        if order == 'no-active-then-completed':
+            send({'id': message['id'], 'error': {'code': -32600, 'message': 'no active turn to interrupt'}})
+            time.sleep(0.02)
+            send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'completed', 'error': None}}})
+        elif order == 'permission-error':
+            send({'id': message['id'], 'error': {'code': 'permission_denied', 'message': 'interrupt permission denied'}})
+        elif order == 'notification-first':
+            send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'interrupted', 'error': None}}})
+            send({'id': message['id'], 'result': {}})
+        else:
+            send({'id': message['id'], 'result': {}})
+            send({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': {'id': params['turnId'], 'status': 'interrupted', 'error': None}}})
         active_turn = None
     elif str(message.get('id', '')).startswith(('approval-', 'permission-', 'question-')):
         send({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-primary', 'turnId': active_turn, 'itemId': 'item-reply', 'delta': json.dumps(message.get('result'), separators=(',', ':'))}})
