@@ -609,8 +609,11 @@ export class WorkflowStudioComponent implements OnChanges, OnDestroy {
   openRecordingFlowTest(workflowId:string): void { this.openPage('test-flow',workflowId); }
   private syncSessionCanvas(): void {
     const active = this.page() === 'sessions';
+    const canvas = active ? '#f2f0e8' : '';
     document.documentElement.classList.toggle('session-workbench-active', active);
     document.body.classList.toggle('session-workbench-active', active);
+    document.documentElement.style.backgroundColor = canvas;
+    document.body.style.backgroundColor = canvas;
   }
   private openPage(page: StudioPage,workflowId?:string): void {
     if(page==='test-flow')this.flowTestWorkflowId.set(workflowId??this.doc()?.id??'');
@@ -662,6 +665,8 @@ export class WorkflowStudioComponent implements OnChanges, OnDestroy {
   ngOnDestroy(): void {
     document.documentElement.classList.remove('session-workbench-active');
     document.body.classList.remove('session-workbench-active');
+    document.documentElement.style.backgroundColor = '';
+    document.body.style.backgroundColor = '';
   }
   chooseProject(): void {
     if (this.dirty() && !confirm('Leave this project and discard unsaved flow changes?')) return;
