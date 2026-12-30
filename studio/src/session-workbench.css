@@ -952,3 +952,11 @@
     justify-self:end;
   }
 }
+
+.message-truncated {
+  margin-top:8px !important;
+  padding-top:7px;
+  border-top:1px solid var(--line);
+  color:var(--secondary);
+  font-size:12px !important;
+}
