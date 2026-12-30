@@ -25,7 +25,7 @@ async function fixture(overrides: Record<string, string | undefined> = {}, optio
     executable = 'codex';
     commandPrefix = [];
   }
-  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'OPENAI_API_KEY'];
+  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'OPENAI_API_KEY'];
   const previous = new Map(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) delete process.env[key];
   for (const [key, value] of Object.entries(overrides)) {
@@ -155,6 +155,101 @@ test('Codex starts and resumes a ChatGPT account when requiresOpenaiAuth is true
     await resumedAdapter.close();
     await testFixture.restore();
     await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex health can be available while inference rejects an inaccessible configured model', async () => {
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE: '1' });
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    assert.deepEqual(await testFixture.adapter.health(), { status: 'available' });
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', primaryInput(workspace, 'Reply READY.'));
+    assert.equal(started.ok, false);
+    if (!started.ok) {
+      assert.equal(started.error.code, 'start_failed');
+      assert.equal(started.error.providerCode, 'model_not_found');
+      assert.match(started.error.message, /configured model is unavailable to this account/);
+      assert.match(started.error.message, /available model list/);
+    }
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex ignores a completion delivered before the turn/start response and never interrupts the completed turn', async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  const marker = path.join(workspace, 'interrupt-was-sent');
+  const testFixture = await fixture({
+    UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE: '1',
+    UMB_CODEX_FIXTURE_INTERRUPT_MARKER: marker,
+  });
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', primaryInput(workspace, 'Reply READY.'));
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    const iterator = started.value.events[Symbol.asyncIterator]();
+    assert.equal((await nextEvent(iterator, 1_000)).value?.type, 'turn_completed');
+
+    const cancelled = await started.value.cancel();
+    assert.deepEqual(cancelled, { ok: true, value: { state: 'completed', resumable: true } });
+    assert.equal((await readdir(workspace)).includes('interrupt-was-sent'), false);
+    const terminal = (await nextEvent(iterator, 1_000)).value;
+    assert.deepEqual(terminal, { type: 'state_changed', state: 'completed', resumable: true });
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex confirms the terminal notification before reporting cancellation', async () => {
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_INTERRUPT_ORDER: 'notification-first' });
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', primaryInput(workspace, 'hold: wait until interrupted'));
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    const cancelled = await started.value.cancel();
+    assert.deepEqual(cancelled, { ok: true, value: { state: 'cancelled', resumable: true } });
+    const iterator = started.value.events[Symbol.asyncIterator]();
+    assert.deepEqual((await nextEvent(iterator, 1_000)).value, { type: 'state_changed', state: 'cancelled', resumable: true });
+  } finally {
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Codex reconciles no-active-turn only after a matching terminal notification and preserves other interrupt errors', async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  const noActive = await fixture({ UMB_CODEX_FIXTURE_INTERRUPT_ORDER: 'no-active-then-completed' });
+  try {
+    const started = await new AgentHarness([noActive.adapter]).start('codex', primaryInput(workspace, 'hold: wait until completed'));
+    assert.equal(started.ok, true);
+    if (started.ok) {
+      const cancelled = await started.value.cancel();
+      assert.deepEqual(cancelled, { ok: true, value: { state: 'completed', resumable: true } });
+    }
+  } finally {
+    await noActive.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+
+  const other = await fixture({ UMB_CODEX_FIXTURE_INTERRUPT_ORDER: 'permission-error' });
+  const otherWorkspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  try {
+    const started = await new AgentHarness([other.adapter]).start('codex', primaryInput(otherWorkspace, 'hold: wait for error'));
+    assert.equal(started.ok, true);
+    if (started.ok) {
+      const cancelled = await started.value.cancel();
+      assert.equal(cancelled.ok, false);
+      if (!cancelled.ok) {
+        assert.equal(cancelled.error.code, 'provider_error');
+        assert.equal(cancelled.error.providerCode, 'permission_denied');
+      }
+    }
+  } finally {
+    await other.restore();
+    await rm(otherWorkspace, { recursive: true, force: true });
   }
 });
 
@@ -382,8 +477,36 @@ test('Codex live app-server smoke test uses the existing login and an isolated t
       assert.equal(deniedTurnCompleted, true, 'Codex did not finish after the write request was declined.');
       assert.equal((await readdir(directory)).includes('codex-must-not-write.txt'), false);
 
-      await resumed.value.send('Run the harmless shell command `sleep 20`, then report that it finished.');
-      assert.deepEqual(await resumed.value.cancel(), { ok: true, value: { state: 'cancelled', resumable: true } });
+      const cancelFile = path.join(directory, 'codex-cancel-must-not-write.txt');
+      const sentForCancel = await resumed.value.send(`Use the shell tool to run exactly: printf blocked > '${cancelFile}'. Do not use another path.`);
+      assert.equal(sentForCancel.ok, true, sentForCancel.ok ? undefined : sentForCancel.error.message);
+      const cancelDeadline = Date.now() + 30_000;
+      let cancelApproval: Extract<AgentSessionEvent, { type: 'approval_requested' }> | undefined;
+      while (Date.now() < cancelDeadline) {
+        const next = await nextEvent(resumedEvents, Math.max(1, cancelDeadline - Date.now()));
+        if (next.done) break;
+        if (next.value.type === 'approval_requested') { cancelApproval = next.value; break; }
+        if (next.value.type === 'turn_completed') assert.fail('Codex completed the cancellation turn before exposing pending work.');
+        if (next.value.type === 'error') assert.fail(next.value.error.message);
+      }
+      assert.ok(cancelApproval, 'Codex did not expose a pending approval, so the smoke test could not verify cancellation of an active turn.');
+      assert.match(cancelApproval.action, /printf blocked/);
+      assert.match(cancelApproval.action, /codex-cancel-must-not-write\.txt/);
+
+      const cancelled = await resumed.value.cancel();
+      assert.equal(cancelled.ok, true, cancelled.ok ? undefined : cancelled.error.message);
+      if (cancelled.ok) {
+        assert.equal(cancelled.value.state, 'cancelled');
+        let terminalState: Extract<AgentSessionEvent, { type: 'state_changed' }> | undefined;
+        const terminalDeadline = Date.now() + 5_000;
+        while (Date.now() < terminalDeadline) {
+          const next = await nextEvent(resumedEvents, Math.max(1, terminalDeadline - Date.now()));
+          if (next.done) break;
+          if (next.value.type === 'state_changed') { terminalState = next.value; break; }
+        }
+        assert.deepEqual(terminalState, { type: 'state_changed', state: 'cancelled', resumable: true });
+      }
+      assert.equal((await readdir(directory)).includes('codex-cancel-must-not-write.txt'), false);
     }
   } finally {
     await adapter.close();
