@@ -179,7 +179,8 @@ test('project MCP approvals are local, configuration-bound, and fail closed acro
   assert.equal(saved.includes('fixture-mcp'),false,'the local approval file stores only a definition hash and name');
  } finally { await rm(stateRoot,{recursive:true,force:true}); }
 });
-\ntest('project MCP configuration is reviewed, redacted to references, and projected only for new Codex sessions',()=>{
+
+test('project MCP configuration is reviewed, redacted to references, and projected only for new Codex sessions',()=>{
  const server={name:'inert-fixture',enabled:true,transport:'stdio',command:'fixture-mcp',args:['--mode','inert'],cwd:'.',env_vars:['MCP_FIXTURE_TOKEN']};
  const edited=applyRuntimeEditsToYaml(configText,{'mcp_servers':[server]});
  assert.deepEqual(edited.config.mcp_servers,[server]);
@@ -194,7 +195,8 @@ test('project MCP approvals are local, configuration-bound, and fail closed acro
  const cleared=applyRuntimeEdits(edited.config,{mcp_servers:[]});
  assert.deepEqual(cleared.mcp_servers,[]);
 });
-\ntest('config-only apply is atomic, live settings take effect without restart, and invalid edits preserve last good state', async () => {
+
+test('config-only apply is atomic, live settings take effect without restart, and invalid edits preserve last good state', async () => {
   const f = await fixture();
   try {
     const loaded = await loadConfig(f.configPath, { loadEnv: false }), effective = loaded.config;
