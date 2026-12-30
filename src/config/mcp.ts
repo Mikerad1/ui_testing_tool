@@ -4,7 +4,12 @@ import { z } from 'zod';
 
 const envReferenceSchema = z.string().trim().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment-variable name, never a resolved value.');
 const mcpNameSchema = z.string().trim().min(1).max(64).regex(/^[A-Za-z][A-Za-z0-9_-]*$/, 'Use a simple server name without dots or spaces.');
-const safeText = z.string().max(2_048).refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'Control characters are not supported.').refine(value => !/(?:Bearer\s+\S+|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{24,}|github_pat_[A-Za-z0-9_]{24,}|xox[baprs]-[A-Za-z0-9-]{12,})\b|\b(?:api[_-]?key|client[_-]?secret|password|access[_-]?token|bearer|secret)\s*[:=]\s*[^\s]+)/i.test(value), 'Put credentials in an environment-variable reference, not in an argument or URL.');
+const safeText = (maxLength = 2_048, nonEmpty = false) => {
+  const source = nonEmpty ? z.string().trim().min(1).max(maxLength) : z.string().max(maxLength);
+  return source
+    .refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'Control characters are not supported.')
+    .refine(value => !/(?:Bearer\s+\S+|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{24,}|github_pat_[A-Za-z0-9_]{24,}|xox[baprs]-[A-Za-z0-9-]{12,})\b|\b(?:api[_-]?key|client[_-]?secret|password|access[_-]?token|bearer|secret)\s*[:=]\s*[^\s]+)/i.test(value), 'Put credentials in an environment-variable reference, not in an argument or URL.');
+};
 
 function validMcpUrl(value: string): boolean {
   try {
@@ -24,8 +29,8 @@ const stdioMcpServerSchema = z.object({
   name: mcpNameSchema,
   enabled: z.boolean().default(false),
   transport: z.literal('stdio'),
-  command: safeText.min(1).max(1_024),
-  args: z.array(safeText).max(128).default([]),
+  command: safeText(1_024, true),
+  args: z.array(safeText()).max(128).default([]),
   cwd: relativeWorkingDirectorySchema.optional(),
   env_vars: z.array(envReferenceSchema).max(64).default([]),
 }).strict().superRefine((value, context) => {

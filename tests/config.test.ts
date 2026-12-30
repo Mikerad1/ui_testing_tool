@@ -49,6 +49,9 @@ test('project MCP definitions accept typed inert transports and reject unsafe or
   - {name: traversal, transport: stdio, command: fixture, cwd: ../outside}
 `,
   `mcp_servers:
+  - {name: blank-command, transport: stdio, command: "   "}
+`,
+  `mcp_servers:
   - {name: raw, transport: stdio, command: fixture, args: ["Bearer private-sentinel"]}
 `,
   `mcp_servers:
