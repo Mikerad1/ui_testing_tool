@@ -25,3 +25,14 @@ node --import tsx --test tests/studio.sessions.store.test.ts tests/studio.sessio
 ```
 
 Studio build and typecheck are available through `npm run studio:build` and `npm run studio:typecheck`. A live provider smoke check requires an existing authorized Codex CLI login and a separately created synthetic temporary repository; no credentials are copied or stored by Studio.
+
+
+## Codex app-server lifecycle checks
+
+The gated live smoke uses the existing Codex CLI sign-in in a separate temporary repository. Provider health reports CLI/protocol availability and recognized sign-in; only a completed model turn verifies inference. Cancellation waits for a pending approval event, then confirms the provider's terminal interruption before reporting success. The smoke cancels before approving the write and checks that no file was created. It uses no copied credentials and does not change Codex's global config.
+
+Run the focused fixture coverage with:
+
+```sh
+node --import tsx --test tests/agent.codex-provider.test.ts
+```
