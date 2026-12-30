@@ -1,11 +1,13 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   AgentFailureSchema,
+  AgentMcpServerStatusSchema,
+  type AgentMcpServerStatus,
   type AgentFailure,
   AgentInteractionResponseSchema,
   AgentProviderCapabilitiesSchema,
@@ -21,6 +23,8 @@ import {
   AgentResult,
   AgentProviderAdapter,
 } from './harness.js';
+import { safePath } from '../config/config.js';
+import { McpServersSchema, projectMcpProviderKey, type McpServerConfig } from '../config/mcp.js';
 
 const execFileAsync = promisify(execFile);
 const MINIMUM_CODEX_VERSION = [0, 146, 0] as const;
@@ -58,6 +62,7 @@ type ProtocolCapabilities = {
 type Probe = {
   health: ReturnType<typeof AgentProviderHealthSchema.parse>;
   capabilities: ProtocolCapabilities;
+  mcpStatus: boolean;
   version: string | null;
 };
 
@@ -239,7 +244,7 @@ async function runCommand(executable: string, prefix: readonly string[], args: r
   }
 }
 
-async function inspectProtocol(executable: string, prefix: readonly string[], timeoutMs: number): Promise<{ version: string; capabilities: ProtocolCapabilities }> {
+async function inspectProtocol(executable: string, prefix: readonly string[], timeoutMs: number): Promise<{ version: string; capabilities: ProtocolCapabilities; mcpStatus: boolean }> {
   const versionOutput = await runCommand(executable, prefix, ['--version'], timeoutMs);
   const version = parseVersion(versionOutput);
   if (!version) throw new Error(`Codex CLI returned an unrecognized version: ${safeText(versionOutput)}`);
@@ -290,7 +295,7 @@ async function inspectProtocol(executable: string, prefix: readonly string[], ti
     if (canBindStartWorkspace && canBindResumeWorkspace && sandbox.includes('"workspace-write"')) {
       capabilities.workspaceAccessModes.push('read_write');
     }
-    return { version: version.join('.'), capabilities };
+    return { version: version.join('.'), capabilities, mcpStatus: methodPresent(client, 'mcpServerStatus/list') };
   } finally {
     await rm(generated, { recursive: true, force: true });
   }
@@ -565,6 +570,7 @@ class CodexProviderSession implements AgentProviderSession {
     readonly reference: AgentSessionReference,
     private readonly host: CodexAppServerHost,
     private readonly workspace: AgentWorkspaceBinding,
+    private readonly mcpStatusSupported: boolean,
     initialState: CodexProviderSessionInitialState = { verifiedIdle: false },
   ) {
     this.verifiedIdle = initialState.verifiedIdle;
@@ -576,6 +582,26 @@ class CodexProviderSession implements AgentProviderSession {
   }
 
   get workspaceBinding(): AgentWorkspaceBinding { return this.workspace; }
+
+  async checkMcpServer(name: string): Promise<AgentResult<AgentMcpServerStatus>> {
+    if (this.stopped) return { ok: false, error: failure('session_closed', 'This Codex session has been stopped.') };
+    if (!this.mcpStatusSupported) return { ok: false, error: failure('unsupported_capability', 'This Codex CLI version cannot report MCP server connection status.', { capability: 'mcpServerStatus' }) };
+    try {
+      const response = object(await this.host.client.request('mcpServerStatus/list', { threadId: this.reference.conversationId, serverName: name, detail: 'toolsAndAuthOnly' }));
+      const statuses = Array.isArray(response?.data) ? response.data.map(object).filter((item): item is JsonObject => !!item) : [];
+      const server = statuses.find(item => item.name === name);
+      if (!server) return { ok: true, value: AgentMcpServerStatusSchema.parse({ name, connection: 'unknown', capabilities: [], server_version: null }) };
+      const rawCapabilities = object(server.serverCapabilities);
+      const capabilities = rawCapabilities ? (['tools', 'resources', 'prompts', 'logging'] as const).filter(key => rawCapabilities[key] !== undefined && rawCapabilities[key] !== null) : [];
+      const serverInfo = object(server.serverInfo);
+      const version = text(serverInfo?.version);
+      const rawConnection = server.runtimeStatus;
+      const connection = ['notStarted', 'starting', 'connected', 'authenticationRequired', 'failed', 'cancelled', 'disabled'].includes(String(rawConnection)) ? rawConnection as AgentMcpServerStatus['connection'] : 'unknown';
+      return { ok: true, value: AgentMcpServerStatusSchema.parse({ name, connection, capabilities, server_version: version ? safeText(version).slice(0, 120) : null }) };
+    } catch {
+      return { ok: false, error: failure('provider_error', 'Codex could not report this MCP server status.') };
+    }
+  }
 
   async send(message: string): Promise<AgentResult<void>> {
     if (this.stopped || this.terminatingState) return { ok: false, error: failure('session_closed', 'This Codex session is stopping or has been stopped.') };
@@ -934,7 +960,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
 
     let host: CodexAppServerHost | undefined;
     try {
-      const client = await this.createAuthenticatedClient(workspace.workingDirectory, probe.capabilities.questions);
+      const client = await this.createAuthenticatedClient(workspace.workingDirectory, probe.capabilities.questions, input.projectId, input.mcp_servers ?? []);
       const response = object(await client.request('thread/start', {
         cwd: workspace.workingDirectory,
         sandbox: sandboxFor(workspace.accessMode),
@@ -958,7 +984,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         kind: 'primary',
       };
       const initialState = thread ? codexSessionInitialState(thread) : undefined;
-      const session = new CodexProviderSession(reference, host, workspace, initialState);
+      const session = new CodexProviderSession(reference, host, workspace, probe.mcpStatus, initialState);
       host.add(session);
       const sent = await session.send(input.task);
       if (!sent.ok) {
@@ -973,7 +999,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
     }
   }
 
-  async resume(reference: AgentSessionReference, workspace?: AgentWorkspaceBinding): Promise<AgentResult<AgentProviderSession>> {
+  async resume(reference: AgentSessionReference, workspace?: AgentWorkspaceBinding, mcpServers: McpServerConfig[] = []): Promise<AgentResult<AgentProviderSession>> {
     const probe = await this.probe();
     if (probe.health.status === 'auth_required') return { ok: false, error: failure('auth_required', probe.health.reason) };
     if (probe.health.status === 'unavailable') return { ok: false, error: failure('provider_unavailable', probe.health.reason) };
@@ -987,7 +1013,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
     let createdHost = false;
     try {
       if (!host) {
-        const client = await this.createAuthenticatedClient(workspace.workingDirectory, probe.capabilities.questions);
+          const client = await this.createAuthenticatedClient(workspace.workingDirectory, probe.capabilities.questions, reference.projectId, mcpServers);
         host = this.createHost(reference.providerSessionId, client);
         createdHost = true;
       }
@@ -1010,7 +1036,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         if (createdHost && host) await this.removeHostIfEmpty(host);
         return { ok: false, error: failure('resume_failed', 'Codex did not provide a verified idle or active turn state for the saved thread. No session state was changed.') };
       }
-      const session = new CodexProviderSession(reference, host, workspace, initialState);
+      const session = new CodexProviderSession(reference, host, workspace, probe.mcpStatus, initialState);
       host.add(session);
       return { ok: true, value: session };
     } catch (error) {
@@ -1055,7 +1081,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         kind: 'contextual',
         parent: { providerSessionId: input.parent.providerSessionId, conversationId: input.parent.conversationId },
       };
-      const session = new CodexProviderSession(reference, host, workspace);
+      const session = new CodexProviderSession(reference, host, workspace, parent.mcpStatusSupported);
       host.add(session);
       const sent = await session.send(input.task);
       if (!sent.ok) {
@@ -1079,6 +1105,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
             : error instanceof Error ? safeText(error.message) : 'Codex CLI could not be inspected.',
         }),
         capabilities: emptyCapabilities(),
+        mcpStatus: false,
         version: null,
       }));
     }
@@ -1094,17 +1121,47 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
         return {
           version: protocol.version,
           capabilities: protocol.capabilities,
+          mcpStatus: protocol.mcpStatus,
           health: AgentProviderHealthSchema.parse({ status: 'auth_required', reason: 'Sign in with Codex CLI using your existing authorized account, then retry.' }),
         };
       }
-      return { version: protocol.version, capabilities: protocol.capabilities, health: AgentProviderHealthSchema.parse({ status: 'available' }) };
+      return { version: protocol.version, capabilities: protocol.capabilities, mcpStatus: protocol.mcpStatus, health: AgentProviderHealthSchema.parse({ status: 'available' }) };
     } finally {
       await client.close();
     }
   }
 
-  private async createAuthenticatedClient(cwd: string, questions: boolean): Promise<CodexAppServerClient> {
-    const client = await this.createClient(cwd, questions);
+  private async mcpConfigArguments(projectId: string, input: McpServerConfig[], worktree: string): Promise<string[]> {
+    const parsed = McpServersSchema.safeParse(input);
+    if (!parsed.success) throw new Error('The project MCP configuration is invalid.');
+    const overrides: string[] = [];
+    const set = (key: string, value: string) => { overrides.push('--config', `${key}=${value}`); };
+    for (const server of parsed.data) {
+      const key = `mcp_servers.${projectMcpProviderKey(projectId, server.name)}`;
+      set(`${key}.enabled`, String(server.enabled));
+      if (!server.enabled) continue;
+      if (server.transport === 'stdio') {
+        const target = server.cwd ?? '.';
+        const safeDirectory = await safePath(worktree, target, false);
+        if (!(await stat(safeDirectory)).isDirectory()) throw new Error('The configured MCP working directory is not a directory.');
+        set(`${key}.command`, JSON.stringify(server.command));
+        set(`${key}.args`, JSON.stringify(server.args));
+        set(`${key}.cwd`, JSON.stringify(safeDirectory));
+        if (server.env_vars.length) set(`${key}.env_vars`, JSON.stringify(server.env_vars));
+      } else {
+        set(`${key}.url`, JSON.stringify(server.url));
+        if (server.bearer_token_env_var) set(`${key}.bearer_token_env_var`, JSON.stringify(server.bearer_token_env_var));
+        if (server.env_http_headers.length) {
+          const headers = server.env_http_headers.map(item => `${JSON.stringify(item.header)}=${JSON.stringify(item.env_var)}`).join(',');
+          set(`${key}.env_http_headers`, `{${headers}}`);
+        }
+      }
+    }
+    return overrides;
+  }
+
+  private async createAuthenticatedClient(cwd: string, questions: boolean, projectId?: string, mcpServers: McpServerConfig[] = []): Promise<CodexAppServerClient> {
+    const client = await this.createClient(cwd, questions, projectId, mcpServers);
     try {
       const account = await client.request('account/read', {});
       if (!hasSupportedAccountAuth(account)) {
@@ -1118,10 +1175,11 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
     }
   }
 
-  private async createClient(cwd: string, questions: boolean): Promise<CodexAppServerClient> {
+  private async createClient(cwd: string, questions: boolean, projectId?: string, mcpServers: McpServerConfig[] = []): Promise<CodexAppServerClient> {
+    const mcpArguments = projectId && mcpServers.length ? await this.mcpConfigArguments(projectId, mcpServers, cwd) : [];
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(this.executable, [...this.commandPrefix, 'app-server', '--listen', 'stdio://'], {
+      child = spawn(this.executable, [...this.commandPrefix, 'app-server', '--listen', 'stdio://', ...mcpArguments], {
         cwd,
         env: appServerEnvironment(),
         stdio: ['pipe', 'pipe', 'pipe'],

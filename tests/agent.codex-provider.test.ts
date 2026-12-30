@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +25,7 @@ async function fixture(overrides: Record<string, string | undefined> = {}, optio
     executable = 'codex';
     commandPrefix = [];
   }
-  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'UMB_CODEX_FIXTURE_RESUME_STATUS', 'OPENAI_API_KEY'];
+  const envKeys = ['UMB_CODEX_FIXTURE_VERSION', 'UMB_CODEX_FIXTURE_MISSING', 'UMB_CODEX_FIXTURE_AUTH', 'UMB_CODEX_FIXTURE_RESUME_CWD', 'UMB_CODEX_FIXTURE_ROOT_ID', 'UMB_CODEX_FIXTURE_MALFORMED', 'UMB_CODEX_FIXTURE_MODEL_UNAVAILABLE', 'UMB_CODEX_FIXTURE_COMPLETE_BEFORE_START_RESPONSE', 'UMB_CODEX_FIXTURE_INTERRUPT_ORDER', 'UMB_CODEX_FIXTURE_INTERRUPT_MARKER', 'UMB_CODEX_FIXTURE_RESUME_STATUS', 'UMB_CODEX_FIXTURE_ARGS_FILE', 'UMB_CODEX_FIXTURE_STATUS_FILE', 'MCP_SYNTHETIC_CREDENTIAL', 'MCP_SYNTHETIC_HTTP_TOKEN', 'OPENAI_API_KEY'];
   const previous = new Map(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) delete process.env[key];
   for (const [key, value] of Object.entries(overrides)) {
@@ -167,6 +167,55 @@ test('Codex starts and resumes a ChatGPT account when requiresOpenaiAuth is true
     if (resumed.ok) await resumed.value.stop();
   } finally {
     await resumedAdapter.close();
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('project MCP settings reach only the new Codex app-server process and status uses the active thread', async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  const argsFile = path.join(workspace, 'fixture-app-server-args.json');
+  const statusFile = path.join(workspace, 'fixture-mcp-status.json');
+  const secretValue = 'synthetic-private-value-never-forwarded-as-config';
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_ARGS_FILE: argsFile, UMB_CODEX_FIXTURE_STATUS_FILE: statusFile, MCP_SYNTHETIC_CREDENTIAL: secretValue, MCP_SYNTHETIC_HTTP_TOKEN: secretValue });
+  const server = { name: 'local-fixture', enabled: true, transport: 'stdio' as const, command: 'fixture-mcp', args: ['--mode', 'inert'], cwd: '.', env_vars: ['MCP_SYNTHETIC_CREDENTIAL'] };
+  const httpServer = { name:'http-fixture', enabled:true, transport:'streamable_http' as const, url:'https://mcp.example.test/mcp', bearer_token_env_var:'MCP_SYNTHETIC_HTTP_TOKEN', env_http_headers:[{header:'X-Fixture',env_var:'MCP_SYNTHETIC_CREDENTIAL'}] };
+  const disabledServer = { name:'disabled-fixture', enabled:false, transport:'stdio' as const, command:'must-not-run', args:[], cwd:'missing-disabled-directory', env_vars:[] };
+  const projectKey = (await import('../src/config/mcp.js')).projectMcpProviderKey('project-codex', server.name);
+  const httpKey = (await import('../src/config/mcp.js')).projectMcpProviderKey('project-codex', httpServer.name);
+  const disabledKey = (await import('../src/config/mcp.js')).projectMcpProviderKey('project-codex', disabledServer.name);
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', { ...primaryInput(workspace, 'Reply READY.'), mcp_servers: [server,httpServer,disabledServer] });
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    const args = JSON.parse(await readFile(argsFile, 'utf8')) as string[];
+    assert.ok(args.includes(`mcp_servers.${projectKey}.enabled=true`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.command="fixture-mcp"`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.args=["--mode","inert"]`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.cwd=${JSON.stringify(workspace)}`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.env_vars=["MCP_SYNTHETIC_CREDENTIAL"]`));
+    assert.ok(args.includes(`mcp_servers.${httpKey}.url="https://mcp.example.test/mcp"`));
+    assert.ok(args.includes(`mcp_servers.${httpKey}.bearer_token_env_var="MCP_SYNTHETIC_HTTP_TOKEN"`));
+    assert.ok(args.includes(`mcp_servers.${httpKey}.env_http_headers={"X-Fixture"="MCP_SYNTHETIC_CREDENTIAL"}`));
+    assert.ok(args.includes(`mcp_servers.${disabledKey}.enabled=false`),'disabled project entries cannot activate a server');
+    assert.equal(args.some(argument => argument.startsWith(`mcp_servers.${disabledKey}.command=`)), false, 'disabled entries do not validate or propagate executable configuration');
+    assert.equal(args.join(' ').includes(secretValue), false, 'only environment-variable names are sent in Codex config overrides');
+    const status = await started.value.checkMcpServer?.(projectKey);
+    assert.deepEqual(status, { ok: true, value: { name: projectKey, connection: 'connected', capabilities: ['tools', 'resources'], server_version: 'fixture-1' } });
+    assert.deepEqual(JSON.parse(await readFile(statusFile, 'utf8')), { threadId: started.value.reference.conversationId, serverName: projectKey, detail: 'toolsAndAuthOnly' });
+    await started.value.stop();
+
+    const resumed = await new AgentHarness([testFixture.adapter]).resume({
+      reference: started.value.reference,
+      projectId: 'project-codex',
+      role: 'dev',
+      workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+      mcp_servers: [server,httpServer,disabledServer],
+    });
+    assert.equal(resumed.ok, true, resumed.ok ? undefined : resumed.error.message);
+    assert.ok((JSON.parse(await readFile(argsFile, 'utf8')) as string[]).includes(`mcp_servers.${projectKey}.enabled=true`), 'resume uses the session-captured project MCP snapshot');
+    if (resumed.ok) await resumed.value.stop();
+  } finally {
     await testFixture.restore();
     await rm(workspace, { recursive: true, force: true });
   }

@@ -10,6 +10,9 @@ def send(value):
 
 
 args = sys.argv[1:]
+args_file = os.environ.get('UMB_CODEX_FIXTURE_ARGS_FILE')
+if args_file:
+    pathlib.Path(args_file).write_text(json.dumps(args))
 if args[0] == '--version':
     print('codex-cli ' + os.environ.get('UMB_CODEX_FIXTURE_VERSION', '0.146.0'))
     raise SystemExit(0)
@@ -17,7 +20,7 @@ if args[0] == '--version':
 if args[:2] == ['app-server', 'generate-ts']:
     output = pathlib.Path(args[args.index('--out') + 1])
     (output / 'v2').mkdir(parents=True)
-    methods = ['thread/start', 'thread/resume', 'thread/fork', 'turn/start', 'turn/interrupt']
+    methods = ['thread/start', 'thread/resume', 'thread/fork', 'turn/start', 'turn/interrupt', 'mcpServerStatus/list']
     if os.environ.get('UMB_CODEX_FIXTURE_MISSING') == 'resume':
         methods.remove('thread/resume')
     requests = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval', 'item/tool/requestUserInput']
@@ -81,6 +84,19 @@ for line in sys.stdin:
             account = {'type': 'chatgpt', 'email': 'private@example.test', 'planType': 'plus'}
         requires_openai_auth = auth_mode not in ('bedrock', 'custom-no-auth', 'unknown', 'malformed')
         send({'id': message['id'], 'result': {'account': account, 'requiresOpenaiAuth': requires_openai_auth}})
+    elif method == 'mcpServerStatus/list':
+        status_file = os.environ.get('UMB_CODEX_FIXTURE_STATUS_FILE')
+        if status_file:
+            pathlib.Path(status_file).write_text(json.dumps({'threadId': params.get('threadId'), 'serverName': params.get('serverName'), 'detail': params.get('detail')}))
+        send({'id': message['id'], 'result': {'data': [{
+            'name': params.get('serverName', 'fixture'),
+            'runtimeStatus': 'connected',
+            'serverInfo': {'name': 'Synthetic MCP', 'version': 'fixture-1'},
+            'serverCapabilities': {'tools': {}, 'resources': {}, 'prompts': None, 'logging': None},
+            'tools': {}, 'toolsError': None, 'resources': [], 'resourceTemplates': [],
+            'authStatus': {'type': 'notRequired'},
+            'httpOrigin': None, 'pluginId': None, 'toolListMeta': None,
+        }], 'nextCursor': None}})
     elif method == 'thread/start':
         thread = {'id': 'thr-primary', 'sessionId': 'session-root', 'cwd': params['cwd'], 'status': {'type': 'idle'}, 'turns': []}
         threads[thread['id']] = thread

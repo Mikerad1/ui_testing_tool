@@ -26,7 +26,7 @@ test('runtime configuration workbench previews changes before applying through t
   await writeFile(configPath, serializeRuntimeConfig(config));
   let stop: (() => Promise<void>) | undefined, browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   try {
-    stop = await serve(config, { listBlockedWorkflowRuns: () => [] } as any, {} as any, { studioRoot, studioOperatorCode: operatorCode, projectRoot: root, configPath, knowledgeRoot });
+    stop = await serve(config, { listBlockedWorkflowRuns: () => [] } as any, {} as any, { studioRoot, studioOperatorCode: operatorCode, studioSessionRoot:path.join(root,'session-state'), projectRoot: root, configPath, knowledgeRoot });
     browser = await chromium.launch({ headless: true, ...(process.env.UMB_CHROMIUM_PATH ? { executablePath: process.env.UMB_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
     const page = await browser.newPage({ viewport: { width: 1760, height: 1120 } });
     page.setDefaultTimeout(4000);
@@ -39,6 +39,7 @@ test('runtime configuration workbench previews changes before applying through t
     await page.getByRole('link', { name: 'Runtime config' }).click();
     const displayName = page.getByLabel('Display name');
     await displayName.waitFor({ state: 'visible' });
+    assert.equal(await page.getByText(/inherited global servers remain Codex-managed/i).count(), 1, 'the effective project/global precedence is visible');
     assert.equal(await displayName.inputValue(), 'Demo app');
     assert.equal(await page.getByLabel('Token environment name').inputValue(), 'STUDIO_UI_TEST_TOKEN');
     assert.equal(await page.getByLabel('MCP authentication').inputValue(), 'none', 'the loaded select reflects its saved value');
@@ -57,6 +58,18 @@ test('runtime configuration workbench previews changes before applying through t
     await page.keyboard.press('Enter');
     await page.getByRole('button', { name: 'Use artifact defaults' }).click();
     await page.getByRole('button', { name: 'Remove' }).click();
+    await page.getByRole('button', { name: 'Add server' }).click();
+    await page.getByLabel('Project MCP server name').fill('studio-fixture');
+    await page.getByLabel('MCP executable').fill('inert-mcp-fixture');
+    await page.getByLabel('MCP working directory').fill('.');
+    await page.getByLabel('MCP argument list').fill('--mode\ninert');
+    await page.getByLabel('MCP environment references').fill('MCP_STUDIO_FIXTURE_TOKEN');
+    await page.getByLabel('Enable for new Codex sessions').check();
+    await page.getByRole('button', { name: 'Save definition' }).click();
+    await page.getByText('Connection: Not checked in an active session').waitFor();
+    await page.getByRole('button', { name:'Edit', exact:true }).click();
+    await page.getByLabel('MCP executable').fill('inert-mcp-fixture-v2');
+    await page.getByRole('button', { name:'Save definition' }).click();
     await page.getByRole('button', { name: 'Review diff & impact' }).click();
     await page.getByRole('region', { name: 'Configuration diff and apply impact' }).waitFor({ state: 'visible' });
     await page.getByText('project.name', { exact: true }).waitFor({ state: 'visible' });
@@ -73,6 +86,18 @@ test('runtime configuration workbench previews changes before applying through t
     const saved = (await loadConfig(configPath, { loadEnv: false })).config;
     assert.equal(saved.security?.high_risk.length, 0);
     assert.equal(saved.server.port, newPort);
+    assert.deepEqual(saved.mcp_servers, [{ name:'studio-fixture', enabled:true, transport:'stdio', command:'inert-mcp-fixture-v2', args:['--mode','inert'], cwd:'.', env_vars:['MCP_STUDIO_FIXTURE_TOKEN'] }]);
+    assert.equal(JSON.stringify(saved.mcp_servers).includes('private-sentinel-value'), false, 'the config persists only environment references');
+    await page.getByRole('button', { name:'Approve on this device' }).waitFor();
+    await page.getByRole('button', { name:'Approve on this device' }).click();
+    await page.getByText('studio-fixture is approved on this device for new Codex sessions.').waitFor();
+    await page.getByText('Approved on this device', { exact:true }).waitFor();
+    await page.getByRole('button', { name:'Disable', exact:true }).click();
+    await page.getByRole('button', { name:'Review diff & impact' }).click();
+    await page.getByRole('button', { name:'Apply reviewed changes' }).click();
+    await page.getByText('Reviewed settings were saved.', { exact:false }).waitFor();
+    assert.equal((await loadConfig(configPath, { loadEnv:false })).config.mcp_servers?.[0]?.enabled,false,'disabling in Studio prevents future Codex activation');
+
     assert.equal(config.server.port, port, 'saving does not rebind the listener');
     const portComparison = page.getByRole('row', { name: /server.port/ });
     await portComparison.getByText(/Listener restart · Pending/).waitFor();
@@ -88,6 +113,12 @@ test('runtime configuration workbench previews changes before applying through t
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
     }
     if (screenshots) await page.screenshot({path: path.join(screenshots, 'runtime-config-mobile.png')});
+    await page.getByRole('button', { name:'Remove', exact:true }).click();
+    await page.getByRole('button', { name:'Review diff & impact' }).click();
+    await page.getByRole('button', { name:'Apply reviewed changes' }).click();
+    await page.getByText('Reviewed settings were saved.', { exact:false }).waitFor();
+    assert.deepEqual((await loadConfig(configPath, { loadEnv:false })).config.mcp_servers,[],'removing in Studio persists an empty project MCP list');
+
     const cli = spawnSync(process.execPath, [path.resolve('dist/src/cli/index.js'), 'knowledge', 'validate', '--config', configPath, '--json'], { encoding: 'utf8' });
     assert.equal(cli.status, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).ok, true, 'the updated config round-trips through the real CLI validation path');
     await page.close();

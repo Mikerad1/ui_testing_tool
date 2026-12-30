@@ -5,7 +5,11 @@ import { RepositoryConfigurationComponent, type RepositoryValues } from './repos
 
 type ApplyPoint = 'live' | 'next_run' | 'listener_restart' | 'process_restart';
 type Setting = { path: string; apply_point: ApplyPoint; action: string; effective: unknown; configured: unknown; pending: boolean; editable: boolean };
-type Snapshot = { project_id: string; source_revision: string; draft_blocking: boolean; instance_mode: boolean; listener_source: string; settings: Setting[] };
+type McpServer = { name: string; enabled: boolean; transport: 'stdio'; command: string; args: string[]; cwd?: string; env_vars: string[] } | { name: string; enabled: boolean; transport: 'streamable_http'; url: string; bearer_token_env_var?: string; env_http_headers: Array<{ header: string; env_var: string }> };
+type McpEditor = { name: string; enabled: boolean; transport: 'stdio' | 'streamable_http'; command: string; args_text: string; cwd: string; env_vars_text: string; url: string; bearer_token_env_var: string; env_headers_text: string };
+type McpStatus = { name: string; connection: 'notStarted' | 'starting' | 'connected' | 'authenticationRequired' | 'failed' | 'cancelled' | 'disabled' | 'unknown'; capabilities: string[]; server_version: string | null };
+type McpActiveSession = { id: string; title: string; server_names: string[] };
+type Snapshot = { project_id: string; source_revision: string; draft_blocking: boolean; instance_mode: boolean; listener_source: string; settings: Setting[]; mcp_active_sessions?: McpActiveSession[]; mcp_approved_server_names?: string[] };
 type Field = { path: string; label: string; kind: 'text' | 'url' | 'number' | 'boolean' | 'select' | 'lines'; options?: string[]; min?: number; max?: number; hint?: string; optional?: boolean };
 type ApprovalRule = { action: string; target: { by: 'test_id' | 'role'; value?: string; role?: string; name?: string }; origin?: string; description: string };
 
@@ -60,6 +64,31 @@ type ApprovalRule = { action: string; target: { by: 'test_id' | 'role'; value?: 
             @if (authMode() === 'workflow') { <div class="form-row"><label for="application_auth.workflow_id">Workflow ID</label><div class="control"><input id="application_auth.workflow_id" type="text" [value]="fieldValue('application_auth.workflow_id')" (input)="setField(workflowField, inputValue($event))"><small>Stable workflow identifier; validated before save. {{applyLabel('application_auth.workflow_id')}}</small></div></div> }
             <p class="group-note">Active runs keep their captured workflow. Interactive sign-in needs a headed browser; incompatible combinations are rejected without applying.</p>
           </fieldset>
+          <section class="mcp-settings" aria-labelledby="mcp-settings-title">
+            <div class="mcp-head"><div><h3 id="mcp-settings-title">MCP servers</h3><p>Project servers are passed only to new Codex sessions using isolated per-project names. Codex global servers stay separate and unchanged.</p></div><button type="button" (click)="newMcpServer()" [disabled]="busy() || state.draft_blocking || disabled">Add server</button></div>
+            <div class="mcp-capabilities"><b>Codex</b><span>Supported: local stdio and Streamable HTTP. Environment values stay in your existing environment and are referenced by name.</span><span>Other providers: MCP activation is unavailable until their adapters support it.</span><span>Project servers use isolated names and apply only to new Codex sessions; inherited global servers remain Codex-managed and are not edited here.</span><span>Project files cannot authorize execution by themselves. Approve each enabled server on this device before a new session can use it.</span></div>
+            @if (!mcpServersValue().length) { <p class="mcp-empty">No project MCP servers are configured. Adding a server does not launch it; enable it and apply the reviewed settings first.</p> }
+            @for (server of mcpServersValue(); track server.name) {
+              <article class="mcp-server" [attr.aria-label]="'Project MCP server ' + server.name">
+                <div class="mcp-server-info"><div class="mcp-server-title"><h4>{{server.name}}</h4><span class="badge">Project configured</span><span class="badge" [class.pending]="server.enabled && !mcpApproved(state, server.name)">{{server.enabled ? (mcpApproved(state, server.name) ? 'Approved on this device' : 'Not approved on this device') : 'Disabled'}}</span></div><p>{{server.transport === 'stdio' ? 'Local process · stdio' : 'Streamable HTTP'}} · {{applyLabel('mcp_servers')}}</p>
+                  @if (mcpStatuses()[server.name]; as status) { <p class="mcp-live-status" role="status">Connection: {{mcpConnectionLabel(status.connection)}}<span>{{status.capabilities.length ? ' · Capabilities: ' + status.capabilities.join(', ') : ''}}{{status.server_version ? ' · Version ' + status.server_version : ''}}</span></p> }
+                  @else { <p class="mcp-live-status">Connection: Not checked in an active session</p> }
+                </div>
+                <div class="mcp-server-actions">@if (server.enabled && !mcpApproved(state, server.name)) { <button type="button" (click)="approveMcpServer(server.name, state.source_revision)" [disabled]="busy() || mcpApproving() === server.name">{{mcpApproving() === server.name ? 'Approving…' : 'Approve on this device'}}</button> }<button type="button" (click)="toggleMcpServer(server.name)" [disabled]="busy() || state.draft_blocking || disabled">{{server.enabled ? 'Disable' : 'Enable'}}</button><button type="button" (click)="editMcpServer(server.name)" [disabled]="busy() || state.draft_blocking || disabled">Edit</button><button type="button" (click)="removeMcpServer(server.name)" [disabled]="busy() || state.draft_blocking || disabled">Remove</button></div>
+                @if (server.enabled && state.mcp_active_sessions?.length) { <div class="mcp-checks"><span>Check in an existing session:</span>@for (activeSession of (state.mcp_active_sessions ?? []); track activeSession.id) { @if (activeSession.server_names.includes(server.name)) { <button type="button" (click)="checkMcpServer(server.name, activeSession.id)" [disabled]="mcpChecking() === server.name">{{mcpChecking() === server.name ? 'Checking…' : 'Check ' + activeSession.title}}</button> } }</div> }
+              </article>
+            }
+            @if (mcpEditor(); as editor) {
+              <fieldset class="mcp-editor" [disabled]="busy() || state.draft_blocking || disabled"><legend>{{mcpEditingName() ? 'Edit MCP server' : 'Add MCP server'}}</legend>
+                <div class="mcp-form-grid"><label>Server name<input aria-label="Project MCP server name" [value]="editor.name" (input)="setMcpEditor('name', inputValue($event))" autocomplete="off"></label><label>Transport<select aria-label="MCP transport" [value]="editor.transport" (change)="changeMcpTransport(inputValue($event))"><option value="stdio">Local process (stdio)</option><option value="streamable_http">Streamable HTTP</option></select></label>
+                <label class="mcp-enabled"><input type="checkbox" [checked]="editor.enabled" (change)="setMcpEditor('enabled', checked($event))"><span>Enable for new Codex sessions</span></label>
+                @if (editor.transport === 'stdio') { <label>Executable<input aria-label="MCP executable" [value]="editor.command" (input)="setMcpEditor('command', inputValue($event))" placeholder="/usr/bin/example-mcp"></label><label>Working directory inside allocated worktree<input aria-label="MCP working directory" [value]="editor.cwd" (input)="setMcpEditor('cwd', inputValue($event))" placeholder="."></label><label class="mcp-wide">Arguments, one per line<textarea aria-label="MCP argument list" rows="3" [value]="editor.args_text" (input)="setMcpEditor('args_text', inputValue($event))" spellcheck="false"></textarea></label><label class="mcp-wide">Environment-variable references, one name per line<textarea aria-label="MCP environment references" rows="2" [value]="editor.env_vars_text" (input)="setMcpEditor('env_vars_text', inputValue($event))" spellcheck="false"></textarea></label> }
+                @else { <label class="mcp-wide">Streamable HTTP URL<input aria-label="MCP URL" type="url" [value]="editor.url" (input)="setMcpEditor('url', inputValue($event))" placeholder="https://mcp.example.test/mcp"></label><label>Bearer-token environment reference<input aria-label="MCP bearer-token environment reference" [value]="editor.bearer_token_env_var" (input)="setMcpEditor('bearer_token_env_var', inputValue($event))" autocomplete="off"></label><label class="mcp-wide">HTTP header references, one Header-Name=ENV_VAR per line<textarea aria-label="MCP HTTP header references" rows="3" [value]="editor.env_headers_text" (input)="setMcpEditor('env_headers_text', inputValue($event))" spellcheck="false"></textarea></label> }
+                </div><p class="group-note">Lekola stores environment-variable names only; it never reads or displays their values. HTTP accepts HTTPS, or localhost HTTP for inert local servers. Working directories stay inside the session worktree.</p>
+                <p class="mcp-form-error" role="alert">{{mcpEditorError()}}</p><div class="mcp-server-actions"><button type="button" (click)="saveMcpServer()">Save definition</button><button type="button" (click)="cancelMcpEdit()">Cancel</button></div>
+              </fieldset>
+            }
+          </section>
           <details class="advanced"><summary>Advanced settings</summary><div class="advanced-stack">
           <fieldset class="settings-group" [disabled]="busy()"><legend>Artifacts</legend>
             @for (field of artifactFields; track field.path) { <div class="form-row"><label [for]="field.path">{{field.label}}</label><div class="control"><input [id]="field.path" [type]="field.kind" [min]="field.min" [max]="field.max" [value]="fieldValue(field.path)" (input)="setField(field, inputValue($event))"><small>{{field.hint || applyLabel(field.path)}}</small></div></div> }
@@ -134,6 +163,12 @@ export class RuntimeConfigurationComponent implements OnChanges {
   readonly clearPaths = signal<string[]>([]);
   readonly preview = signal(false);
   readonly confirmSecurityChanges = signal(false);
+  readonly mcpEditor = signal<McpEditor | null>(null);
+  readonly mcpEditingName = signal('');
+  readonly mcpEditorError = signal('');
+  readonly mcpStatuses = signal<Record<string, McpStatus>>({});
+  readonly mcpChecking = signal('');
+  readonly mcpApproving = signal('');
 
   readonly projectFields: Field[] = [
     { path: 'project.name', label: 'Display name', kind: 'text' },
@@ -190,7 +225,7 @@ export class RuntimeConfigurationComponent implements OnChanges {
   ngOnChanges(): void { void this.reload(); }
   async reload(): Promise<void> {
     if (!this.projectId) return;
-    this.busy.set(true); this.error.set(''); this.notice.set(''); this.edits.set({}); this.clearPaths.set([]); this.preview.set(false); this.confirmSecurityChanges.set(false);
+    this.busy.set(true); this.error.set(''); this.notice.set(''); this.edits.set({}); this.clearPaths.set([]); this.preview.set(false); this.confirmSecurityChanges.set(false); this.mcpEditor.set(null); this.mcpEditingName.set(''); this.mcpEditorError.set(''); this.mcpStatuses.set({}); this.mcpChecking.set('');
     try {
       const response = await fetch('/studio/api/runtime-config', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
       const result = await response.json() as Snapshot & { message?: string };
@@ -230,6 +265,7 @@ export class RuntimeConfigurationComponent implements OnChanges {
   private setEdit(path: string, value: unknown): void {
     this.clearPaths.update(paths => paths.filter(item => item !== path));
     this.edits.update(current => ({ ...current, [path]: value }));
+    if (path === 'mcp_servers') this.mcpStatuses.set({});
     this.preview.set(false); this.confirmSecurityChanges.set(false); this.error.set('');
   }
   unsetField(path: string): void {
@@ -353,10 +389,75 @@ export class RuntimeConfigurationComponent implements OnChanges {
     if (Object.hasOwn(values, 'browser.allowed_origins')) messages.push('The additional origin allowlist replaces the configured list. Base-origin access and strict origin validation remain in force.');
     if (values['server.auth.mode'] === 'none') messages.push('Warning: disabling MCP authentication weakens access control after restart. Keep Studio on localhost and use this only intentionally.');
     if (Object.keys(changes).some(path => path.startsWith('application_auth.'))) messages.push('Application-auth settings apply to new sign-in/workflow runs; active runs keep their captured settings.');
+    if (Object.hasOwn(changes, 'mcp_servers')) messages.push('Only explicitly enabled project MCP servers are passed to new Codex sessions. Existing sessions keep their captured settings; Codex global config is not changed.');
     if (this.weakensSecurity()) messages.push('A currently effective access, origin, TLS, or approval guard will be weakened or broadened. The effective-to-configured change needs explicit confirmation.');
     const hasRestart = [...Object.keys(changes), ...this.clearPaths()].some(path => this.setting(path)?.apply_point === 'process_restart' || this.setting(path)?.apply_point === 'listener_restart');
     if (hasRestart) messages.push('Restart-only values remain pending; applying these settings does not restart UMB or recreate browser contexts.');
     return messages;
+  }
+  mcpApproved(state: Snapshot, name: string): boolean { return state.mcp_approved_server_names?.includes(name) ?? false; }
+  async approveMcpServer(name: string, sourceRevision: string): Promise<void> {
+    this.mcpApproving.set(name); this.error.set(''); this.notice.set('');
+    try {
+      const response = await fetch('/studio/api/runtime-config/mcp-approve', { method:'POST', credentials:'same-origin', headers:{ 'Content-Type':'application/json', Accept:'application/json' }, body:JSON.stringify({ project_id:this.projectId, source_revision:sourceRevision, server_name:name }) });
+      const result = await response.json() as { message?:string; approved_server_name?:string };
+      if (!response.ok || result.approved_server_name !== name) throw new Error(result.message ?? 'The MCP server was not approved.');
+      this.snapshot.update(current => current ? { ...current, mcp_approved_server_names:[...new Set([...(current.mcp_approved_server_names ?? []), name])] } : current);
+      this.notice.set(`${name} is approved on this device for new Codex sessions.`);
+    } catch (error) { this.error.set(error instanceof Error ? error.message : 'The MCP server was not approved.'); }
+    finally { this.mcpApproving.set(''); }
+  }
+  mcpServersValue(): McpServer[] {
+    const value = Object.hasOwn(this.edits(), 'mcp_servers') ? this.edits()['mcp_servers'] : this.setting('mcp_servers')?.configured;
+    return Array.isArray(value) ? structuredClone(value) as McpServer[] : [];
+  }
+  private editorFor(server?: McpServer): McpEditor {
+    if (!server) return { name: '', enabled: false, transport: 'stdio', command: '', args_text: '', cwd: '.', env_vars_text: '', url: '', bearer_token_env_var: '', env_headers_text: '' };
+    return server.transport === 'stdio'
+      ? { name: server.name, enabled: server.enabled, transport: 'stdio', command: server.command, args_text: server.args.join('\n'), cwd: server.cwd ?? '.', env_vars_text: server.env_vars.join('\n'), url: '', bearer_token_env_var: '', env_headers_text: '' }
+      : { name: server.name, enabled: server.enabled, transport: 'streamable_http', command: '', args_text: '', cwd: '.', env_vars_text: '', url: server.url, bearer_token_env_var: server.bearer_token_env_var ?? '', env_headers_text: server.env_http_headers.map(item => `${item.header}=${item.env_var}`).join('\n') };
+  }
+  newMcpServer(): void { this.mcpEditingName.set(''); this.mcpEditorError.set(''); this.mcpEditor.set(this.editorFor()); }
+  editMcpServer(name: string): void { const server = this.mcpServersValue().find(item => item.name === name); if (!server) return; this.mcpEditingName.set(name); this.mcpEditorError.set(''); this.mcpEditor.set(this.editorFor(server)); }
+  setMcpEditor(key: keyof McpEditor, value: string | boolean): void { const current = this.mcpEditor(); if (!current) return; this.mcpEditor.set({ ...current, [key]: value } as McpEditor); this.mcpEditorError.set(''); }
+  changeMcpTransport(value: string): void { const current = this.mcpEditor(); if (!current || (value !== 'stdio' && value !== 'streamable_http')) return; this.mcpEditor.set({ ...current, transport: value }); this.mcpEditorError.set(''); }
+  cancelMcpEdit(): void { this.mcpEditor.set(null); this.mcpEditingName.set(''); this.mcpEditorError.set(''); }
+  saveMcpServer(): void {
+    const editor = this.mcpEditor(); if (!editor) return;
+    const name = editor.name.trim();
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name)) { this.mcpEditorError.set('Use a server name beginning with a letter and containing only letters, numbers, hyphens, or underscores.'); return; }
+    const servers = this.mcpServersValue();
+    if (servers.some(item => item.name === name && item.name !== this.mcpEditingName())) { this.mcpEditorError.set('A project MCP server with that exact name already exists.'); return; }
+    let server: McpServer;
+    if (editor.transport === 'stdio') {
+      server = { name, enabled: editor.enabled, transport: 'stdio', command: editor.command.trim(), args: editor.args_text.split(/\r?\n/).filter(value => value.trim() !== ''), cwd: editor.cwd.trim() || '.', env_vars: editor.env_vars_text.split(/\r?\n/).map(value => value.trim()).filter(Boolean) };
+    } else {
+      const env_http_headers = editor.env_headers_text.split(/\r?\n/).map(value => value.trim()).filter(Boolean).map(value => { const split = value.indexOf('='); return split > 0 ? { header: value.slice(0, split).trim(), env_var: value.slice(split + 1).trim() } : null; });
+      if (env_http_headers.some(value => !value || !value.header || !value.env_var)) { this.mcpEditorError.set('Enter each HTTP header reference as Header-Name=ENV_VAR.'); return; }
+      server = { name, enabled: editor.enabled, transport: 'streamable_http', url: editor.url.trim(), ...(editor.bearer_token_env_var.trim() ? { bearer_token_env_var: editor.bearer_token_env_var.trim() } : {}), env_http_headers: env_http_headers as Array<{ header: string; env_var: string }> };
+    }
+    const index = this.mcpEditingName() ? servers.findIndex(item => item.name === this.mcpEditingName()) : -1;
+    if (index >= 0) servers[index] = server; else servers.push(server);
+    this.setEdit('mcp_servers', servers); this.cancelMcpEdit();
+  }
+  toggleMcpServer(name: string): void {
+    const servers = this.mcpServersValue(), index = servers.findIndex(item => item.name === name); if (index < 0) return;
+    servers[index] = { ...servers[index]!, enabled: !servers[index]!.enabled } as McpServer;
+    this.setEdit('mcp_servers', servers);
+  }
+  removeMcpServer(name: string): void { this.setEdit('mcp_servers', this.mcpServersValue().filter(item => item.name !== name)); if (this.mcpEditingName() === name) this.cancelMcpEdit(); }
+  async checkMcpServer(name: string, sessionId: string): Promise<void> {
+    this.mcpChecking.set(name); this.error.set('');
+    try {
+      const response = await fetch('/studio/api/runtime-config/mcp-status', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ project_id: this.projectId, session_id: sessionId, server_name: name }) });
+      const result = await response.json() as { status?: McpStatus; message?: string };
+      if (!response.ok || !result.status) throw new Error(result.message ?? 'Codex could not report MCP connection status.');
+      this.mcpStatuses.update(current => ({ ...current, [name]: result.status! }));
+    } catch (error) { this.error.set(error instanceof Error ? error.message : 'MCP status could not be checked.'); }
+    finally { this.mcpChecking.set(''); }
+  }
+  mcpConnectionLabel(value: McpStatus['connection']): string {
+    return ({ notStarted: 'Not started', starting: 'Starting', connected: 'Connected', authenticationRequired: 'Authentication required', failed: 'Failed', cancelled: 'Cancelled', disabled: 'Disabled', unknown: 'Unknown' })[value];
   }
   showReview(): void { this.preview.set(true); this.confirmSecurityChanges.set(false); this.error.set(''); requestAnimationFrame(() => document.getElementById('runtime-review-title')?.focus()); }
   async apply(): Promise<void> {

@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig, type Config } from '../src/config/config.js';
 import { serve } from '../src/mcp/server.js';
 import { StudioDraftError, StudioDraftManager } from '../src/studio/drafts.js';
+import { StudioMcpApprovalStore } from '../src/studio/sessions.js';
 import { applyCompatibleRuntimeConfig, applyRuntimeEdits, applyRuntimeEditsToYaml, compatibleRuntimeConfig, parseRuntimeConfig, runtimeSettingInventory, serializeRuntimeConfig, weakensRuntimeSecurity } from '../src/studio/runtime-config.js';
 
 const configText = `version: 1
@@ -154,7 +155,46 @@ test('repository settings can be staged and the complete optional map can be cle
   assert.equal(updated.repositories?.test_qa?.remote_url, 'https://github.com/example/qa.git', 'editing Development preserves the independent QA entry');
 });
 
-test('config-only apply is atomic, live settings take effect without restart, and invalid edits preserve last good state', async () => {
+
+test('project MCP approvals are local, configuration-bound, and fail closed across project roots', async()=>{
+ const stateRoot=await mkdtemp(path.join(os.tmpdir(),'umb-mcp-approval-'));
+ const projectRoot=path.join(stateRoot,'project-a'),otherRoot=path.join(stateRoot,'project-b');
+ const server={name:'inert-fixture',enabled:true,transport:'stdio' as const,command:'fixture-mcp',args:['--mode','inert'],cwd:'.',env_vars:['MCP_FIXTURE_TOKEN']};
+ try {
+  const approvals=new StudioMcpApprovalStore(path.join(stateRoot,'state'),'demo',projectRoot);
+  assert.deepEqual(await approvals.unapprovedNames([server]),['inert-fixture']);
+  assert.deepEqual(await approvals.filterApproved([server]),[]);
+  await approvals.approve(server);
+  assert.deepEqual(await approvals.approvedNames([server]),['inert-fixture']);
+  assert.deepEqual(await new StudioMcpApprovalStore(path.join(stateRoot,'state'),'demo',otherRoot).approvedNames([server]),[],'the same project id and definition cannot cross repository roots');
+  const changed={...server,args:['--mode','changed']};
+  assert.deepEqual(await approvals.unapprovedNames([changed]),['inert-fixture'],'a changed definition needs a fresh local approval');
+  await approvals.synchronize([changed]);
+  assert.deepEqual(await approvals.approvedNames([changed]),[],'editing a definition removes its prior approval');
+  await approvals.synchronize([{...server,enabled:false}]);
+  assert.deepEqual(await approvals.approvedNames([server]),[],'disabling a server revokes its local approval');
+  const approvalFiles=await readdir(path.join(stateRoot,'state'));
+  const saved=await readFile(path.join(stateRoot,'state',approvalFiles[0]!),{encoding:'utf8'});
+  assert.equal(saved.includes('MCP_FIXTURE_TOKEN'),false);
+  assert.equal(saved.includes('fixture-mcp'),false,'the local approval file stores only a definition hash and name');
+ } finally { await rm(stateRoot,{recursive:true,force:true}); }
+});
+\ntest('project MCP configuration is reviewed, redacted to references, and projected only for new Codex sessions',()=>{
+ const server={name:'inert-fixture',enabled:true,transport:'stdio',command:'fixture-mcp',args:['--mode','inert'],cwd:'.',env_vars:['MCP_FIXTURE_TOKEN']};
+ const edited=applyRuntimeEditsToYaml(configText,{'mcp_servers':[server]});
+ assert.deepEqual(edited.config.mcp_servers,[server]);
+ const compatible=compatibleRuntimeConfig(parseRuntimeConfig(configText),edited.config);
+ assert.deepEqual(compatible.mcp_servers,[server]);
+ const inventory=runtimeSettingInventory(compatible,edited.config);
+ const setting=inventory.find(item=>item.path==='mcp_servers');
+ assert.equal(setting?.apply_point,'next_run');
+ assert.equal(setting?.pending,false);
+ assert.equal(JSON.stringify(setting).includes('private-secret-sentinel'),false);
+ assert.equal(JSON.stringify(setting).includes('MCP_FIXTURE_TOKEN'),true,'environment variable names remain editable but values are never read');
+ const cleared=applyRuntimeEdits(edited.config,{mcp_servers:[]});
+ assert.deepEqual(cleared.mcp_servers,[]);
+});
+\ntest('config-only apply is atomic, live settings take effect without restart, and invalid edits preserve last good state', async () => {
   const f = await fixture();
   try {
     const loaded = await loadConfig(f.configPath, { loadEnv: false }), effective = loaded.config;
@@ -223,7 +263,7 @@ test('authenticated Studio runtime endpoint applies live controls and reports pe
   const otherProject = { config: otherConfig, store: {} as any, projectRoot: f.root, knowledgeRoot: f.knowledgeRoot, createBrowser: () => ({} as any) };
   let stop: (() => Promise<void>) | undefined;
   try {
-    stop = await serve(config, project.store, sharedBrowser, { projects: [project, otherProject], studioRoot, studioOperatorCode: operatorCode });
+    stop = await serve(config, project.store, sharedBrowser, { projects: [project, otherProject], studioRoot, studioOperatorCode: operatorCode, studioSessionRoot:path.join(f.root,'session-state') });
     const login = await fetch(`${origin}/studio/api/session`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ operator_code: operatorCode }) });
     assert.equal(login.status, 200); const cookie = (login.headers.get('set-cookie') ?? '').split(';', 1)[0]!;
     await fetch(`${origin}/studio/api/project`, { method: 'POST', headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'demo' }) });
