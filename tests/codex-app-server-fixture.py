@@ -52,8 +52,21 @@ for line in sys.stdin:
     if method == 'initialize':
         send({'id': message['id'], 'result': {'userAgent': 'fixture', 'codexHome': '/tmp/codex', 'platformFamily': 'unix', 'platformOs': 'linux'}})
     elif method == 'account/read':
-        account = None if os.environ.get('UMB_CODEX_FIXTURE_AUTH') == 'none' or any(key in os.environ for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')) else {'type': 'chatgpt', 'email': 'private@example.test', 'planType': 'plus'}
-        send({'id': message['id'], 'result': {'account': account, 'requiresOpenaiAuth': account is None}})
+        auth_mode = os.environ.get('UMB_CODEX_FIXTURE_AUTH', 'chatgpt')
+        if any(key in os.environ for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')) or auth_mode in ('none', 'custom-no-auth'):
+            account = None
+        elif auth_mode == 'api-key':
+            account = {'type': 'apiKey'}
+        elif auth_mode == 'bedrock':
+            account = {'type': 'amazonBedrock', 'usesCodexManagedCredentials': False}
+        elif auth_mode == 'unknown':
+            account = {'type': 'futureProvider'}
+        elif auth_mode == 'malformed':
+            account = {'type': 'chatgpt', 'email': 7, 'planType': 'plus'}
+        else:
+            account = {'type': 'chatgpt', 'email': 'private@example.test', 'planType': 'plus'}
+        requires_openai_auth = auth_mode not in ('bedrock', 'custom-no-auth')
+        send({'id': message['id'], 'result': {'account': account, 'requiresOpenaiAuth': requires_openai_auth}})
     elif method == 'thread/start':
         thread = {'id': 'thr-primary', 'sessionId': 'session-root', 'cwd': params['cwd']}
         threads[thread['id']] = thread

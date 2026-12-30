@@ -104,6 +104,28 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+// account/read's flag describes the provider's OpenAI auth requirement. A
+// recognized account object is still evidence of configured credentials.
+function hasSupportedAccountAuth(value: unknown): boolean {
+  const response = object(value);
+  if (!response || typeof response.requiresOpenaiAuth !== 'boolean') return false;
+  const account = object(response.account);
+  if (!account) return false;
+
+  switch (account.type) {
+    case 'chatgpt':
+      return (account.email === null || typeof account.email === 'string')
+        && typeof account.planType === 'string' && account.planType.length > 0;
+    case 'apiKey':
+      return true;
+    case 'amazonBedrock':
+      return response.requiresOpenaiAuth === false
+        && (account.usesCodexManagedCredentials === undefined || typeof account.usesCodexManagedCredentials === 'boolean');
+    default:
+      return false;
+  }
+}
+
 function rpcIdKey(id: RpcId): string { return `${typeof id}:${String(id)}`; }
 
 function errorFromMessage(message: string, providerCode?: string): RpcError {
@@ -900,9 +922,8 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
     const protocol = await inspectProtocol(this.executable, this.commandPrefix, this.timeoutMs);
     const client = await this.createClient(process.cwd(), protocol.capabilities.questions);
     try {
-      const account = object(await client.request('account/read', {}));
-      const status = object(account?.account);
-      if (account?.requiresOpenaiAuth === true || !status) {
+      const account = await client.request('account/read', {});
+      if (!hasSupportedAccountAuth(account)) {
         return {
           version: protocol.version,
           capabilities: protocol.capabilities,
@@ -918,8 +939,8 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   private async createAuthenticatedClient(cwd: string, questions: boolean): Promise<CodexAppServerClient> {
     const client = await this.createClient(cwd, questions);
     try {
-      const account = object(await client.request('account/read', {}));
-      if (account?.requiresOpenaiAuth === true || !object(account?.account)) {
+      const account = await client.request('account/read', {});
+      if (!hasSupportedAccountAuth(account)) {
         await client.close();
         throw new CodexRpcError('Sign in with Codex CLI using your existing authorized account, then retry.', 'auth_required');
       }

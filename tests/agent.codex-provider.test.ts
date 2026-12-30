@@ -114,6 +114,50 @@ test('missing Codex auth, old CLI, and missing protocol capabilities fail honest
   await missingBinary.close();
 });
 
+test('Codex accepts only known credential-backed app-server account types', async () => {
+  for (const mode of ['api-key', 'bedrock']) {
+    const testFixture = await fixture({ UMB_CODEX_FIXTURE_AUTH: mode });
+    try { assert.deepEqual(await testFixture.adapter.health(), { status: 'available' }); }
+    finally { await testFixture.restore(); }
+  }
+
+  for (const mode of ['custom-no-auth', 'unknown', 'malformed']) {
+    const testFixture = await fixture({ UMB_CODEX_FIXTURE_AUTH: mode });
+    try { assert.equal((await testFixture.adapter.health()).status, 'auth_required'); }
+    finally { await testFixture.restore(); }
+  }
+});
+
+test('Codex starts and resumes a ChatGPT account when requiresOpenaiAuth is true', async () => {
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_AUTH: 'chatgpt' });
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
+  const resumedAdapter = new CodexAgentProviderAdapter({
+    executable: 'python3',
+    commandPrefix: [fileURLToPath(new URL('./codex-app-server-fixture.py', import.meta.url))],
+  });
+  try {
+    const harness = new AgentHarness([testFixture.adapter]);
+    const started = await harness.start('codex', primaryInput(workspace, 'Reply READY.'));
+    assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
+    if (!started.ok) return;
+    await started.value.stop();
+    await testFixture.adapter.close();
+
+    const resumed = await new AgentHarness([resumedAdapter]).resume({
+      reference: started.value.reference,
+      projectId: 'project-codex',
+      role: 'dev',
+      workspace: { workingDirectory: workspace, accessMode: 'read_write' },
+    });
+    assert.equal(resumed.ok, true, resumed.ok ? undefined : resumed.error.message);
+    if (resumed.ok) await resumed.value.stop();
+  } finally {
+    await resumedAdapter.close();
+    await testFixture.restore();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test('Codex preserves an actionable offline error and fails closed on malformed JSON-RPC', async () => {
   const offline = await fixture();
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-worktree-'));
