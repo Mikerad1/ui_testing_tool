@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Input, OnChanges, OnDestroy, OnInit, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Button } from '@ui-sdk/angular/button';
 type AgentRole = 'dev' | 'test_qa' | 'security_qa';
@@ -301,7 +301,7 @@ type ApiResponse<T> = T & { error?: string; message?: string };
     </section>
   `,
 })
-export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
+export class SessionWorkbenchComponent implements OnChanges, OnDestroy, OnInit {
   @Input() projectId = '';
   readonly loading = signal(false);
   readonly saving = signal(false);
@@ -336,6 +336,10 @@ export class SessionWorkbenchComponent implements OnChanges, OnDestroy {
   private pollTimer?: ReturnType<typeof setInterval>;
   private searchTimer?: ReturnType<typeof setTimeout>;
 
+  ngOnInit(): void {
+    document.documentElement.classList.add('session-workbench-active');
+    document.body.classList.add('session-workbench-active');
+  }
   ngOnChanges(): void {
     const generation = ++this.projectGeneration;
     this.groups.set([]); this.sessions.set([]); this.providers.set([]);
