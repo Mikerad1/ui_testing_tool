@@ -49,7 +49,7 @@ test('runtime configuration workbench previews changes before applying through t
     await page.getByRole('link', { name: 'Runtime config' }).click();
     const displayName = page.getByLabel('Display name');
     await displayName.waitFor({ state: 'visible' });
-    assert.equal(await page.getByText(/inherited global servers remain Codex-managed/i).count(), 1, 'the effective project/global precedence is visible');
+    assert.equal(await page.getByText(/does not inventory inherited Codex registrations/i).count(), 1, 'Studio states that inherited Codex registrations are not inventoried');
     assert.equal(await displayName.inputValue(), 'Demo app');
     assert.equal(await page.getByLabel('Token environment name').inputValue(), 'STUDIO_UI_TEST_TOKEN');
     assert.equal(await page.getByLabel('MCP authentication').inputValue(), 'none', 'the loaded select reflects its saved value');
