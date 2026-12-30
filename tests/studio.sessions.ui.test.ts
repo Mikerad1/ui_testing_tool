@@ -143,6 +143,8 @@ class UiFixtureCodexAdapter implements AgentProviderAdapter {
 
 test('real Chromium starts and recovers a Dev session from the Studio Sessions page', { timeout: 60_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-sessions-ui-'));
+  const screenshotDirectory = process.env.UMB_STUDIO_SCREENSHOT_DIR ?? root;
+  await mkdir(screenshotDirectory, { recursive: true });
   const remote = path.join(root, 'remote.git');
   const checkout = path.join(root, 'checkout');
   await mkdir(checkout);
@@ -251,7 +253,20 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     });
     assert.equal(desktopLayout.columns, 3);
     assert.ok(desktopLayout.detailWidth > desktopLayout.listWidth);
-    await page.screenshot({ path: path.join(root, 'sessions-desktop.png'), fullPage: true });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    const desktopSurface = await page.evaluate(() => ({
+      html: getComputedStyle(document.documentElement).backgroundColor,
+      body: getComputedStyle(document.body).backgroundColor,
+    }));
+    const desktopSelects = await page.locator('.sessions-workbench select').evaluateAll(elements => elements.map(element => {
+      const style = getComputedStyle(element);
+      return { colorScheme: style.colorScheme, color: style.color, background: style.backgroundColor };
+    }));
+    assert.equal(desktopSurface.html, 'rgb(242, 240, 232)');
+    assert.equal(desktopSurface.body, 'rgb(242, 240, 232)');
+    assert.ok(desktopSelects.length >= 3);
+    assert.ok(desktopSelects.every(select => select.colorScheme === 'light' && select.color === 'rgb(16, 45, 58)' && select.background === 'rgb(255, 254, 250)'));
+    await page.screenshot({ path: path.join(screenshotDirectory, 'sessions-wide.png'), fullPage: true });
 
     await page.getByRole('button', { name: 'Pause', exact: true }).click();
     await page.locator('.detail-heading .status-chip').filter({ hasText: 'Paused' }).waitFor();
@@ -269,18 +284,17 @@ test('real Chromium starts and recovers a Dev session from the Studio Sessions p
     assert.equal(await page.getByRole('button', { name: 'Resume', exact: true }).count(), 0);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    const nativeSelect = await page.locator('.session-toolbar select').first().evaluate(element => {
+    const narrowSelects = await page.locator('.sessions-workbench select').evaluateAll(elements => elements.map(element => {
       const style = getComputedStyle(element);
       return { colorScheme: style.colorScheme, color: style.color, background: style.backgroundColor };
-    });
-    assert.equal(nativeSelect.colorScheme, 'light');
-    assert.equal(nativeSelect.color, 'rgb(16, 45, 58)');
-    assert.equal(nativeSelect.background, 'rgb(255, 254, 250)');
+    }));
+    assert.ok(narrowSelects.length >= 3);
+    assert.ok(narrowSelects.every(select => select.colorScheme === 'light' && select.color === 'rgb(16, 45, 58)' && select.background === 'rgb(255, 254, 250)'));
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     const narrowConversationWidth = await page.locator('.conversation').evaluate(element => element.getBoundingClientRect().width);
     assert.ok(narrowConversationWidth >= 320);
     assert.equal(await page.getByText(primaryText, { exact: true }).count(), 1);
-    await page.screenshot({ path: path.join(root, 'sessions-narrow.png'), fullPage: true });
+    await page.screenshot({ path: path.join(screenshotDirectory, 'sessions-narrow.png'), fullPage: true });
   } finally {
     await browser?.close();
     await stop?.();
