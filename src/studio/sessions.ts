@@ -559,7 +559,8 @@ export class StudioSessionWorkbench {
       const session=this.active.get(id); if(!session)throw new StudioSessionError('session_not_active','Resume this session before sending a message.',409);
       const parsed = z.string().trim().min(1).max(20_000).safeParse(message);
       if (!parsed.success) throw new StudioSessionError('invalid_message', 'Enter a message up to 20,000 characters.');
-      const events = appendStudioSessionEvent(this.eventBuffer.get(id) ?? [], { type:'user_message', messageId:randomUUID(), text:parsed.data });
+      const events = this.eventBuffer.get(id) ?? [];
+      events.splice(0, events.length, ...appendStudioSessionEvent(events, { type:'user_message', messageId:randomUUID(), text:parsed.data }));
       this.eventBuffer.set(id, events);
       await this.update(id, { events:[...events] });
       if (this.active.get(id) !== session) throw new StudioSessionError('session_not_active','The provider session ended before the message could be sent.',409);
