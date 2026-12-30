@@ -180,6 +180,37 @@ test('project MCP approvals are local, configuration-bound, and fail closed acro
  } finally { await rm(stateRoot,{recursive:true,force:true}); }
 });
 
+test('MCP approval revision is serialized with launch and revocation blocks later resume', async()=>{
+ const stateRoot=await mkdtemp(path.join(os.tmpdir(),'umb-mcp-approval-race-'));
+ const projectRoot=path.join(stateRoot,'project');
+ const server={name:'inert-fixture',enabled:true,transport:'stdio' as const,command:'fixture-mcp',args:['--mode','inert'],cwd:'.',env_vars:[]};
+ try {
+  const approvals=new StudioMcpApprovalStore(path.join(stateRoot,'state'),'demo',projectRoot);
+  await approvals.approve(server);
+  let markEntered:()=>void=()=>undefined, release:()=>void=()=>undefined;
+  const entered=new Promise<void>(resolve=>{markEntered=resolve;});
+  const hold=new Promise<void>(resolve=>{release=resolve;});
+  const launch=approvals.withApproved([server],async approved=>{
+    assert.deepEqual(approved,[server]);
+    markEntered();
+    await hold;
+    return 'launch-authorized';
+  });
+  await entered;
+  let revocationFinished=false;
+  const revocation=approvals.synchronize([]).then(()=>{revocationFinished=true;});
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(revocationFinished,false,'revocation waits for a launch already inside the approval boundary');
+  release();
+  assert.equal(await launch,'launch-authorized');
+  await revocation;
+  await assert.rejects(
+    approvals.withApproved([server],async()=> 'must-not-resume'),
+    (error:unknown)=>typeof error==='object'&&error!==null&&(error as {code?:string}).code==='mcp_approval_required',
+  );
+ } finally { await rm(stateRoot,{recursive:true,force:true}); }
+});
+
 test('project MCP configuration is reviewed, redacted to references, and projected only for new Codex sessions',()=>{
  const server={name:'inert-fixture',enabled:true,transport:'stdio',command:'fixture-mcp',args:['--mode','inert'],cwd:'.',env_vars:['MCP_FIXTURE_TOKEN']};
  const edited=applyRuntimeEditsToYaml(configText,{'mcp_servers':[server]});

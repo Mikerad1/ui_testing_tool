@@ -11,6 +11,16 @@ import { loadConfig } from '../src/config/config.js';
 import { serve } from '../src/mcp/server.js';
 import { serializeRuntimeConfig } from '../src/studio/runtime-config.js';
 
+async function waitForSavedMcpConfig(configPath: string, matches: (value: unknown) => boolean): Promise<unknown> {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const saved = await loadConfig(configPath, { loadEnv:false });
+    const value = saved.config.mcp_servers ?? [];
+    if (matches(value)) return value;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error('Project MCP YAML did not reach the expected persisted state.');
+}
+
 const freePort = async () => { const server = createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening'); const port = (server.address() as { port: number }).port; await new Promise<void>(resolve => server.close(() => resolve())); return port; };
 
 test('runtime configuration workbench previews changes before applying through the real Studio UI', async () => {
@@ -96,7 +106,8 @@ test('runtime configuration workbench previews changes before applying through t
     await page.getByRole('button', { name:'Review diff & impact' }).click();
     await page.getByRole('button', { name:'Apply reviewed changes' }).click();
     await page.getByText('Reviewed settings were saved.', { exact:false }).waitFor();
-    assert.equal((await loadConfig(configPath, { loadEnv:false })).config.mcp_servers?.[0]?.enabled,false,'disabling in Studio prevents future Codex activation');
+    const disabledConfig = await waitForSavedMcpConfig(configPath, value => Array.isArray(value) && value.length === 1 && value[0]?.enabled === false);
+    assert.equal((disabledConfig as Array<{ enabled?: boolean }>)[0]?.enabled,false,'disabling in Studio persists before the test continues');
 
     assert.equal(config.server.port, port, 'saving does not rebind the listener');
     const portComparison = page.getByRole('row', { name: /server.port/ });
@@ -113,11 +124,14 @@ test('runtime configuration workbench previews changes before applying through t
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `No horizontal page overflow at ${width}px`);
     }
     if (screenshots) await page.screenshot({path: path.join(screenshots, 'runtime-config-mobile.png')});
-    await page.getByRole('button', { name:'Remove', exact:true }).click();
+    const mcpCard = page.locator('article[aria-label="Project MCP server studio-fixture"]');
+    await mcpCard.getByRole('button', { name:'Remove', exact:true }).click();
+    await page.getByText('No project MCP servers are configured.', { exact:false }).waitFor();
     await page.getByRole('button', { name:'Review diff & impact' }).click();
     await page.getByRole('button', { name:'Apply reviewed changes' }).click();
     await page.getByText('Reviewed settings were saved.', { exact:false }).waitFor();
-    assert.deepEqual((await loadConfig(configPath, { loadEnv:false })).config.mcp_servers,[],'removing in Studio persists an empty project MCP list');
+    const removedConfig = await waitForSavedMcpConfig(configPath, value => Array.isArray(value) && value.length === 0);
+    assert.deepEqual(removedConfig,[],'removing in Studio persists an empty project MCP list');
 
     const cli = spawnSync(process.execPath, [path.resolve('dist/src/cli/index.js'), 'knowledge', 'validate', '--config', configPath, '--json'], { encoding: 'utf8' });
     assert.equal(cli.status, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).ok, true, 'the updated config round-trips through the real CLI validation path');

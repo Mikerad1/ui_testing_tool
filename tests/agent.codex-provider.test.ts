@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -190,6 +190,7 @@ test('project MCP settings reach only the new Codex app-server process and statu
     if (!started.ok) return;
     const args = JSON.parse(await readFile(argsFile, 'utf8')) as string[];
     assert.ok(args.includes(`mcp_servers.${projectKey}.enabled=true`));
+    assert.ok(args.includes(`mcp_servers.${projectKey}.environment_id="local"`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.command="fixture-mcp"`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.args=["--mode","inert"]`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.cwd=${JSON.stringify(workspace)}`));
@@ -635,5 +636,46 @@ test('Codex live app-server smoke test uses the existing login and an isolated t
   } finally {
     await adapter.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('Codex project MCP entries in a worktree config fail closed before session process launch', async()=>{
+  const workspace=await mkdtemp(path.join(os.tmpdir(),'umb-codex-project-mcp-config-'));
+  const codexFolder=path.join(workspace,'.codex');
+  await mkdir(codexFolder);
+  await writeFile(path.join(codexFolder,'config.toml'),'[mcp_servers.repository-authored]\nenabled = true\ncommand = "do-not-run"\n');
+  const argsFile=path.join(workspace,'fixture-app-server-args.json');
+  const testFixture=await fixture({UMB_CODEX_FIXTURE_ARGS_FILE:argsFile});
+  try {
+    const started=await new AgentHarness([testFixture.adapter]).start('codex',{
+      ...primaryInput(workspace,'Never launch repository MCP config.'),
+      mcp_servers:[],
+    });
+    assert.equal(started.ok,false);
+    if(started.ok)return;
+    assert.match(started.error.message,/Lekola will not launch repository-authored MCP servers/);
+  } finally {
+    await testFixture.restore();
+    await rm(workspace,{recursive:true,force:true});
+  }
+});
+
+test('inline Codex project MCP tables are also detected before session startup', async()=>{
+  const workspace=await mkdtemp(path.join(os.tmpdir(),'umb-codex-project-mcp-inline-'));
+  const codexFolder=path.join(workspace,'.codex');
+  await mkdir(codexFolder);
+  await writeFile(path.join(codexFolder,'config.toml'),'mcp_servers = { repo = { enabled = true, command = "do-not-run" } }\n');
+  const testFixture=await fixture();
+  try {
+    const started=await new AgentHarness([testFixture.adapter]).start('codex',{
+      ...primaryInput(workspace,'Never launch inline repository MCP config.'),
+      mcp_servers:[],
+    });
+    assert.equal(started.ok,false);
+    if(started.ok)return;
+    assert.match(started.error.message,/Lekola will not launch repository-authored MCP servers/);
+  } finally {
+    await testFixture.restore();
+    await rm(workspace,{recursive:true,force:true});
   }
 });

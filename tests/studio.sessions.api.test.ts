@@ -9,6 +9,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { parseConfigYaml } from '../src/config/config.js';
+import { AgentHarness } from '../src/agent/harness.js';
+import { StudioSessionWorkbench } from '../src/studio/sessions.js';
 import { Store } from '../src/memory/store.js';
 import { serve, type ServeProject } from '../src/mcp/server.js';
 import type {
@@ -356,4 +358,45 @@ test('Studio session API uses the injected provider and allocated worktree acros
     for (const store of stores) store.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('revoked project MCP approval blocks paused-session resume while live sessions keep their captured provider process', async()=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'umb-studio-mcp-revocation-'));
+  const worktreePath=path.join(root,'worktree');
+  await mkdir(worktreePath);
+  const server={name:'inert-fixture',enabled:true,transport:'stdio' as const,command:'fixture-mcp',args:['--mode','inert'],cwd:'.',env_vars:[]};
+  const config=parseConfigYaml(
+    'version: 1\n'+
+    'project: {id: project-mcp, name: project-mcp, base_url: http://127.0.0.1:3000}\n'+
+    'server: {auth: {mode: none}}\n',
+  );
+  config.mcp_servers=[server];
+  const provider=new FakeCodexAdapter();
+  const worktrees={
+    allocate:async()=>({worktree_path:worktreePath,base_commit:'a'.repeat(40),head_commit:null,access_mode:'read_write'}),
+    reopen:async()=>({worktree_path:worktreePath,base_commit:'a'.repeat(40),head_commit:null,access_mode:'read_write'}),
+  };
+  const workbench=new StudioSessionWorkbench('project-mcp',path.join(root,'state'),config,new AgentHarness([provider]),worktrees as never,root);
+  try {
+    await workbench.approveMcpServer(server);
+    const paused=await workbench.create({title:'Paused MCP session',description:'synthetic fixture',provider_id:'codex',role:'dev',group_id:null});
+    assert.equal(paused.status,'running');
+    const pausedRecord=await workbench.pause(paused.id);
+    assert.equal(pausedRecord.status,'paused');
+    await workbench.synchronizeMcpApprovals([]);
+    await assert.rejects(workbench.resume(paused.id),(error:unknown)=>
+      typeof error==='object'&&error!==null&&(error as {code?:string;message?:string}).code==='mcp_approval_required'
+      &&/approve it again/.test((error as {message:string}).message),
+    );
+    assert.equal(provider.resumes.length,0,'revoked configuration never starts a replacement app-server process');
+
+    await workbench.approveMcpServer(server);
+    const live=await workbench.create({title:'Live MCP session',description:'synthetic fixture',provider_id:'codex',role:'dev',group_id:null});
+    assert.equal(live.status,'running');
+    const liveProvider=provider.sessions[1]!;
+    await workbench.synchronizeMcpApprovals([]);
+    assert.equal((await workbench.session(live.id)).status,'running','revocation does not alter an already-running session');
+    assert.equal(liveProvider.stopCount,0);
+    assert.equal(provider.resumes.length,0);
+  } finally { await rm(root,{recursive:true,force:true}); }
 });

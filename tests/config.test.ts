@@ -46,6 +46,9 @@ test('project MCP definitions accept typed inert transports and reject unsafe or
   - {name: credentials, transport: streamable_http, url: https://user:secret@mcp.example.test/server}
 `,
   `mcp_servers:
+  - {name: path-token, transport: streamable_http, url: https://mcp.example.test/mcp/access_token=private-sentinel}
+`,
+  `mcp_servers:
   - {name: traversal, transport: stdio, command: fixture, cwd: ../outside}
 `,
   `mcp_servers:

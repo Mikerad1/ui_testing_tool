@@ -19,7 +19,7 @@ const descriptions: Array<{ path: string; apply_point: RuntimeApplyPoint; action
   { path: 'project.name', apply_point: 'live', action: 'Applies to Studio and new project listings.', editable: true },
   { path: 'project.base_url', apply_point: 'process_restart', action: 'Restart UMB; existing browser contexts keep their original navigation base.', editable: true },
   { path: 'repositories', apply_point: 'next_run', action: 'New sessions use this project repository mapping; sessions already started keep their captured repository snapshot.', editable: true },
-  { path: 'mcp_servers', apply_point: 'next_run', action: 'Only new Codex sessions receive the explicitly enabled project MCP servers. Existing sessions keep their captured configuration; Codex global settings remain untouched.', editable: true },
+  { path: 'mcp_servers', apply_point: 'next_run', action: 'New Codex sessions receive explicitly enabled project MCP servers. A paused session rechecks local approval before resume; live sessions keep their captured configuration. Codex user/global settings are not read or changed.', editable: true },
   { path: 'server.host', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener to this address.', editable: true },
   { path: 'server.port', apply_point: 'listener_restart', action: 'Restart UMB to bind the listener on this port.', editable: true },
   { path: 'server.auth.mode', apply_point: 'listener_restart', action: 'Restart UMB to change listener authentication.', editable: true },

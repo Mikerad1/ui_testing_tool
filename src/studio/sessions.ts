@@ -191,6 +191,19 @@ export class StudioMcpApprovalStore {
     const names=new Set(await this.approvedNames(servers));
     return servers.filter(server=>server.enabled&&names.has(server.name)).map(server=>structuredClone(server));
   }
+  async withApproved<T>(servers: readonly McpServerConfig[], action:(approved: McpServerConfig[])=>Promise<T>): Promise<T> {
+    return this.serialize(async()=>{
+      const enabled=servers.filter(server=>server.enabled);
+      const approved=await this.read();
+      const unapproved=enabled.filter(server=>approved.get(server.name)!==this.hash(server));
+      if(unapproved.length)throw new StudioSessionError(
+        'mcp_approval_required',
+        `Project MCP approval changed or was revoked for: ${unapproved.map(server=>server.name).join(', ')}. Review the current definition and approve it again before starting or resuming this session.`,
+        409,
+      );
+      return action(enabled.map(server=>structuredClone(server)));
+    });
+  }
   async approve(server: McpServerConfig): Promise<void> {
     await this.serialize(async()=>{const parsed=McpServerConfigSchema.parse(server);if(!parsed.enabled)throw new StudioSessionError('mcp_not_enabled','Enable this project MCP server before approving it.',409);const values=await this.read();values.set(parsed.name,this.hash(parsed));await this.write(values);});
   }
@@ -492,7 +505,6 @@ export class StudioSessionWorkbench {
     const configuredMcpServers=structuredClone(this.config.mcp_servers??[]);
     const unapprovedMcpServers=await this.mcpApprovals.unapprovedNames(configuredMcpServers);
     if(unapprovedMcpServers.length)throw new StudioSessionError('mcp_approval_required',`Approve project MCP servers on this device before starting Codex: ${unapprovedMcpServers.join(', ')}.`,409);
-    const approvedMcpServers=await this.mcpApprovals.filterApproved(configuredMcpServers);
     const now = timestamp(), id = randomUUID();
     const state = await this.store.snapshot();
     const record: StudioSession = {
@@ -513,9 +525,10 @@ export class StudioSessionWorkbench {
         const workspace = { path:worktree.worktree_path, base_commit:worktree.base_commit, head_commit:worktree.head_commit, access_mode:worktree.access_mode, environment_id:null };
         await this.update(id, { worktree:workspace });
         const task = parsed.data.description || parsed.data.title;
-        const mcp_servers_snapshot = approvedMcpServers;
-        await this.update(id, { mcp_servers_snapshot });
-        const started = await this.harness.start(parsed.data.provider_id, { projectId:this.projectId, role:parsed.data.role, task, workspace:binding, kind:'primary', mcp_servers:mcp_servers_snapshot });
+        const started = await this.mcpApprovals.withApproved(configuredMcpServers, async mcp_servers_snapshot => {
+          await this.update(id, { mcp_servers_snapshot });
+          return this.harness.start(parsed.data.provider_id, { projectId:this.projectId, role:parsed.data.role, task, workspace:binding, kind:'primary', mcp_servers:mcp_servers_snapshot });
+        });
         if (!started.ok) return publicSession(await this.update(id, { status:'failed', error:{ code:started.error.code, message:started.error.message }, finished_at:timestamp() }));
         const running = await this.update(id, { provider_reference:started.value.reference, status:'running', started_at:timestamp(), error:null });
         this.attach(id, started.value);
@@ -582,7 +595,9 @@ export class StudioSessionWorkbench {
     if (!this.worktrees) throw new StudioSessionError('worktree_store_unavailable', 'Session worktree storage is unavailable.', 503);
     const worktree = await this.worktrees.reopen(id);
     if (path.resolve(worktree.worktree_path) !== path.resolve(item.worktree.path)) throw new StudioSessionError('worktree_changed', 'The recorded worktree path changed. No fallback worktree was opened.', 409);
-    const opened = await this.harness.resume({ reference:item.provider_reference, projectId:this.projectId, role:item.role, workspace:{workingDirectory:worktree.worktree_path,accessMode:worktree.access_mode}, mcp_servers:item.mcp_servers_snapshot ?? [] });
+    const opened = await this.mcpApprovals.withApproved(item.mcp_servers_snapshot ?? [], mcp_servers_snapshot =>
+      this.harness.resume({ reference:item.provider_reference!, projectId:this.projectId, role:item.role, workspace:{workingDirectory:worktree.worktree_path,accessMode:worktree.access_mode}, mcp_servers:mcp_servers_snapshot }),
+    );
     if (!opened.ok) throw new StudioSessionError(opened.error.code, opened.error.message, 409);
     this.eventBuffer.set(id, item.events);
     const updated = await this.update(id, { status:'running', error:null, finished_at:null });

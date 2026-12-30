@@ -19,7 +19,7 @@ function validMcpUrl(value: string): boolean {
       && !url.username && !url.password && !url.search && !url.hash;
   } catch { return false; }
 }
-const mcpUrlSchema = z.string().trim().min(1).max(2_048).refine(validMcpUrl, 'Use HTTPS, or HTTP on localhost only, without embedded credentials, query strings, or fragments.');
+const mcpUrlSchema = safeText(2_048, true).refine(validMcpUrl, 'Use HTTPS, or HTTP on localhost only, without embedded credentials, query strings, or fragments.');
 const relativeWorkingDirectorySchema = z.string().trim().min(1).max(1_024).refine(value => {
   if (path.posix.isAbsolute(value) || path.win32.isAbsolute(value) || /^[A-Za-z]:/.test(value)) return false;
   return value.split(/[\\/]/).every(part => part !== '..' && part !== '');

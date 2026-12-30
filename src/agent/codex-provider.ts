@@ -1134,12 +1134,32 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   private async mcpConfigArguments(projectId: string, input: McpServerConfig[], worktree: string): Promise<string[]> {
     const parsed = McpServersSchema.safeParse(input);
     if (!parsed.success) throw new Error('The project MCP configuration is invalid.');
+    const projectConfig = await safePath(worktree, path.join('.codex', 'config.toml'), true);
+    let projectConfigInfo: Awaited<ReturnType<typeof stat>> | undefined;
+    try { projectConfigInfo = await stat(projectConfig); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') projectConfigInfo = undefined;
+      else throw new CodexRpcError('The worktree Codex project configuration could not be checked safely; no MCP process was started.', 'project_config_unavailable');
+    }
+    if (projectConfigInfo) {
+      if (!projectConfigInfo.isFile() || projectConfigInfo.size > 512 * 1024) {
+        throw new CodexRpcError('The worktree Codex project configuration is too large or is not a regular file; no MCP process was started.', 'project_config_unavailable');
+      }
+      let projectConfigText: string;
+      try { projectConfigText = await readFile(projectConfig, 'utf8'); }
+      catch { throw new CodexRpcError('The worktree Codex project configuration could not be checked safely; no MCP process was started.', 'project_config_unavailable'); }
+      const mcpServerDeclaration = /^\s*(?:\[\[?\s*(?:"mcp_servers"|'mcp_servers'|mcp_servers)(?:["']?\s*(?:\.|\]|\s))|(?:"mcp_servers"|'mcp_servers'|mcp_servers)\s*(?:\.|=))/mi;
+      if (mcpServerDeclaration.test(projectConfigText)) {
+        throw new CodexRpcError('This worktree contains Codex project MCP configuration. Lekola will not launch repository-authored MCP servers; remove that configuration or review and add the servers through Runtime Config first.', 'project_mcp_config_unapproved');
+      }
+    }
     const overrides: string[] = [];
     const set = (key: string, value: string) => { overrides.push('--config', `${key}=${value}`); };
     for (const server of parsed.data) {
       const key = `mcp_servers.${projectMcpProviderKey(projectId, server.name)}`;
       set(`${key}.enabled`, String(server.enabled));
       if (!server.enabled) continue;
+      set(`${key}.environment_id`, JSON.stringify('local'));
       if (server.transport === 'stdio') {
         const target = server.cwd ?? '.';
         const safeDirectory = await safePath(worktree, target, false);
@@ -1176,7 +1196,7 @@ export class CodexAgentProviderAdapter implements AgentProviderAdapter {
   }
 
   private async createClient(cwd: string, questions: boolean, projectId?: string, mcpServers: McpServerConfig[] = []): Promise<CodexAppServerClient> {
-    const mcpArguments = projectId && mcpServers.length ? await this.mcpConfigArguments(projectId, mcpServers, cwd) : [];
+    const mcpArguments = projectId ? await this.mcpConfigArguments(projectId, mcpServers, cwd) : [];
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(this.executable, [...this.commandPrefix, 'app-server', '--listen', 'stdio://', ...mcpArguments], {
