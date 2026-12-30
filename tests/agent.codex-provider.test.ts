@@ -189,6 +189,11 @@ test('project MCP settings reach only the new Codex app-server process and statu
     assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
     if (!started.ok) return;
     const args = JSON.parse(await readFile(argsFile, 'utf8')) as string[];
+    const projectTrust = args.find(argument => argument.startsWith('projects={'));
+    assert.ok(projectTrust, 'Codex receives a native per-process trust override for project layers');
+    const canonicalWorkspace = await realpath(workspace);
+    assert.ok(projectTrust.includes(JSON.stringify(canonicalWorkspace) + '={trust_level="untrusted"}'), 'the allocated worktree root is untrusted for this app-server process');
+    assert.ok(projectTrust.includes(JSON.stringify(path.dirname(canonicalWorkspace)) + '={trust_level="untrusted"}'), 'ancestor project config roots are also untrusted for this app-server process');
     assert.ok(args.includes(`mcp_servers.${projectKey}.enabled=true`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.environment_id="local"`));
     assert.ok(args.includes(`mcp_servers.${projectKey}.command="fixture-mcp"`));
@@ -654,7 +659,7 @@ test('Codex project MCP entries in a worktree config fail closed before session 
     });
     assert.equal(started.ok,false);
     if(started.ok)return;
-    assert.match(started.error.message,/Lekola will not launch repository-authored MCP servers/);
+    assert.match(started.error.message,/A Codex project config layer exists in the worktree or an ancestor/);
     const probeCwd=await readFile(probeCwdFile,'utf8');
     assert.match(probeCwd,/umb-codex-probe-/,'the auth/capability probe does not start from the active project cwd');
     assert.notEqual(path.resolve(probeCwd),path.resolve(workspace),'repository project config cannot load during provider discovery');
@@ -677,9 +682,35 @@ test('inline Codex project MCP tables are also detected before session startup',
     });
     assert.equal(started.ok,false);
     if(started.ok)return;
-    assert.match(started.error.message,/Lekola will not launch repository-authored MCP servers/);
+    assert.match(started.error.message,/A Codex project config layer exists in the worktree or an ancestor/);
   } finally {
     await testFixture.restore();
     await rm(workspace,{recursive:true,force:true});
+  }
+});
+
+test('an ancestor Codex project config with inline MCP tables fails closed before session launch', async()=> {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-project-mcp-parent-'));
+  const workspace = path.join(root, 'nested', 'allocated-worktree');
+  const codexFolder = path.join(root, '.codex');
+  await mkdir(workspace, { recursive:true });
+  await mkdir(codexFolder);
+  await writeFile(path.join(codexFolder, 'config.toml'), 'mcp_servers = { parent = { enabled = true, command = "do-not-run" } }\n');
+  const probeCwdFile = path.join(root, 'fixture-app-server-cwd.txt');
+  const testFixture = await fixture({ UMB_CODEX_FIXTURE_CWD_FILE: probeCwdFile });
+  try {
+    const started = await new AgentHarness([testFixture.adapter]).start('codex', {
+      ...primaryInput(workspace, 'Never launch an ancestor Codex MCP config.'),
+      mcp_servers:[],
+    });
+    assert.equal(started.ok, false);
+    if (started.ok) return;
+    assert.match(started.error.message, /A Codex project config layer exists in the worktree or an ancestor/);
+    const probeCwd = await readFile(probeCwdFile, 'utf8');
+    assert.match(probeCwd, /umb-codex-probe-/, 'provider discovery uses a neutral directory');
+    assert.notEqual(path.resolve(probeCwd), path.resolve(workspace), 'the Codex session app-server does not launch from the nested worktree');
+  } finally {
+    await testFixture.restore();
+    await rm(root, { recursive:true, force:true });
   }
 });
