@@ -189,7 +189,8 @@ test('inert Codex MCP smoke mirrors provider namespace, native status, protocol,
   assert.deepEqual(statusParams, { threadId:'thread-smoke', serverName, detail:'toolsAndAuthOnly' });
   assert.equal(statusParams.serverName, serverName, 'native status receives the bare MCP server name');
   assert.equal(negotiateSmokeMcpProtocolVersion('2025-11-25'), '2025-11-25');
-  assert.equal(negotiateSmokeMcpProtocolVersion('unknown-protocol'), null);
+  assert.equal(negotiateSmokeMcpProtocolVersion('future-protocol'), '2025-11-25', 'unknown versions negotiate down to the fixture latest');
+  assert.equal(negotiateSmokeMcpProtocolVersion(undefined), null, 'missing protocol versions fail closed');
   assert.deepEqual(SUPPORTED_MCP_PROTOCOL_VERSIONS, ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
   assert.deepEqual(parseCodexCliVersion('codex-cli 0.180.0'), { major:0, minor:180, patch:0, text:'0.180.0' });
   assert.equal(supportsCodexMcpStatusSmoke('codex-cli 0.179.9'), false);
