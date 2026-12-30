@@ -693,8 +693,11 @@ test('an ancestor Codex project config with inline MCP tables fails closed befor
   const root = await mkdtemp(path.join(os.tmpdir(), 'umb-codex-project-mcp-parent-'));
   const workspace = path.join(root, 'nested', 'allocated-worktree');
   const codexFolder = path.join(root, '.codex');
+  const gitFolder = path.join(root, '.git');
   await mkdir(workspace, { recursive:true });
   await mkdir(codexFolder);
+  await mkdir(gitFolder);
+  await writeFile(path.join(gitFolder, 'HEAD'), 'ref: refs/heads/main\\n');
   await writeFile(path.join(codexFolder, 'config.toml'), 'mcp_servers = { parent = { enabled = true, command = "do-not-run" } }\n');
   const probeCwdFile = path.join(root, 'fixture-app-server-cwd.txt');
   const testFixture = await fixture({ UMB_CODEX_FIXTURE_CWD_FILE: probeCwdFile });
