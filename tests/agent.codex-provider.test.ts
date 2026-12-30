@@ -408,6 +408,8 @@ test('Codex resumes verified idle threads and cancels an idle paused conversatio
     const started = await testFixture.adapter.start(primaryInput(workspace, 'Reply READY.'));
     assert.equal(started.ok, true, started.ok ? undefined : started.error.message);
     if (!started.ok) return;
+    const iterator = started.value.events[Symbol.asyncIterator]();
+    assert.equal((await nextEvent(iterator, 1_000)).value?.type, 'turn_completed');
     const paused = await started.value.stop();
     assert.deepEqual(paused, { ok: true, value: { state: 'completed', resumable: true } });
 
